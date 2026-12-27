@@ -101,6 +101,16 @@ const THEN_ACTIVITY_ELEMENT: &str = "ThenActivity";
 const CAST_SPELL_ELEMENT: &str = "CastSpell";
 /// The activity that runs a `TriggerEntityComponent` of the character's slice.
 const TRIGGER_ENTITY_ELEMENT: &str = "TriggerEntity";
+/// The activity that kills its character (`DeathAction`, read by `FUN_142ad8240`).
+const DEATH_ELEMENT: &str = "Death";
+const TRIGGER_OPTION_ATTRIBUTE: &str = "TriggerOption";
+/// The `TriggerOption` that waits for the end of the action.
+const ON_EXIT_VALUE: &str = "OnExit";
+/// The activity that gives an order to those that its character called.
+const ASSIGN_ORDER_ELEMENT: &str = "AIAssignOrder";
+const ORDER_ATTRIBUTE: &str = "Order";
+const DEATH_DELAY_ATTRIBUTE: &str = "DelayTime";
+const CLEAR_CONTRIBUTORS_ATTRIBUTE: &str = "ClearContributors";
 /// The trigger name of its `<Default>`.
 const TRIGGER_NAME_ATTRIBUTE: &str = "TriggerName";
 const CAST_RAYCAST_ELEMENT: &str = "CastSpellRaycast";
@@ -1898,8 +1908,8 @@ pub struct StatusTest {
     pub effect: Option<String>,
     /// `StatusEffectCategory`: any effect of the category.
     pub category: Option<String>,
-    /// `StackSize` with its `ComparisonType`: the stack count compares so.
-    pub stack: Option<(ValueCompare, i32)>,
+    /// `ComparisonType` and `StackSize` ([`holds_stacks`]).
+    pub stack: Option<StackTest>,
     /// `OnlyCheckOwnedStatusEffects="true"`: only effects the character applied count.
     pub owned_only: bool,
     /// `CheckForPredictedStatusEffects="true"`: effects the client predicts count too. A server
@@ -1907,14 +1917,32 @@ pub struct StatusTest {
     pub predicted: bool,
 }
 
-impl StatusTest {
-    /// Whether `stacks` stacks of the effects it names pass it: they compare with its stack
-    /// size as it says, or, with no stack size, are more than none.
-    pub fn holds_stacks(&self, stacks: u32) -> bool {
-        self.stack.map_or(stacks > 0, |(compare, size)| {
-            compare.holds(i32::try_from(stacks).unwrap_or(i32::MAX), size)
+/// The `ComparisonType` and the `StackSize` of an `<IfHasStatusEffect>` test.
+pub type StackTest = (ValueCompare, i32);
+
+/// The stack test of an `<IfHasStatusEffect>`. Observed (client): its parser `FUN_142c1f2b0`
+/// leaves a comparison word it does not know at `Equal` (`GreatherThanOrEqual`, 13 times in the
+/// creature lists, and `GreaterThenOrEqual`, 9 times), and a `StackSize` of 0 is no stack test
+/// (`FUN_142c1de30`).
+fn stack_test(compare: Option<&str>, size: Option<&str>) -> Option<StackTest> {
+    let size = size?.trim().parse().ok().filter(|size| *size != 0)?;
+    let compare = compare
+        .and_then(ValueCompare::named)
+        .unwrap_or(ValueCompare::Equal);
+    Some((compare, size))
+}
+
+/// Whether `stacks` stacks of an effect pass the test `test`: no stack never does, and any does
+/// without a stack size. Observed (client, `FUN_142c1de30` and its machine code): the size stands
+/// left of the word, so `LessThanOrEqual` 1 holds for one stack and more, and
+/// `GreaterThanOrEqual` 1 for one stack alone. Observed (retail): the moves that ask for 2, 3 and
+/// 4 stacks of `AI_PalatineGuards_NearbyCheck` gave 23, 23 and 21 guards their own effects.
+#[must_use]
+pub fn holds_stacks(test: Option<StackTest>, stacks: u32) -> bool {
+    stacks > 0
+        && test.is_none_or(|(compare, size)| {
+            compare.holds(size, i32::try_from(stacks).unwrap_or(i32::MAX))
         })
-    }
 }
 
 /// An `<IfItemInSlot>` test.
@@ -2029,17 +2057,23 @@ pub enum ValueCompare {
 }
 
 impl ValueCompare {
-    /// The comparison a `Comparison` (or `ComparisonType`) value names; `GreaterThanOrEqual`, an
-    /// unknown one and none compare as at least.
+    /// The comparison a `Comparison` (or `ComparisonType`) value names; an unknown one and none
+    /// compare as at least.
     #[must_use]
     pub fn of(value: Option<&str>) -> Self {
-        match value {
-            Some(GREATER_THAN) => Self::Above,
-            Some(LESS_THAN) => Self::Below,
-            Some(LESS_THAN_OR_EQUAL) => Self::AtMost,
-            Some(EQUAL) => Self::Equal,
-            Some(GREATER_THAN_OR_EQUAL | _) | None => Self::AtLeast,
-        }
+        value.and_then(Self::named).unwrap_or(Self::AtLeast)
+    }
+
+    /// The comparison that `name` names.
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            GREATER_THAN => Self::Above,
+            GREATER_THAN_OR_EQUAL => Self::AtLeast,
+            LESS_THAN => Self::Below,
+            LESS_THAN_OR_EQUAL => Self::AtMost,
+            EQUAL => Self::Equal,
+            _ => return None,
+        })
     }
 
     /// Whether `value` compares with `limit` so.
@@ -2524,10 +2558,10 @@ impl Condition {
                 Self::StatusEffect(StatusTest {
                     effect: named(STATUS_EFFECT_ATTRIBUTE),
                     category: named(STATUS_CATEGORY_ATTRIBUTE),
-                    stack: node
-                        .attribute(STACK_SIZE_ATTRIBUTE)
-                        .and_then(|size| size.trim().parse().ok())
-                        .map(|size| (ValueCompare::of(node.attribute(COMPARISON_ATTRIBUTE)), size)),
+                    stack: stack_test(
+                        node.attribute(COMPARISON_ATTRIBUTE),
+                        node.attribute(STACK_SIZE_ATTRIBUTE),
+                    ),
                     owned_only: flag(OWNED_EFFECTS_ATTRIBUTE),
                     predicted: flag(PREDICTED_EFFECTS_ATTRIBUTE),
                 })
@@ -2833,6 +2867,11 @@ pub struct Action {
     pub casts: Vec<SpellCast>,
     /// The slice triggers its `TriggerEntity` activities run, in file order.
     pub triggers: Vec<EntityTrigger>,
+    /// Its `Death` activity, when one is among its activities (no mob list has one under a branch).
+    pub death: Option<DeathActivity>,
+    /// The orders of its `AIAssignOrder` activities to those that its character called, each with
+    /// the conditions of the branches it is in; `True` for an unconditional one.
+    pub orders: Vec<(Condition, String)>,
     /// Its activation on a status effect: an `<ActivationCondition>` whose `And` holds one test
     /// `<IfHasStatusEffect>` (not under a `Not`), the effect and the rest of the `And`.
     pub on_status_effect: Option<(String, Condition)>,
@@ -3382,6 +3421,17 @@ pub struct EntityTrigger {
     pub name: String,
 }
 
+/// A `Death` activity: the action kills its character.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeathActivity {
+    /// How long after the start of the action, s; `None` for `TriggerOption="OnExit"`: at its
+    /// end. Observed: with no `TriggerOption` it comes on the start (`Minion_Despawn`: 186 of 199
+    /// retail plays, most within 70 ms).
+    pub after_s: Option<f32>,
+    /// `ClearContributors="true"`: no player gets credit for it.
+    pub clears_credit: bool,
+}
+
 /// The active ability parts of an action (the `playeractions_ability_*` lists).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AbilityUse {
@@ -3759,28 +3809,49 @@ fn casts(action: &Node) -> Vec<SpellCast> {
     found
 }
 
-/// The `TriggerEntity` activities of `action`, each with the conditions of the branches it is
-/// in, in file order.
-fn entity_triggers(action: &Node) -> Vec<EntityTrigger> {
+/// What the `Default` of each `element` activity of `action` names in `attribute`, with the
+/// conditions of the branches it is in, in file order.
+fn named_in_branches(action: &Node, element: &str, attribute: &str) -> Vec<(Condition, String)> {
     let mut found = Vec::new();
     walk_activities(action, &mut |activity, condition, _| {
-        if activity.name != TRIGGER_ENTITY_ELEMENT {
+        if activity.name != element {
             return false;
         }
         if let Some(name) = activity
             .children
             .iter()
             .find(|child| child.name == DEFAULT_ELEMENT)
-            .and_then(|default| default.attribute(TRIGGER_NAME_ATTRIBUTE))
+            .and_then(|default| default.attribute(attribute))
         {
-            found.push(EntityTrigger {
-                condition,
-                name: name.to_owned(),
-            });
+            found.push((condition, name.to_owned()));
         }
         true
     });
     found
+}
+
+/// The `Death` activity directly among the activities of `action`.
+fn death_activity(action: &Node) -> Option<DeathActivity> {
+    let default = action
+        .children
+        .iter()
+        .filter(|child| child.name == ACTIVITIES_ELEMENT)
+        .flat_map(|activities| &activities.children)
+        .find(|activity| activity.name == DEATH_ELEMENT)?
+        .children
+        .iter()
+        .find(|child| child.name == DEFAULT_ELEMENT)?;
+    let at_end = default.attribute(TRIGGER_OPTION_ATTRIBUTE) == Some(ON_EXIT_VALUE);
+    let delay_s = default
+        .attribute(DEATH_DELAY_ATTRIBUTE)
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_default();
+    Some(DeathActivity {
+        after_s: (!at_end).then_some(delay_s),
+        clears_credit: default
+            .attribute(CLEAR_CONTRIBUTORS_ATTRIBUTE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+    })
 }
 
 /// The spell an activity casts and how: `<CastSpell><Default SpellName>`, or a raycast,
@@ -4450,12 +4521,21 @@ impl ActionList {
                                 ..cast
                             })
                             .collect(),
-                        triggers: entity_triggers(action)
+                        triggers: named_in_branches(
+                            action,
+                            TRIGGER_ENTITY_ELEMENT,
+                            TRIGGER_NAME_ATTRIBUTE,
+                        )
+                        .into_iter()
+                        .map(|(condition, name)| EntityTrigger {
+                            condition: condition.resolved(&conditions, 0),
+                            name,
+                        })
+                        .collect(),
+                        death: death_activity(action),
+                        orders: named_in_branches(action, ASSIGN_ORDER_ELEMENT, ORDER_ATTRIBUTE)
                             .into_iter()
-                            .map(|trigger| EntityTrigger {
-                                condition: trigger.condition.resolved(&conditions, 0),
-                                ..trigger
-                            })
+                            .map(|(condition, order)| (condition.resolved(&conditions, 0), order))
                             .collect(),
                         on_status_effect: on_status_effect(action)
                             .map(|(effect, rest)| (effect, rest.resolved(&conditions, 0))),
@@ -6687,6 +6767,56 @@ mod tests {
         );
     }
 
+    /// `Despawn` of `baseai_spawn.actionlist`, `Minion_Despawn` of `baseai_summon_reset.actionlist`,
+    /// `Attack_SelfExplode` of `autoguided_surprise_combat.actionlist` and `Death_Interact_End` of
+    /// `isabella_phase2_combat.actionlist` (build 25810808), cut to their deaths.
+    #[test]
+    fn a_death_activity_keeps_its_time_and_its_credit() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Despawn" FragmentName="Idle"><Activities><Death><Default TriggerOption="OnEnter" DelayTime="0.0" SkipDeathsDoor="true" ClearContributors="true"/></Death></Activities></Action>
+ <Action Name="Minion_Despawn" FragmentName="r_Death"><Activities><Death><Default DelayTime="0.0"/></Death></Activities></Action>
+ <Action Name="Attack_SelfExplode" FragmentName="SelfExplode"><Activities><Death><Default TriggerOption="OnExit" SkipDeathsDoor="true" ClearContributors="false"/></Death></Activities></Action>
+ <Action Name="Death_Interact_End" FragmentName="End"><Activities><Death><Default TriggerOption="OnUpdate" DelayTime="18.25" SkipDeathsDoor="true" ClearContributors="false"/></Death></Activities></Action>
+ <Action Name="Idle" FragmentName="Idle"><Activities/></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let death = |name: &str| list.action(name).expect("action").death;
+        let dies = |after_s, clears_credit| {
+            Some(DeathActivity {
+                after_s,
+                clears_credit,
+            })
+        };
+        assert_eq!(death("Despawn"), dies(Some(0.0), true));
+        assert_eq!(death("Minion_Despawn"), dies(Some(0.0), false));
+        assert_eq!(death("Attack_SelfExplode"), dies(None, false));
+        assert_eq!(death("Death_Interact_End"), dies(Some(18.25), false));
+        assert_eq!(death("Idle"), None);
+    }
+
+    /// `Leash` of `baseai_leash.actionlist` and `SummonReset` of `baseai_summon_reset.actionlist`
+    /// (build 25810808), cut to their orders.
+    #[test]
+    fn an_order_keeps_its_branch() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Leash" FragmentName="Leash"><Activities><IfThenElse ResetWhenReinstalled="true"><IfCondition><IfMannequinTag TagName="HasSummonedMinion"/></IfCondition>
+  <ThenActivity><Group><AIAssignOrder><Default Order="Despawn"/></AIAssignOrder></Group></ThenActivity><ElseActivity/></IfThenElse></Activities></Action>
+ <Action Name="SummonReset" FragmentName=""><Activities><AIAssignOrder><Default Order="Despawn"/></AIAssignOrder></Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let orders = |name: &str| list.action(name).expect("action").orders.clone();
+        let [(branch, order)] = &orders("Leash")[..] else {
+            panic!("one order");
+        };
+        assert_eq!(order, "Despawn");
+        assert!(branch.holds(&["HasSummonedMinion"], &[]));
+        assert!(!branch.holds(&[], &[]));
+        assert_eq!(
+            orders("SummonReset"),
+            [(Condition::True, "Despawn".to_owned())]
+        );
+    }
+
     #[test]
     fn mob_block_and_stamina_activities_read_with_their_branches() {
         // Retail `damned_block.actionlist` (build 25810808), trimmed.
@@ -7644,6 +7774,28 @@ mod tests {
             })
         );
         assert!(ValueCompare::Above.holds(1, 0) && !ValueCompare::Above.holds(0, 0));
+    }
+
+    /// The stack tests of the creature lists (build 25810808): a misspelled word is `Equal`, and
+    /// the size stands left of the word.
+    #[test]
+    fn a_stack_test_puts_its_size_left_of_the_word() {
+        const MOST: u32 = 4;
+        let held = |compare, size| -> Vec<u32> {
+            let test = stack_test(Some(compare), Some(size));
+            (0..=MOST)
+                .filter(|stacks| holds_stacks(test, *stacks))
+                .collect()
+        };
+        assert_eq!(held("Equal", "2"), [2]);
+        assert_eq!(held("GreatherThanOrEqual", "2"), [2]);
+        assert_eq!(held("GreaterThenOrEqual", "4"), [4]);
+        assert_eq!(held("GreaterThanOrEqual", "1"), [1]);
+        assert_eq!(held("LessThanOrEqual", "1"), [1, 2, 3, 4]);
+        assert_eq!(held("GreaterThan", "0"), [1, 2, 3, 4], "0 is no stack test");
+        assert_eq!(held("Equal", "0"), [1, 2, 3, 4]);
+        assert_eq!(stack_test(None, None), None);
+        assert_eq!(stack_test(None, Some("2")), Some((ValueCompare::Equal, 2)));
     }
 
     /// A condition tests an element through its `All`, `Any` and `Not` parts (the gather's

@@ -426,6 +426,7 @@ impl SimWorld {
             .filter_map(|player| {
                 let blow = RowHit {
                     beam_block: Some(hit.block_stamina),
+                    spares_downed: hit.spares_downed,
                     ..RowHit::of(&table, &row)
                 };
                 self.mob_row_hit(mob, player, blow, now_ms)
@@ -551,6 +552,7 @@ mod tests {
                 row: name(TEST_MOB_ROW),
                 every_s: EVERY_S,
                 block_stamina: 100.0,
+                spares_downed: false,
             }),
         };
         let mut one = OneMob::default();

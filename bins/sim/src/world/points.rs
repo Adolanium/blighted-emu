@@ -1128,7 +1128,7 @@ mod tests {
                     ..EffectSourceRow::default()
                 }],
                 damage_types: Vec::new(),
-                hit_effects: Vec::new(),
+                ..StatusEffectSource::default()
             });
             world.content = Arc::new(content);
             let base = world.combat.data.player_base_health();

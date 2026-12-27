@@ -24,6 +24,7 @@ use nw_messages::{
     PointPool, PoolCategory, ProgressionPointState,
 };
 
+use super::game_event_log::PVP_XP;
 use super::wallet::CoinReason;
 use super::{Player, SimWorld};
 
@@ -134,6 +135,9 @@ pub(super) struct Masteries {
     slots: BTreeMap<u32, [u32; MAX_MAPPED_SLOTS]>,
     /// Saved slots the content does not know: kept as they are for the save.
     kept_slots: Vec<SavedSlot>,
+    /// The PvP rank: `PvP_XP` holds the points of it, and only a rank up at the reward track
+    /// raises it ([`super::pvp_track`]).
+    pvp_rank: u16,
     /// The mapped abilities its client has.
     mapping_sent: Option<PersistentAbilities>,
 }
@@ -198,6 +202,35 @@ impl Masteries {
             version: versions.0,
             pools_version: versions.1,
             ..Self::default()
+        }
+    }
+
+    /// These masteries at PvP rank `rank`.
+    pub(super) fn with_pvp_rank(mut self, rank: u16) -> Self {
+        self.pvp_rank = rank;
+        self
+    }
+
+    /// The PvP rank.
+    pub(super) fn pvp_rank(&self) -> u16 {
+        self.pvp_rank
+    }
+
+    /// The PvP rank is `rank` now; its client gets the rank of `mastery` (`PvP_XP`).
+    pub(super) fn set_pvp_rank(&mut self, mastery: &Mastery, rank: u16) {
+        if self.pvp_rank == rank {
+            return;
+        }
+        self.pvp_rank = rank;
+        if let Some(index) = self.position(mastery) {
+            self.changed
+                .entry(index)
+                .and_modify(|fields| fields.rank = true)
+                .or_insert(MasteryFields {
+                    progression_id: false,
+                    rank: true,
+                    points: false,
+                });
         }
     }
 
@@ -838,7 +871,10 @@ impl Masteries {
     fn wire_entry(&self, progression: &Progression, index: usize) -> Option<MasteryEntry> {
         let (id, experience) = self.entries.get(index)?;
         let mastery = progression.categorical(id)?;
-        let (rank, points) = mastery.rank_of(*experience);
+        let (mut rank, points) = mastery.rank_of(*experience);
+        if mastery.id.eq_ignore_ascii_case(PVP_XP) {
+            rank = self.pvp_rank;
+        }
         Some(MasteryEntry {
             progression_id: mastery.crc,
             rank,

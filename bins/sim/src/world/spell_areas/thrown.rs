@@ -898,6 +898,7 @@ mod tests {
             hits: PulseTargets::Players,
             needs_sight: false,
             unblockable: false,
+            spares_downed: false,
             shape: PulseShape::Solid(ShapeKind::Sphere { radius_m: 2.0 }),
             path: PulsePath::default(),
         }];

@@ -155,6 +155,11 @@ impl KillCredits {
             .collect()
     }
 
+    /// nobody gets credit for the hits on mob `mob` so far
+    pub(super) fn forget(&mut self, mob: u64) {
+        self.hits.remove(&mob);
+    }
+
     /// the player of `players` that hit mob `mob` last
     fn last_of(&self, mob: u64, players: &[u64]) -> Option<u64> {
         self.hits
@@ -643,6 +648,7 @@ mod tests {
     use nw_content::status_effects::{
         EffectSourceRow, RewardMods, StatusEffectRules, StatusEffectSource,
     };
+    use nw_formats::mannequin::DeathActivity;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::{MemberState, ReplicatedList};
     use nw_world::records::VitalsSpawn;
@@ -652,6 +658,7 @@ mod tests {
     use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
     use crate::mobs::mob_entity;
     use crate::world::gear::tests::{STAFF, SWORD, gear_with_staff};
+    use crate::world::status_effects::VitalsTick;
     use crate::world::tests::{
         MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, settings, table, world_with_combat,
         world_with_spawns,
@@ -1001,8 +1008,25 @@ mod tests {
         const LATER_MS: u64 = 1_000;
         /// more than its health
         const DEADLY_HITS: usize = 10_000;
+        /// what ends it
+        #[derive(Clone, Copy, PartialEq)]
+        enum End {
+            Hits,
+            Effect,
+            Move { clears_credit: bool },
+        }
         let players = [(PLAYER, 0.0), (HELPER, 1.0), (FAR, FAR_X)];
-        for hurt in [true, false] {
+        let ends = [
+            End::Hits,
+            End::Effect,
+            End::Move {
+                clears_credit: false,
+            },
+            End::Move {
+                clears_credit: true,
+            },
+        ];
+        for (hurt, end) in ends.into_iter().flat_map(|end| [(true, end), (false, end)]) {
             let (mut world, mob, credit) = world_with_a_credit_mob(&players);
             if hurt {
                 for number in [PLAYER, HELPER, FAR] {
@@ -1012,14 +1036,48 @@ mod tests {
                 world.note_mob_damage(mob, PLAYER, credit);
             }
             assert_eq!(world.last_credited(mob), hurt.then_some(PLAYER));
-            let row = (TEST_MOB_TABLE, TEST_MOB_ROW);
-            let killed = (0..DEADLY_HITS).any(|_| {
-                matches!(
-                    world.mob_self_hit(mob, row, NOW),
-                    Some(AttackOutcome::Killed { .. })
-                )
-            });
-            assert!(killed);
+            match end {
+                End::Effect => {
+                    // `TerminateAI`, which its own move `Despawn` gives it
+                    let tick = VitalsTick {
+                        effect: 0,
+                        health: -f64::from(world.mobs.health(mob).expect("health")),
+                        source: mob,
+                        stamina: 0.0,
+                        damage_type: None,
+                        armor: None,
+                        cast: None,
+                    };
+                    world.mob_vitals_tick(mob, tick, NOW);
+                }
+                End::Hits => {
+                    let row = (TEST_MOB_TABLE, TEST_MOB_ROW);
+                    let killed = (0..DEADLY_HITS).any(|_| {
+                        matches!(
+                            world.mob_self_hit(mob, row, NOW),
+                            Some(AttackOutcome::Killed { .. })
+                        )
+                    });
+                    assert!(killed);
+                }
+                End::Move { clears_credit } => {
+                    let death = DeathActivity {
+                        after_s: Some(0.0),
+                        clears_credit,
+                    };
+                    assert_eq!(
+                        world.mob_own_death(mob, death, NOW),
+                        Some(AttackOutcome::Killed { target: mob })
+                    );
+                    assert_eq!(world.mob_own_death(mob, death, NOW), None, "dead already");
+                }
+            }
+            let credits = hurt
+                && end
+                    != End::Move {
+                        clears_credit: true,
+                    };
+            assert!(world.mobs.get(mob).expect("the mob").health.is_dead());
             for (number, share) in [(PLAYER, SHARED), (HELPER, SHARED), (FAR, 0)] {
                 let entity = world.player_by_number(number).expect("player");
                 let gained = world
@@ -1027,7 +1085,7 @@ mod tests {
                     .get::<Player>(entity)
                     .expect("player")
                     .experience;
-                assert_eq!(gained, if hurt { share } else { 0 }, "player {number}");
+                assert_eq!(gained, if credits { share } else { 0 }, "player {number}");
             }
         }
     }

@@ -571,7 +571,7 @@ impl PakIndex {
     }
 
     /// Reads one entry.
-    fn read(&self, path: &str) -> Result<Vec<u8>, CollisionError> {
+    pub(crate) fn read(&self, path: &str) -> Result<Vec<u8>, CollisionError> {
         let (pak, entry) = self
             .entries
             .get(path)
@@ -1616,7 +1616,8 @@ fn variation_of(component: &Element, names: &Names) -> Variation {
 ///   `(max - min) * 0.5`, `FUN_143534110` with the constant 0.5 at `0x147f41308`, and makes the
 ///   physics box of the half sizes as they are);
 /// - axis-aligned box: `m_aabb`, its half size (the same physics box method);
-/// - cylinder: radius `m_radius` from the origin up `m_height`;
+/// - cylinder: radius `m_radius` from the origin up `m_height` (`FUN_14169ea40` gives
+///   `FUN_1410a1bf0` the points (0, 0, 0) and (0, 0, `m_height`), both times its own scale);
 /// - capsule: radius `m_radius` around a segment `m_height` long along `m_axis` (up when it is
 ///   zero); a capsule along x or y lies on the origin (its middle a radius up), any other stands
 ///   on it (its middle half the length and a radius up).
@@ -1656,8 +1657,6 @@ fn query_shape(shape: &Element, centre: [f32; AXES], names: &Names) -> Option<Sh
 /// The world volume of a `DetectionVolumeComponent`'s first query shape `shape` with the
 /// volume's offset `offset`, on an entity at world place `place`: a box, a sphere, a cylinder or
 /// a capsule, without the entity's scale ([`without_scale`]); `None` for another kind.
-///
-/// A detection cylinder has its middle at the volume's place ([`about_its_middle`]).
 pub(crate) fn detector_volume(
     shape: &Element,
     offset: [f32; AXES],
@@ -1667,34 +1666,9 @@ pub(crate) fn detector_volume(
         return None;
     };
     Some(nw_world::dungeon_scripts::Detector {
-        shape: about_its_middle(geometry),
+        shape: geometry,
         place: compose(&without_scale(place), &local),
     })
-}
-
-/// A cylinder `geometry` moved along its axis so that its middle is at its origin; another
-/// kind as it is.
-///
-/// Observed (retail `99a_msq_03_climbarcturus`): the one detection cylinder of the build
-/// (`99A_Enc_MSQ_09_Torment`: 10 m high, 40 m round, offset 5 m up, on a tower top at z 153.84)
-/// started its encounter 169.4 s into the run, as the player stepped from the stair (z 152.48
-/// at 168.9 s) up on the floor (z 154.06 at 169.4 s; the stage states changed 6 s later, after
-/// two stages of 3 s). The player was within 40 m of the axis for a minute before, 151.5 m high
-/// for 4 s before, and never above z 155.35. So the cylinder's bottom is at the floor: it
-/// reaches half its height to each side of its offset. Whether a rigid body's own cylinder
-/// ([`query_shape`]) does the same is Unknown.
-fn about_its_middle(geometry: Geometry) -> Geometry {
-    match geometry {
-        Geometry::Cylinder { from, to, radius } => {
-            let half: [f32; AXES] = std::array::from_fn(|axis| (to[axis] - from[axis]) * HALF);
-            Geometry::Cylinder {
-                from: std::array::from_fn(|axis| from[axis] - half[axis]),
-                to: std::array::from_fn(|axis| to[axis] - half[axis]),
-                radius,
-            }
-        }
-        other => other,
-    }
 }
 
 /// `place` with each axis column brought to unit length: its rotation and translation, no scale.
@@ -1841,14 +1815,18 @@ impl CollisionFilters {
         if !self.filters.contains_key(mover) {
             return Err(CollisionError::NoFilter(mover.to_owned()));
         }
-        let collides = self.collides(mover);
         Ok(self
             .filters
             .keys()
             .chain(self.categories.get(FLOOR_CATEGORY))
-            .filter(|name| !self.categories(name).is_disjoint(&collides))
+            .filter(|name| self.blocks(name, mover))
             .cloned()
             .collect())
+    }
+
+    /// whether filter `name` blocks the filter `mover` ([`Self::blocking`])
+    pub(crate) fn blocks(&self, name: &str, mover: &str) -> bool {
+        !self.categories(name).is_disjoint(&self.collides(mover))
     }
 }
 
@@ -5338,38 +5316,6 @@ mod tests {
         assert_eq!(slice.tagged[0].2, None);
     }
 
-    /// The Arcturus tower fight (`99A_Enc_MSQ_09_Torment`): a detection cylinder 10 m high with
-    /// an offset of 5 m up, on a floor at z 153.84. It holds a player on the floor.
-    #[test]
-    fn a_detection_cylinder_reaches_half_its_height_under_its_offset() {
-        const FLOOR: [f32; 3] = [9534.756, 4516.8745, 153.844];
-        const FEET_ON_FLOOR_M: f32 = 153.87;
-        const UNDER_FLOOR_M: f32 = 152.48;
-        const OVER_VOLUME_M: f32 = 164.0;
-        let mut place = IDENTITY_AFFINE;
-        for (axis, value) in FLOOR.iter().enumerate() {
-            place[axis][AXES] = *value;
-        }
-        let cylinder = query(
-            types::QUERY_SHAPE_CYLINDER,
-            &[("m_height", 10.0), ("m_radius", 40.0)],
-            &[],
-        );
-        let detector = detector_volume(&cylinder, [0.0, 0.0, 5.0], &place).expect("a volume");
-        assert_eq!(
-            detector.shape,
-            Geometry::Cylinder {
-                from: [0.0, 0.0, -5.0],
-                to: [0.0, 0.0, 5.0],
-                radius: 40.0
-            }
-        );
-        let holds = |z: f32| detector.contains([FLOOR[0], FLOOR[1], z]);
-        assert!(holds(FEET_ON_FLOOR_M));
-        assert!(!holds(UNDER_FLOOR_M));
-        assert!(!holds(OVER_VOLUME_M));
-    }
-
     #[test]
     fn a_rigid_body_s_own_query_shapes_are_read() {
         let names = Names::new();
@@ -5505,6 +5451,8 @@ mod tests {
         let mut names: Vec<&str> = blocking.iter().map(String::as_str).collect();
         names.sort_unstable();
         assert_eq!(names, ["Static", "Structure", "Terrain"]);
+        assert!(filters.blocks("Structure", "Player"));
+        assert!(!filters.blocks("Empty", "Player"));
     }
 
     #[test]

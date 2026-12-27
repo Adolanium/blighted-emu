@@ -499,16 +499,7 @@ pub(super) const MEASURED_FIGHTS: &[MeasuredFight] = &[
                 11.9,
                 13.9,
             ),
-            attack(
-                &[
-                    "Spell_Call_Meatbag_CAGE_Task",
-                    "Spell_Call_Meatbag_LOOP_CAGE_Task",
-                ],
-                0.05,
-                0.0,
-                9.3,
-            )
-            .stands(0.67),
+            attack(&["Spell_Call_Meatbag_CAGE_Task"], 0.05, 0.0, 9.3),
             attack(&["Baroness_Attack_Projectile_CAGE_Task"], 0.06, 12.2, 16.2),
         ],
         chained: 0.42,

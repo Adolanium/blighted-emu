@@ -154,7 +154,7 @@ fn decode(received: &Received, holder: IdHolder, cards: Cards) -> Result<Read, V
         ServerMessage::DeathRecap(death) => Read::Combat {
             type_index,
             event: CombatEvent::Died {
-                player: entity_of_facet(death.head_b),
+                player: entity_of_facet(death.header.entity),
             },
         },
         ServerMessage::InteractionValidated(answer) => Read::Interaction {

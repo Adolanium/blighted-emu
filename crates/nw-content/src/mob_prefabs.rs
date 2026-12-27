@@ -55,6 +55,8 @@ pub struct MobPrefab {
     pub vitals_component: u64,
     /// The component of the status effects state; none for a kind that shows no effect.
     pub effects_component: Option<u64>,
+    /// The component of the stat multipliers state; none in an older table.
+    pub stats_component: Option<u64>,
     /// the component of its look target; none for a kind that looks at nobody
     pub look_component: Option<u64>,
     /// The other states of the first group.
@@ -147,6 +149,8 @@ struct PrefabRow {
     drawn_members: Vec<MemberRow>,
     #[serde(default)]
     effects_component: Option<u64>,
+    #[serde(default)]
+    stats_component: Option<u64>,
     /// always there, so a table from before it is refused
     #[serde(deserialize_with = "Option::deserialize")]
     look_component: Option<u64>,
@@ -322,6 +326,7 @@ fn prefab_of(row: PrefabRow) -> Result<MobPrefab, MobPrefabsError> {
         place,
         vitals_component: row.vitals_component,
         effects_component: row.effects_component,
+        stats_component: row.stats_component,
         look_component: row.look_component,
         first_members: members(row.first_members, "first_members")?,
         death_members: members(row.death_members, "death_members")?,
@@ -345,7 +350,8 @@ mod tests {
     fn row(asset: &str, flags: &str) -> String {
         format!(
             r#"{{"vitals_id":{SAILOR},"vitals_name":"","asset":"{asset}","sub_id":2,
-               "alc_component":5,"vitals_component":9,"effects_component":7,"look_component":4,
+               "alc_component":5,"vitals_component":9,"effects_component":7,"stats_component":6,
+               "look_component":4,
                "first_members":[{{"component":6,"class":12,"body":"010104"}}],
                "death_members":[],"drawn_members":[]{flags}}}"#
         )
@@ -492,6 +498,7 @@ mod tests {
             (PrefabPlace::Alc(5), 9, Some(7))
         );
         assert_eq!(other.look_component, Some(4));
+        assert_eq!(other.stats_component, Some(6));
         assert_eq!(
             other.first_members,
             vec![PrefabMember {

@@ -269,9 +269,13 @@ pub struct CreatureRow {
     /// without such a clip is left out, and so is each of a creature whose grit is its stamina.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
-    /// The radius of its body's capsule, mm: the query shape of its slice's component whose
-    /// filter is an `AICharacterCollider` one (a filter that blocks the player's,
-    /// `default.collisionfilters`); `None` when its slice has none, or the table is older.
+    /// the collision filter of its body does not block a player's (`default.collisionfilters`): a
+    /// player walks through it, as through a tornado. `false` in an older table
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passes_players: bool,
+    /// The radius of its body's capsule, mm: the query shape of its slice's component with a list
+    /// of configs (`m_characterColliderConfigs`); `None` when its slice has none, or the table is
+    /// older.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_radius_mm: Option<u32>,
     /// The ground-plane offset of that capsule from the creature's place, mm (right, forward):
@@ -282,6 +286,10 @@ pub struct CreatureRow {
     /// `m_height` along its `m_axis`; `None` for an upright capsule, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_line_mm: Option<[i32; 2]>,
+    /// The lowest and the highest point of that capsule above the creature's place, mm; `None` for a
+    /// body with no `m_height`, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_heights_mm: Option<[i32; 2]>,
     /// The bodies that its `ChangeCharacterCollider` clips put in the place of that capsule
     /// (`m_characterColliderConfigs`): a bear on two legs, a staggered mammoth. Empty in an older
     /// table, which has the first of them as the capsule itself.
@@ -339,9 +347,11 @@ pub struct CreatureAnimation {
     reactions: Option<CreatureReactions>,
     falls: Vec<ReactionRow>,
     grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
+    passes_players: bool,
     collider_radius_mm: Option<u32>,
     collider_offset_mm: Option<[i32; 2]>,
     collider_line_mm: Option<[i32; 2]>,
+    collider_heights_mm: Option<[i32; 2]>,
     named_bodies: Vec<NamedBody>,
     repulsors: Vec<Repulsor>,
     hit_volumes: Vec<HitVolume>,
@@ -360,6 +370,11 @@ impl CreatureAnimation {
         self.skin_gatherable.as_deref()
     }
 
+    /// whether a player walks through its body ([`CreatureRow::passes_players`])
+    pub fn passes_players(&self) -> bool {
+        self.passes_players
+    }
+
     /// The radius of its body's capsule, m ([`CreatureRow::collider_radius_mm`]).
     pub fn collider_radius_m(&self) -> Option<f32> {
         self.collider_radius_mm.map(radius_m)
@@ -375,6 +390,12 @@ impl CreatureAnimation {
     /// [`CreatureRow::collider_line_mm`]): zero for an upright one.
     pub fn collider_half_line_m(&self) -> [f32; 2] {
         ground_m(self.collider_line_mm)
+    }
+
+    /// The lowest and the highest point of that capsule above the creature's place, m
+    /// ([`CreatureRow::collider_heights_mm`]).
+    pub fn collider_heights_m(&self) -> Option<[f32; 2]> {
+        self.collider_heights_mm.map(metres)
     }
 
     /// The bodies that its clips put in the place of that capsule
@@ -546,9 +567,11 @@ impl CreatureAnimations {
                         reactions: row.reactions,
                         falls: row.falls,
                         grit_windows: row.grit_windows,
+                        passes_players: row.passes_players,
                         collider_radius_mm: row.collider_radius_mm,
                         collider_offset_mm: row.collider_offset_mm,
                         collider_line_mm: row.collider_line_mm,
+                        collider_heights_mm: row.collider_heights_mm,
                         named_bodies: row.named_bodies,
                         repulsors: row.repulsors,
                         hit_volumes: row.hit_volumes,
@@ -689,9 +712,11 @@ mod tests {
                 "Attack_Gore".to_owned(),
                 vec![Some([0, 1_000]), None],
             )]),
+            passes_players: false,
             collider_radius_mm: Some(500),
             collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
             collider_line_mm: Some(BOAR_BODY_LINE_MM),
+            collider_heights_mm: Some([0, 1_400]),
             named_bodies: vec![staggered_body()],
             repulsors: vec![BOAR_REPULSOR],
             hit_volumes: Vec::new(),
@@ -732,6 +757,7 @@ mod tests {
         assert_eq!(boar.collider_radius_m(), Some(0.5));
         assert_eq!(boar.collider_offset_m(), [0.0, 0.2]);
         assert_eq!(boar.collider_half_line_m(), [0.0, 0.45]);
+        assert_eq!(boar.collider_heights_m(), Some([0.0, 1.4]));
         let [staggered] = boar.named_bodies() else {
             panic!("one named body");
         };
@@ -764,6 +790,7 @@ mod tests {
         assert_eq!(row.collider_radius_m(), None, "no collider radius either");
         assert_eq!(row.collider_offset_m(), [0.0, 0.0], "nor an offset");
         assert_eq!(row.collider_half_line_m(), [0.0, 0.0], "nor a lying line");
+        assert_eq!(row.collider_heights_m(), None, "nor its heights");
         assert_eq!(row.named_bodies(), [], "nor a named body");
         assert_eq!(row.repulsors(), [], "nor a repulsor");
     }

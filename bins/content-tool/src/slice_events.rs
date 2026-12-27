@@ -22,6 +22,7 @@ use nw_world::level_script::{
 };
 use nw_world::prefab_slices::DELAYED_EVENT;
 use nw_world::slice_components::{SlicePart, entity_ref, slice_parts};
+use nw_world::slice_triggers::TRIGGER_ENTITY_COMPONENT_TYPE;
 use nw_world::travel_slices::descendants;
 
 use crate::dungeon_gates::latest_clip_end;
@@ -312,14 +313,22 @@ impl<'a> EventSlice<'a> {
         self.causes(event, 0.0, &Causes::default())
     }
 
+    /// the named triggers of the slice, each with everything it does
+    pub(crate) fn named_triggers(&self) -> Vec<(String, Vec<Timed>)> {
+        let parts = self.entities.values().flat_map(|entity| &entity.parts);
+        parts
+            .filter(|part| part.class == TRIGGER_ENTITY_COMPONENT_TYPE)
+            .filter_map(|part| {
+                let sent = events(part, "m_entitiesToTrigger").into_iter();
+                let name = part.text("m_triggerName")?.to_owned();
+                Some((name, sent.flat_map(|event| self.happens(event)).collect()))
+            })
+            .collect()
+    }
+
     /// The server's timelines that `event` starts.
     pub(crate) fn timelines(&self, event: Event) -> Vec<(TimelineStart, f32)> {
-        let all = self.happens(event).into_iter();
-        all.filter_map(|(what, at_s)| match what {
-            Happening::Timeline(start) => Some((start, at_s)),
-            _ => None,
-        })
-        .collect()
+        timelines_in(self.happens(event))
     }
 
     /// The server's looped timelines that `event` stops, where, and when.
@@ -505,6 +514,16 @@ impl<'a> EventSlice<'a> {
     }
 }
 
+/// the server's timelines that start in `happens`
+pub(crate) fn timelines_in(happens: Vec<Timed>) -> Vec<(TimelineStart, f32)> {
+    let all = happens.into_iter();
+    all.filter_map(|(what, at_s)| match what {
+        Happening::Timeline(start) => Some((start, at_s)),
+        _ => None,
+    })
+    .collect()
+}
+
 /// the pak path of the asset of `part`, a timeline component
 pub(crate) fn timeline_path(part: &SlicePart<'_>) -> Option<String> {
     let named = descendants(part.element)
@@ -580,6 +599,39 @@ pub(crate) mod tests {
 
     const fn reached(entity: u64, kind: u32) -> Happening {
         Happening::Reached { entity, kind }
+    }
+
+    /// `quest_isabella_lavaplane`: `Rise_1` triggers a timeline and a delayed event
+    #[test]
+    fn a_named_trigger_does_what_its_events_do() {
+        const NAME: &str = "Rise_1";
+        let trigger = component(
+            TRIGGER_ENTITY_COMPONENT_TYPE,
+            3,
+            vec![
+                element("m_triggerName", NAME.as_bytes(), Vec::new()),
+                element(
+                    "m_entitiesToTrigger",
+                    &[],
+                    vec![triggers("element", SECOND)],
+                ),
+            ],
+        );
+        let root = slice_of(vec![
+            (FIRST, true, vec![trigger]),
+            (SECOND, true, vec![delay(4, "m_startDelayOnTrigger", None)]),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let layers = HashMap::new();
+        let does = vec![
+            (reached(SECOND, TRIGGER), 0.0),
+            (starts(4), 0.0),
+            (ends(4), DELAY_S),
+        ];
+        assert_eq!(
+            EventSlice::new(&root, &script, &layers).named_triggers(),
+            [(NAME.to_owned(), does)]
+        );
     }
 
     #[test]

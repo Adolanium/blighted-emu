@@ -10,11 +10,17 @@
 //!
 //! Death's door ([`nw_content::deaths_door`]): a lethal hit puts the player down at 0 health
 //! first when the rules allow it; a revive brings a downed or a dead player back, a hit after
-//! the door's delay kills a downed one ([`SimWorld::apply_hit`]), and so does the end of the
-//! door's time ([`SimWorld::tick_deaths_door`]). A dead player stays dead until a revive or its
-//! respawn request (retail sent the respawn request only after the dead block; Inferred: a
-//! downed player cannot ask for it). A foe ([`SimWorld::pvp_foes`]) does not revive a player
-//! (Inferred: the door waits for the downed player's own side).
+//! the door's delay kills a downed one ([`SimWorld::apply_hit`]), and so do the end of the
+//! door's time ([`SimWorld::tick_deaths_door`]), its own give up
+//! ([`SimWorld::give_up_deaths_door`]) and water ([`SimWorld::die_in_water`]). The one who put the
+//! player down is the killer then (Observed, retail: 143 of the 150 recaps after a give up that we
+//! can check name that mob). A downed player stays in its sim (`start_handoffs`). A dead player stays
+//! dead until a revive or its respawn request (retail sent the respawn request only after the dead
+//! block; Inferred: a downed player cannot ask for it). No time forces the respawn (Observed: of
+//! retail's 60 deaths of more than 20 s 57 ended within 0.9 s after the request, and the longest
+//! was 139.5 s; the client and the game data name no such time but the war's waves). A dead player
+//! who does nothing goes with the AFK rule ([`super::afk`]). A foe ([`SimWorld::pvp_foes`]) does
+//! not revive a player (Inferred: the door waits for the downed player's own side).
 
 use bevy_ecs::entity::Entity;
 use nw_messages::{InteractionEndedMsg, InteractionRequest, ServerMessage};
@@ -145,7 +151,7 @@ impl Vitals {
     /// the next own state sends the alive vitals (health above 0 after 0).
     pub(super) const fn rise(&mut self) {
         self.dead_since_ms = None;
-        self.deaths_door_since_ms = None;
+        self.leave_deaths_door();
     }
 
     /// Whether it is dead or down at death's door.
@@ -165,22 +171,70 @@ impl SimWorld {
             if let Some(since) = vitals.deaths_door_since_ms
                 && now_ms.saturating_sub(since) >= time_ms
             {
-                vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
-                ended.push((entity, player.number, player.connection.clone()));
+                let killer = vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
+                ended.push(((entity, player.number), killer, player.connection.clone()));
             }
         }
-        for (entity, number, connection) in ended {
-            tracing::debug!(player = number, "death's door ended");
-            self.player_died(entity, number, number, connection);
+        for (player, killer, connection) in ended {
+            tracing::debug!(player = player.1, "death's door ended");
+            self.player_died(player, (killer, None), connection);
         }
     }
 
-    /// Player `number` (`entity`) gives up at death's door at `now_ms` (3897 `RequestSuicide`,
-    /// the hold-interact prompt of the downed screen): it dies now, as at the door's end, and
-    /// may ask for its respawn. A player that is not down gets nothing (Inferred: the client
-    /// asks it at death's door; the alive form is its debug command `nw_requestSuicide`).
-    /// Returns whether the player died.
+    /// Player `number` (`entity`) gives up at death's door at `now_ms` (its script's
+    /// [`StepAction::GiveUp`]): it dies now, as at the door's end, and may ask for its respawn.
+    /// Observed (retail, 176 of 176 give ups): the dead block names the door's full time, not the
+    /// time spent there. A player that is not down gets nothing. Returns whether the player died.
+    ///
+    /// [`StepAction::GiveUp`]: nw_sim_core::slayer_script::steps::StepAction::GiveUp
     pub(super) fn give_up_deaths_door(&mut self, entity: Entity, number: u64, now_ms: u64) -> bool {
+        let door_ms = self.content.deaths_door.time_ms;
+        self.die_at_deaths_door((entity, number), door_ms, now_ms)
+    }
+
+    /// Player `number` (`entity`), down in water at `now_ms`, dies there (its script's
+    /// [`StepAction::Die`]). Observed (retail): 3 of 3 deaths with the feet 0.874 m and more under
+    /// the sea named no time at death's door, and none of 371 stays there was so deep. Returns
+    /// whether the player died.
+    ///
+    /// [`StepAction::Die`]: nw_sim_core::slayer_script::steps::StepAction::Die
+    pub(super) fn die_in_water(&mut self, entity: Entity, number: u64, now_ms: u64) -> bool {
+        self.die_at_deaths_door((entity, number), 0, now_ms)
+    }
+
+    /// The client of player `entity` leaves: at death's door the player dies now, by who put it
+    /// down. Observed (retail, 2 of 2, in an expedition): the dead block came in the message of the
+    /// leave and named the time spent there. Inferred: so it is in the open world. The loser of a
+    /// duel stays down: it stands up after.
+    pub(super) fn leave_deaths_door_dead(&mut self, entity: Entity) {
+        let now_ms = self.last_now_ms;
+        let down = self.world.get::<Player>(entity).zip(
+            self.world
+                .get::<Vitals>(entity)
+                .and_then(|vitals| vitals.deaths_door_since_ms),
+        );
+        let Some((player, since_ms)) = down else {
+            return;
+        };
+        let (number, character) = (player.number, player.character);
+        if self.duels.dueling(number) {
+            return;
+        }
+        let door_ms = now_ms.saturating_sub(since_ms);
+        self.die_at_deaths_door((entity, number), door_ms, now_ms);
+        // The leave saves it once more, with what ends after this.
+        self.deaths
+            .retain(|departure| departure.character != character);
+    }
+
+    /// Ends the death's door of player `number` (`entity`) in death at `now_ms`; its dead block
+    /// names `door_ms`. Returns whether the player was down.
+    fn die_at_deaths_door(
+        &mut self,
+        (entity, number): (Entity, u64),
+        door_ms: u64,
+        now_ms: u64,
+    ) -> bool {
         let Some(connection) = self
             .world
             .get::<Player>(entity)
@@ -191,13 +245,13 @@ impl SimWorld {
         let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
             return false;
         };
-        let Some(since) = vitals.deaths_door_since_ms else {
-            tracing::debug!(player = number, "give up refused: not at death's door");
+        if !vitals.downed() {
+            tracing::debug!(player = number, "no death: not at death's door");
             return false;
-        };
-        vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
-        tracing::debug!(player = number, "gave up at death's door");
-        self.player_died(entity, number, number, connection);
+        }
+        let killer = vitals.close_deaths_door(door_ms, now_ms);
+        tracing::debug!(player = number, door_ms, "died at death's door");
+        self.player_died((entity, number), (killer, None), connection);
         true
     }
 }
@@ -205,9 +259,13 @@ impl SimWorld {
 #[cfg(test)]
 mod tests {
     use nw_messages::client_input::REVIVE_PLAYER_KIND;
+    use nw_sim_core::Seen;
 
+    use super::super::attack::Life;
     use super::*;
-    use crate::world::tests::{connection, join, world};
+    use crate::world::tests::{
+        connection, join, named_killers, test_spawn, world, world_with_spawns,
+    };
 
     /// A lethal hit.
     const LETHAL: u32 = 100_000;
@@ -318,7 +376,7 @@ mod tests {
     #[test]
     fn a_downed_player_that_gives_up_dies_at_once_and_an_upright_one_does_not() {
         /// The time from the fall to the give up.
-        const HELD_MS: u64 = 3_000;
+        const WAITED_MS: u64 = 3_000;
         let mut world = door_world();
         let dead = world.player_by_number(DEAD).expect("player");
         assert!(
@@ -328,7 +386,7 @@ mod tests {
         assert_eq!(vitals_of(&mut world, DEAD).dead_since_ms, None);
         world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
         assert!(vitals_of(&mut world, DEAD).downed());
-        assert!(world.give_up_deaths_door(dead, DEAD, NOW + HELD_MS));
+        assert!(world.give_up_deaths_door(dead, DEAD, NOW + WAITED_MS));
         let given_up = vitals_of(&mut world, DEAD);
         assert_eq!(
             (
@@ -336,12 +394,83 @@ mod tests {
                 given_up.dead_since_ms,
                 given_up.deaths_door_ms
             ),
-            (false, Some(NOW + HELD_MS), Some(HELD_MS))
+            (false, Some(NOW + WAITED_MS), Some(DOOR_MS)),
+            "retail names the full time"
         );
         assert!(
-            !world.give_up_deaths_door(dead, DEAD, NOW + HELD_MS + 1),
+            !world.give_up_deaths_door(dead, DEAD, NOW + WAITED_MS + 1),
             "dead already"
         );
+    }
+
+    /// Retail: `@VC_Damned_Rifleman_M-F_03GC09_ELITE` after a give up 3.5 s later, and a hit that
+    /// ends the stay names the one who gave it (8 of 8 with another one than the first).
+    #[test]
+    fn the_death_recap_names_who_killed_the_player() {
+        const CATEGORY: &str = "Damned_Rifleman_Elite";
+        const TAG: &str = "@VC_Damned_Rifleman";
+        let mob = crate::mobs::mob_entity(0);
+        let named = |finisher: Option<u64>| {
+            let mut spawn = test_spawn(2.0);
+            spawn.category_id = nw_formats::objectstream::lowercase_crc32(CATEGORY);
+            let mut world = world_with_spawns(vec![spawn]);
+            let content = std::sync::Arc::make_mut(&mut world.content);
+            content.deaths_door =
+                nw_content::deaths_door::DeathsDoorRules::new((DOOR_MS, 0), &[], None);
+            content.kill_types = nw_content::kill_types::KillTypes::default()
+                .with_names([(CATEGORY, Some(TAG))], []);
+            join(&mut world, REVIVER, 0.0);
+            join(&mut world, DEAD, 2.0);
+            world.apply_hit(DEAD, mob, LETHAL, 0, NOW);
+            let _ = world.take_messages();
+            match finisher {
+                Some(finisher) => {
+                    world.apply_hit(DEAD, finisher, 1, 0, NOW + 1);
+                }
+                None => {
+                    let dead = world.player_by_number(DEAD).expect("player");
+                    assert!(world.give_up_deaths_door(dead, DEAD, NOW + 1));
+                }
+            }
+            let names = named_killers(&mut world, DEAD);
+            let player = world.player_by_number(REVIVER).expect("player");
+            let own = world
+                .world
+                .get::<Player>(player)
+                .expect("player")
+                .name
+                .clone();
+            (names, own)
+        };
+        assert_eq!(named(None).0, [TAG]);
+        let (names, player) = named(Some(REVIVER));
+        assert_eq!(names, [player]);
+        assert_eq!(named(Some(DEAD)).0, [""], "its own doing has no killer");
+    }
+
+    /// Retail: a client that left 6.6 s after the fall: dead in the same message, 6,628 ms at the
+    /// door.
+    #[test]
+    fn a_downed_player_whose_client_leaves_dies_at_once() {
+        const WAITED_MS: u64 = 6_628;
+        let mut world = door_world();
+        world.last_now_ms = NOW;
+        let entity = world.player_by_number(DEAD).expect("player");
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
+        world.last_now_ms = NOW + WAITED_MS;
+        world.leave(&connection(DEAD)).expect("left");
+        let died = *world.world.get::<Vitals>(entity).expect("its body stays");
+        assert_eq!(
+            (died.downed(), died.dead_since_ms, died.deaths_door_ms),
+            (false, Some(NOW + WAITED_MS), Some(WAITED_MS))
+        );
+        assert!(world.deaths.is_empty(), "the leave saves it");
+
+        let mut world = door_world();
+        let entity = world.player_by_number(DEAD).expect("player");
+        world.leave(&connection(DEAD)).expect("left");
+        let upright = world.world.get::<Vitals>(entity).expect("its body stays");
+        assert!(!upright.fallen());
     }
 
     #[test]
@@ -381,6 +510,23 @@ mod tests {
         let revived = vitals_of(&mut world, DEAD);
         assert!(!revived.downed());
         assert_eq!(revived.health.current(), REVIVED_HEALTH);
+    }
+
+    /// a mob knows a player at death's door as one who is down, and a dead one as dead
+    #[test]
+    fn the_mobs_know_who_is_down() {
+        let known = |world: &mut SimWorld| {
+            let sees = |seen: &Seen| seen.entity == DEAD;
+            let mut players = world.players_and_lives().into_iter();
+            let life = players.find_map(|(seen, life)| sees(&seen).then_some(life));
+            (life, world.players_seen().iter().any(sees))
+        };
+        let mut world = door_world();
+        assert_eq!(known(&mut world), (Some(Life::Alive), true));
+        world.apply_hit(DEAD, REVIVER, LETHAL, 0, NOW);
+        assert_eq!(known(&mut world), (Some(Life::DeathsDoor), true));
+        world.tick_deaths_door(NOW + DOOR_MS);
+        assert_eq!(known(&mut world), (Some(Life::Dead), false));
     }
 
     /// The own vitals the client of `DEAD` gets from `from_ms` to `to_ms`.

@@ -228,6 +228,12 @@ impl Shields {
     }
 }
 
+/// `maxHealth`: the low 16 bits of the most health (Observed: 9,480 for 3,745,032).
+#[allow(clippy::cast_possible_truncation, reason = "retail cuts it so")]
+pub const fn short_health(most: u32) -> u16 {
+    most as u16
+}
+
 impl VitalsState {
     /// The first vitals of a player with `health` of `health_max`, full stamina and mana: the
     /// children of a retail first local-player body (slot 0 children 0, 1, 4 to 8 and 13; slot 1
@@ -243,7 +249,7 @@ impl VitalsState {
                 stamina_max: Some(PLAYER_STAMINA_MAX),
                 stamina_tick_rate: Some(PLAYER_STAMINA_TICK_RATE),
                 vitals_id: Some(PLAYER_VITALS_ID),
-                max_health: Some(u16::try_from(health_max).unwrap_or(u16::MAX)),
+                max_health: Some(short_health(health_max)),
                 ..VitalsSlot0::default()
             }),
             slot_1: Some(VitalsSlot1 {
@@ -273,7 +279,7 @@ impl VitalsState {
                 vitals_id: Some(vitals_id),
                 vitals_category_id: (category_id != NO_CATEGORY_ID).then_some(category_id),
                 vitals_level: Some(level),
-                max_health: Some(u16::try_from(health_max).unwrap_or(u16::MAX)),
+                max_health: Some(short_health(health_max)),
                 ..VitalsSlot0::default()
             }),
             slot_1: None,
@@ -318,7 +324,18 @@ impl VitalsState {
     pub fn with_health_max(mut self, health_max: u32) -> Self {
         let slot = self.slot_0.get_or_insert_with(VitalsSlot0::default);
         slot.health_max = Some(health_max as f32);
-        slot.max_health = Some(u16::try_from(health_max).unwrap_or(u16::MAX));
+        slot.max_health = Some(short_health(health_max));
+        self
+    }
+
+    /// This state of a creature whose effects make its most health `most`: `maxHealth` holds it,
+    /// while `healthMax` stays the one without effects (Observed: 24 of 24 retail cards, and each
+    /// start and end of an eaten bag's buff).
+    #[must_use]
+    pub fn with_effects_max(mut self, most: u32) -> Self {
+        self.slot_0
+            .get_or_insert_with(VitalsSlot0::default)
+            .max_health = Some(short_health(most));
         self
     }
 
@@ -1057,6 +1074,25 @@ mod tests {
             }),
         };
         assert_eq!(round(&state), state);
+    }
+
+    /// Retail: the eaten bag's change (9,778 at 1.25), and the `maxHealth` 9,480 of a card with
+    /// 3,745,032 health (its `healthMax` here is made up).
+    #[test]
+    fn the_short_most_health_holds_the_effects_and_only_16_bits() {
+        const VITALS_ID: u32 = 1_157_721_312;
+        const LEVEL: u32 = 66;
+        let short = |state: VitalsState| state.slot_0.and_then(|slot| slot.max_health);
+        let eaten = VitalsState::creature_health(12_223).with_effects_max(12_223);
+        assert_eq!(short(round(&eaten)), Some(12_223));
+        assert_eq!(eaten.slot_0.and_then(|slot| slot.health_max), None);
+        let card = VitalsState::creature(3_745_032, 2_496_688, VITALS_ID, NO_CATEGORY_ID, LEVEL)
+            .with_effects_max(3_745_032);
+        assert_eq!(short(card.clone()), Some(9_480));
+        assert_eq!(
+            card.slot_0.and_then(|slot| slot.health_max),
+            Some(2_496_688.0)
+        );
     }
 
     /// Retail `QuestGawain` 139.905 s: the first vitals of `Lost_Monarch`, a creature with no

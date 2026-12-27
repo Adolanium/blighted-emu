@@ -156,6 +156,12 @@ pub enum Command {
         /// The node's slot.
         slot: Slot,
     },
+    /// The task, move or strafe of `slot` that acts on the mob itself or on those it called
+    /// ([`CageAction::acts_on_own`]) is over, at its end or cancelled.
+    TaskOver {
+        /// The node's slot.
+        slot: Slot,
+    },
     /// Move on the navmesh while playing `task`; report the result with
     /// [`Brain::report_motion`].
     Navigate {
@@ -238,10 +244,13 @@ pub trait World {
     fn now_ms(&self) -> u64;
     /// An engine blackboard key ([`crate::keys`]).
     fn engine_value(&self, key: EngineKey) -> Option<Value>;
-    /// Whether a status effect with this id is active on the mob.
-    fn has_status_effect(&self, effect: &str) -> bool;
-    /// Whether a status effect of this category is active on the mob.
-    fn has_status_category(&self, category: &str) -> bool;
+    /// How many stacks of the status effect with this id the mob holds; 0 without it.
+    fn effect_stacks(&self, effect: &str) -> u32;
+    /// How many stacks of the status effects of this category the mob holds, all together. The data
+    /// needs the sum: the mammoth's `MammothEmpoweredCount` nodes ask for 1, 3 and 5 of
+    /// `MammothEmpowered`, which are five effects of one stack each. So two roots are 2 for the
+    /// `SECat_Root` = 1 of `Idle_If_Rooted`, on retail too (Inferred)
+    fn category_stacks(&self, category: &str) -> u32;
     /// A position the trees name.
     fn position(&self, of: PositionType) -> Option<[f32; 3]>;
     /// The planner or the run enters a node with a targeting profile of its own
@@ -978,14 +987,17 @@ impl<W: World> Blackboard for Board<'_, W> {
         let from_world = match self.rt.source(key) {
             KeySource::Tree => None,
             KeySource::Engine(engine) => self.world.engine_value(engine),
-            KeySource::StatusEffect => Some(Value::Bool(
+            // Inferred: the trees compare such a key with 2 to 17 only for an effect that stacks
+            // so high (`AI_Gorilla_Boss_Dmg_*`, `StackMax` 20), and with 1 or `true` alone only
+            // for one that does not stack.
+            KeySource::StatusEffect => Some(Value::Int(i64::from(
                 self.world
-                    .has_status_effect(self.after(STATUS_EFFECT_PREFIX, key)),
-            )),
-            KeySource::StatusCategory => Some(Value::Bool(
+                    .effect_stacks(self.after(STATUS_EFFECT_PREFIX, key)),
+            ))),
+            KeySource::StatusCategory => Some(Value::Int(i64::from(
                 self.world
-                    .has_status_category(self.after(STATUS_CATEGORY_PREFIX, key)),
-            )),
+                    .category_stacks(self.after(STATUS_CATEGORY_PREFIX, key)),
+            ))),
         };
         from_world.or_else(|| self.arch.config_value(key))
     }
@@ -2732,6 +2744,12 @@ impl<'a, W: World> Ctx<'a, '_, W> {
         let data = self.rt.data();
         if let Some(task) = data.node(id).kind.task().and_then(|task| self.task(&task)) {
             self.task_running(task, false);
+            if self
+                .cage_action(task)
+                .is_some_and(|(_, action)| action.acts_on_own())
+            {
+                self.out.push(Command::TaskOver { slot });
+            }
         }
         match &data.node(id).kind {
             NodeKind::Cage(cage) => {
@@ -2907,12 +2925,14 @@ mod tests {
                 .map(|(_, value)| *value)
         }
 
-        fn has_status_effect(&self, effect: &str) -> bool {
-            self.effects.iter().any(|known| known == effect)
+        /// One stack for each time that `effects` names it.
+        fn effect_stacks(&self, effect: &str) -> u32 {
+            let stacks = self.effects.iter().filter(|known| *known == effect);
+            u32::try_from(stacks.count()).expect("a few stacks")
         }
 
-        fn has_status_category(&self, _category: &str) -> bool {
-            false
+        fn category_stacks(&self, _category: &str) -> u32 {
+            0
         }
 
         fn position(&self, of: PositionType) -> Option<[f32; 3]> {
@@ -3182,6 +3202,34 @@ mod tests {
         };
         assert_eq!(first_gore(true)[0], ("Gore".to_owned(), CHANGE_MS));
         assert_eq!(first_gore(false)[0], ("Gore".to_owned(), PERIOD_MS));
+    }
+
+    /// A tree asks for a number of stacks (`SE_AI_Gorilla_Boss_Dmg_Fire`, `StackMax` 20, against
+    /// 5 and up).
+    #[test]
+    fn a_tree_reads_how_many_stacks_an_effect_has() {
+        const WANTED: u8 = 5;
+        let gores = |stacks: u8| {
+            let mut build = Build::default();
+            let gore = build.gore("Gore");
+            let hot = build.gate(
+                "SE_Fire",
+                CompareOp::GreaterThanOrEqual,
+                f32::from(WANTED),
+                gore,
+            );
+            let idle = build.idle("Idle");
+            let root = build.selector(&[hot, idle]);
+            let data = build.finish(root);
+            let mut world = TestWorld {
+                effects: vec!["Fire".to_owned(); usize::from(stacks)],
+                ..TestWorld::default()
+            };
+            !starts(&data, &mut brain(&data), &mut world, PERIOD_MS).is_empty()
+        };
+        assert!(gores(WANTED));
+        assert!(!gores(WANTED - 1), "one stack short");
+        assert!(!gores(0));
     }
 
     /// An action leaf the sim cannot run fails: its sequence does not go on, and no
@@ -4593,12 +4641,12 @@ mod scale_tests {
             })
         }
 
-        fn has_status_effect(&self, _effect: &str) -> bool {
-            false
+        fn effect_stacks(&self, _effect: &str) -> u32 {
+            0
         }
 
-        fn has_status_category(&self, _category: &str) -> bool {
-            false
+        fn category_stacks(&self, _category: &str) -> u32 {
+            0
         }
 
         fn position(&self, _of: PositionType) -> Option<[f32; 3]> {

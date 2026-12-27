@@ -479,13 +479,18 @@ impl SimWorld {
         let Some(entity) = self.player_of_character(delivery.character) else {
             return;
         };
+        let mut joined = None;
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             if let MemberState::Guilds(guilds) = &state
                 && let Some(company) = guilds.guild_id
             {
-                player.social.company = (company != NO_COMPANY).then_some(company);
+                joined = (company != NO_COMPANY).then_some(company);
+                player.social.company = joined;
             }
             player.extra_members.push(BundleMember { component, state });
+        }
+        if let Some(company) = joined {
+            self.read_company(Uuid::from_bytes(company));
         }
     }
 

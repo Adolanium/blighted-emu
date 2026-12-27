@@ -95,6 +95,7 @@ pub fn simulate_rolls(
         content: Some(loot_level(request.content_level)),
         player: request.player_level.map(loot_level),
         poi: None,
+        pvp_rank: None,
         tags: &request.tags,
         // The simulator rolls for no player: no loot limit is at its limit.
         reached_limits: &[],

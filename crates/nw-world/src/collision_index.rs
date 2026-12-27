@@ -159,6 +159,12 @@ impl Bounds {
 
     /// The bounds of this box after `place`.
     fn placed(&self, place: &Affine) -> Self {
+        self.moved(|corner| transform_point(place, corner))
+    }
+
+    /// The bounds of this box after `place` moved its corners.
+    #[must_use]
+    pub fn moved(&self, place: impl Fn(Vec3) -> Vec3) -> Self {
         let mut out = Self::EMPTY;
         for corner in 0..BOX_CORNERS {
             let pick = |axis: usize| {
@@ -168,7 +174,7 @@ impl Bounds {
                     self.max[axis]
                 }
             };
-            out.grow(transform_point(place, [pick(0), pick(1), pick(2)]));
+            out.grow(place([pick(0), pick(1), pick(2)]));
         }
         out
     }

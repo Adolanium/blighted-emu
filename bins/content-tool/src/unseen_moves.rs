@@ -9,9 +9,10 @@
 //! It goes by the creature, not by its tree or its tags: the plague rat plays `Attack_PlagueBurst`
 //! in 50 of 490 attacks, its variant `_nogatherable` with the same tree and tags in none of 189.
 //!
-//! A creature that has no other attack from some distance keeps such a move: `spider` its
-//! `Attack_WebShot`, `werebear_rabid` its `Attack_Overhead_Slam_Close` and `Attack_Frenzy_Crusher`,
-//! `ion_lost_feral_ghoul_encounter` its `Attack_Screech`.
+//! A creature that has no other attack from some distance keeps such a move: `werebear_rabid` its
+//! `Attack_Overhead_Slam_Close` and `Attack_Frenzy_Crusher`, `ion_lost_feral_ghoul_encounter` its
+//! `Attack_Screech`. `spider` has no web shot: 101 times it stood 5.2 to 20 m from a player with no
+//! move running, and it never shot (`spider_ranged` 47 of 64). it runs in and bites.
 
 /// Each creature (the file name of its slice) with the tasks it never picks.
 const UNSEEN_MOVES: [(&str, &[&str]); 15] = [
@@ -22,7 +23,10 @@ const UNSEEN_MOVES: [(&str, &[&str]); 15] = [
     ),
     ("undead_cryptkeeper", &[TOMBSTONE_FINISHER]),
     ("ion_lost_undead_cryptkeeper", &[TOMBSTONE_FINISHER]),
-    ("spider", &["Attack_LeapingBite_CAGE_Task"]),
+    (
+        "spider",
+        &["Attack_LeapingBite_CAGE_Task", "Attack_WebShot_CAGE_Task"],
+    ),
     ("wereraven_nohover", &["Take_Flight_Start_CAGE_Task"]),
     ("wereraven_caster", &["Attack_Feather_Rain_CAGE_Task"]),
     (
@@ -105,6 +109,7 @@ mod tests {
             "wildlife_rat_plaguerat_nogatherable",
             "Attack_BigBite_CAGE_Task"
         ));
-        assert!(picks("spider", "Attack_WebShot_CAGE_Task"), "its only shot");
+        assert!(!picks("spider", "Attack_WebShot_CAGE_Task"));
+        assert!(picks("spider_ranged", "Attack_WebShot_CAGE_Task"));
     }
 }

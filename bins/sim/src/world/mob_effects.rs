@@ -241,7 +241,7 @@ mod tests {
             if dead.contains(&mob) {
                 return Stepped::Gone;
             }
-            let (ticks, stepped) = held.step(rules, now_ms, MAX_HEALTH);
+            let (ticks, _, stepped) = held.step(rules, now_ms, MAX_HEALTH);
             changes.extend(ticks.into_iter().map(|tick| (mob, tick)));
             stepped
         });
@@ -295,7 +295,7 @@ mod tests {
             effects.take_changed(&rules);
             effects.step_due(&rules, now_ms, |_, held| {
                 looks += 1;
-                held.step(&rules, now_ms, MAX_HEALTH).1
+                held.step(&rules, now_ms, MAX_HEALTH).2
             });
         }
         // One look at the new buffs, and one after the step that read their flag.
@@ -388,7 +388,7 @@ mod tests {
             }
             let mut control = Vec::new();
             all.retain(|mob, held| {
-                let (ticks, stepped) = held.step(&rules, now_ms, MAX_HEALTH);
+                let (ticks, _, stepped) = held.step(&rules, now_ms, MAX_HEALTH);
                 let stays = !dead.contains(mob) && stepped != Stepped::Gone;
                 if stays {
                     control.extend(ticks.into_iter().map(|tick| (*mob, tick)));

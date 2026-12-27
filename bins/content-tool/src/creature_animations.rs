@@ -27,9 +27,9 @@ use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::rigid::{Vec3, add, rotate, scale, sub};
 use nw_formats::skeleton::Skeleton;
 
-use crate::ai_data::{ClipLengths, base_clip_names, fragment_length};
+use crate::ai_data::{ClipLengths, base_clip_names, collision_filters, fragment_length};
 use crate::collision::types::{QUERY_SHAPE_CAPSULE, QUERY_SHAPE_SPHERE};
-use crate::collision::unit_axis;
+use crate::collision::{PLAYER_FILTER, unit_axis};
 use crate::creature_reactions::ReactionTables;
 use crate::error::ToolError;
 use crate::source::GameSource;
@@ -88,8 +88,6 @@ const COLLIDER_CONFIG_NAME_FIELD: &str = "m_configId";
 /// how far each part of two axes that count as one may be apart. Inferred: the client's limit is
 /// set at its start, not read
 const SAME_AXIS: f32 = 1e-3;
-/// The prefix of the body collider filters (`AICharacterCollider_Lost`, ...).
-const CHARACTER_COLLIDER_FILTER: &str = "AICharacterCollider";
 /// The balls of a `CharacterComponent` that push a player off, and the fields of each: its middle
 /// from the entity's place (x right, y forward, z up), its radius and the bone it is on.
 const REPULSORS_FIELD: &str = "m_repulsors";
@@ -372,12 +370,16 @@ pub struct SliceMannequin {
     pub main_hand: Option<String>,
     /// The item in its off hand, when it has one.
     pub off_hand: Option<String>,
+    /// the collision filter of its body ([`body_collider`])
+    pub collider_filter: Option<String>,
     /// The radius of its body's capsule, mm ([`collider_radius_mm`]).
     pub collider_radius_mm: Option<u32>,
     /// The ground-plane offset of its body's capsule, mm ([`collider_offset_mm`]).
     pub collider_offset_mm: Option<[i32; 2]>,
     /// Half the ground-plane middle line of its body's capsule, mm ([`collider_line_mm`]).
     pub collider_line_mm: Option<[i32; 2]>,
+    /// The lowest and the highest point of its body's capsule, mm ([`collider_heights_mm`]).
+    pub collider_heights_mm: Option<[i32; 2]>,
     /// The bodies that its clips put in its body's place ([`named_bodies`]).
     pub named_bodies: Vec<NamedBody>,
     /// The balls that push a player off its body ([`repulsors`]).
@@ -473,9 +475,13 @@ pub fn slice_mannequin(bytes: &[u8]) -> Option<SliceMannequin> {
         default_tags,
         main_hand: hand_item_in(&all, MAIN_HAND_SLOT),
         off_hand: hand_item_in(&all, OFF_HAND_SLOT),
+        collider_filter: body
+            .and_then(|body| child_named(body, FILTER_FIELD))
+            .and_then(string_of),
         collider_radius_mm: body.and_then(collider_radius_mm),
         collider_offset_mm: body.and_then(collider_offset_mm),
         collider_line_mm: body.and_then(collider_line_mm),
+        collider_heights_mm: body.and_then(collider_heights_mm),
         named_bodies: body.map(named_bodies).unwrap_or_default(),
         repulsors: repulsors(&all),
         skin_gatherable: skin_gatherable(&all),
@@ -753,18 +759,15 @@ fn repulsors(all: &[&Element]) -> Vec<Repulsor> {
         .collect()
 }
 
-/// The body collider component among the slice elements `all`: the one whose filter is an
-/// `AICharacterCollider` one.
+/// The body collider component among the slice elements `all`: the one with a list of configs,
+/// also an empty one. Observed: 1,290 of the build's 1,292 creature slices have one such component,
+/// for 1,186 of them the one with an `AICharacterCollider` filter; the others name `Prey` (a goat),
+/// `AngryEarth`, `Corrupted`, ... Retail players stood up to the radius of these too: 1,328 places
+/// of 20 `ancientguardian_swordsman_holdout` between 0.67 and 0.94 m, 20 places nearer
 fn body_collider<'a>(all: &[&'a Element]) -> Option<&'a Element> {
-    let filter_crc = lowercase_crc32(FILTER_FIELD);
-    all.iter().copied().find(|element| {
-        element.children.iter().any(|child| {
-            child.name_crc == Some(filter_crc)
-                && child
-                    .as_string()
-                    .is_ok_and(|filter| filter.starts_with(CHARACTER_COLLIDER_FILTER))
-        })
-    })
+    all.iter()
+        .copied()
+        .find(|element| child_named(element, COLLIDER_CONFIGS_FIELD).is_some())
 }
 
 /// The bodies that the clips of the creature with body collider `component` put in the place of
@@ -1334,6 +1337,7 @@ pub fn build_rows(
     let skeletons = character_skeletons(source, files.mannequins.values())?;
     let reaction_tables = ReactionTables::read(source, &files.action_lists)?;
     let spawned = SpawnerSlices::read(source)?.by_vitals();
+    let filters = collision_filters(source)?;
     let mut rows = Vec::new();
     for asset in &assets {
         let name = hex::encode(asset);
@@ -1406,9 +1410,14 @@ pub fn build_rows(
             grit_windows,
             reactions,
             falls: reaction_tables.falls_of(files.lists(mannequin)),
+            passes_players: mannequin
+                .collider_filter
+                .as_ref()
+                .is_some_and(|filter| !filters.blocks(filter, PLAYER_FILTER)),
             collider_radius_mm: mannequin.collider_radius_mm,
             collider_offset_mm: mannequin.collider_offset_mm,
             collider_line_mm: mannequin.collider_line_mm,
+            collider_heights_mm: mannequin.collider_heights_mm,
             named_bodies: mannequin.named_bodies.clone(),
             repulsors: mannequin.repulsors.clone(),
             hit_volumes: mannequin
@@ -1520,7 +1529,7 @@ pub(crate) mod tests {
                 radius_mm: 650,
             }]
         );
-        let body = collider(CHARACTER_COLLIDER_FILTER, 0.5, 0.0);
+        let body = body_of("AICharacterCollider", 0.5, 0.0);
         assert_eq!(repulsors(&[&body]), [], "a body without one");
     }
 
@@ -1533,7 +1542,7 @@ pub(crate) mod tests {
         const CONFIG_RADIUS_M: f32 = 0.8;
         const CONFIG_AHEAD_M: f32 = -0.2;
         const CONFIG_HEIGHT_M: f32 = 1.0;
-        let own = collider(CHARACTER_COLLIDER_FILTER, OWN_RADIUS_M, OWN_AHEAD_M);
+        let own = collider("AICharacterCollider", OWN_RADIUS_M, OWN_AHEAD_M);
         assert_eq!(named_bodies(&own), []);
         let config = |name: &str, radius_m, ahead_m| {
             let mut config = collider("", radius_m, ahead_m);
@@ -1582,7 +1591,7 @@ pub(crate) mod tests {
             (1.5, 1.0, [0.0, 80.0, 1.0], -2.0, [-1_506, 1_506]),
         ] {
             let vec3 = |value: [f32; 3]| value.iter().flat_map(|part| part.to_be_bytes()).collect();
-            let mut body = collider(CHARACTER_COLLIDER_FILTER, radius_m, 0.0);
+            let mut body = collider("AICharacterCollider", radius_m, 0.0);
             body.children[1].children[0].children.extend([
                 Element::with_value(
                     lowercase_crc32(HEIGHT_FIELD),
@@ -1605,7 +1614,7 @@ pub(crate) mod tests {
         const HEIGHT_M: f32 = 0.9;
         const AHEAD_M: f32 = 0.1;
         let with_axis = |axis: Option<[f32; 3]>| {
-            let mut body = collider(CHARACTER_COLLIDER_FILTER, RADIUS_M, AHEAD_M);
+            let mut body = collider("AICharacterCollider", RADIUS_M, AHEAD_M);
             let capsule = &mut body.children[1].children[0];
             capsule.children.push(Element::with_value(
                 lowercase_crc32(HEIGHT_FIELD),
@@ -1666,6 +1675,27 @@ pub(crate) mod tests {
         )
     }
 
+    /// a body collider: [`collider`] with a list of configs, here an empty one
+    fn body_of(filter: &str, radius: f32, ahead: f32) -> Element {
+        let mut body = collider(filter, radius, ahead);
+        body.children.push(Element::with_children(
+            lowercase_crc32(COLLIDER_CONFIGS_FIELD),
+            Vec::new(),
+        ));
+        body
+    }
+
+    /// the goat's body names `Prey`, and not an `AICharacterCollider` filter
+    #[test]
+    fn a_body_collider_is_the_one_with_configs() {
+        const GOAT_RADIUS_M: f32 = 0.25;
+        let volume = collider(HIT_VOLUME_FILTER, 0.1, HIT_VOLUME_AHEAD_M);
+        let goat = body_of("Prey", GOAT_RADIUS_M, 0.0);
+        let found = body_collider(&[&volume, &goat]).expect("a body");
+        assert_eq!(collider_radius_mm(found), Some(250));
+        assert_eq!(body_collider(&[&volume]), None, "a hit part is no body");
+    }
+
     /// A slice with the boar's Mannequin component, a paperdoll of a main-hand item, a hit
     /// volume and its body collider.
     fn boar_slice() -> Vec<u8> {
@@ -1701,7 +1731,7 @@ pub(crate) mod tests {
                 database,
                 item,
                 collider("HitVolume", 0.1, HIT_VOLUME_AHEAD_M),
-                collider("AICharacterCollider_Predator", 0.6, BODY_AHEAD_M),
+                body_of("AICharacterCollider_Predator", 0.6, BODY_AHEAD_M),
                 Element::with_value(lowercase_crc32(GRIT_USES_STAMINA), vec![1]),
                 Element::with_value(
                     lowercase_crc32(EXIT_REACTION_DELAY),
@@ -1789,7 +1819,7 @@ pub(crate) mod tests {
                     LEGSHOT_FIELD,
                 ),
                 hit_volume("Head", "head", LIMB_OFFSET, 0.0, HEADSHOT_FIELD),
-                collider("AICharacterCollider_Lost", 0.5, 0.0),
+                body_of("AICharacterCollider_Lost", 0.5, 0.0),
             ],
         );
         let mut all = Vec::new();
@@ -2130,6 +2160,10 @@ pub(crate) mod tests {
             mannequin.collider_offset_mm,
             Some([0, 300]),
             "the body's own offset"
+        );
+        assert_eq!(
+            mannequin.collider_filter.as_deref(),
+            Some("AICharacterCollider_Predator")
         );
         assert!(mannequin.grit_uses_stamina);
         assert_eq!(mannequin.exit_reaction_delay_ms, Some(2_000));
@@ -2526,6 +2560,7 @@ mod install_tests {
         assert_eq!(wolf.collider_radius_mm, Some(700));
         assert_eq!(wolf.collider_offset_mm, Some([0, 100]));
         assert_eq!(wolf.collider_line_mm, Some([0, 450]));
+        assert_eq!(wolf.collider_heights_mm, Some([0, 1_400]));
         assert_eq!(wolf.named_bodies, []);
         assert_eq!(mannequin(SAILOR).collider_line_mm, None);
     }
@@ -2546,6 +2581,7 @@ mod install_tests {
         assert_eq!(mammoth.collider_radius_mm, Some(1_100));
         assert_eq!(mammoth.collider_offset_mm, None);
         assert_eq!(mammoth.collider_line_mm, Some([0, 1_000]));
+        assert_eq!(mammoth.collider_heights_mm, Some([-500, 1_700]));
         assert_eq!(
             mammoth.named_bodies,
             [NamedBody {

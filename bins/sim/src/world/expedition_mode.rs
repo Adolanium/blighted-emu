@@ -69,8 +69,12 @@
 //!   15, 37, 40, 41); the run past its time to beat sets `5f770ef6` 1 to 0 and the multiplier -1
 //!   (run 40, 2400.009 s after the start). **Inferred**: a named kill is a kill of a mob of the
 //!   creature type `DungeonBoss` or `DungeonMiniBoss` (the client's score data names them; no
-//!   capture holds the named list's ids); a team wipe is every participant dead or at death's
-//!   door at once.
+//!   capture holds the named list's ids).
+//! - A team wipe is a fight that the level's script calls lost ([`LevelAction::FightLost`]): when
+//!   the last body, living or dead, leaves the area it counts. Observed (11 recordings, 41 counts):
+//!   the area became empty within 0.1 s of the count wherever it was in view; all dead at one time
+//!   out of a boss fight counts none (990 at 1,261 s). Inferred: each call counts one (990 rose by
+//!   two at 1,999.2 s).
 //! - `gatherablesCollected` (`8f3d2f0e`, its lower-case CRC) counts the resource nodes any
 //!   player of the run gathered, in normal and mutated runs, and each adds the expedition's
 //!   points ([`nw_content::measured::ExpeditionRun::gatherable_points`]: Depths, Lazarus, Ennead, Genesis, Glacial,
@@ -379,8 +383,6 @@ struct RunScore {
     gathered: u64,
     /// The bonuses still met.
     multiplier: u64,
-    /// Every participant is down now (a team wipe counted).
-    wiped: bool,
 }
 
 impl Default for RunScore {
@@ -395,7 +397,6 @@ impl Default for RunScore {
             kills: 0,
             gathered: 0,
             multiplier: FIRST_MULTIPLIER,
-            wiped: false,
         }
     }
 }
@@ -971,7 +972,6 @@ impl SimWorld {
         for _ in 0..died {
             self.score_run(DEATH_POINTS, |score| score.deaths += 1);
         }
-        self.count_team_wipe();
         self.run_clock();
         self.end_time_limit();
         self.tick_run_curse();
@@ -1053,10 +1053,14 @@ impl SimWorld {
         let now: Vec<u8> = participants
             .iter()
             .map(|participant| {
-                if offline.contains(&participant.character) {
-                    participant.status
-                } else {
+                // Retail: an offline player falls and dies as the others, 1 to 5 or 9.
+                let online = !offline.contains(&participant.character);
+                if online {
                     self.participant_status(participant.entity, combat)
+                } else if self.world.get::<Vitals>(participant.entity).is_some() {
+                    self.participant_status(participant.entity, combat) & !ACTIVE_BIT
+                } else {
+                    participant.status
                 }
             })
             .collect();
@@ -1158,25 +1162,9 @@ impl SimWorld {
         self.change_game_mode_state(slot, change);
     }
 
-    /// A team wipe counts when every participant is dead or at death's door, once until one of
-    /// them stands again; the first one costs the multiplier its wipe bonus (module text).
-    fn count_team_wipe(&mut self) {
-        let Some(expedition) = self.expedition_mut() else {
-            return;
-        };
-        let down = !expedition.participants.is_empty()
-            && expedition
-                .participants
-                .iter()
-                .all(|participant| participant.status & (DEAD_BIT | DEATHS_DOOR_BIT) != 0);
-        if !down {
-            expedition.score.wiped = false;
-            return;
-        }
-        if expedition.score.wiped {
-            return;
-        }
-        expedition.score.wiped = true;
+    /// A lost fight counts as a team wipe; the first one costs the multiplier its wipe bonus
+    /// (module text).
+    fn score_team_wipe(&mut self) {
         self.score_run(TEAM_WIPE_POINTS, |score| {
             if score.team_wipes == 0 {
                 score.multiplier = score.multiplier.saturating_sub(1);
@@ -1186,7 +1174,7 @@ impl SimWorld {
     }
 
     /// What the level's scripts did to the run and its players, by `roster`, in one step: the
-    /// players' flags and effects, and the end of the run.
+    /// players' flags and effects, the lost fights, and the end of the run.
     pub(super) fn act_on_run(&mut self, actions: &[(usize, LevelAction)], roster: &Roster) {
         for (_, action) in actions {
             match *action {
@@ -1209,6 +1197,7 @@ impl SimWorld {
                         self.script_effect(number, effect, on, seconds);
                     }
                 }
+                LevelAction::FightLost => self.score_team_wipe(),
                 LevelAction::Won => {
                     if let Some(expedition) = self.expedition_mut() {
                         expedition.won = true;
@@ -2160,6 +2149,7 @@ pub(super) mod tests {
                 slice_life_ms: None,
                 pulses: Vec::new(),
                 structures: false,
+                spares_downed: false,
                 rain: None,
                 touch: None,
                 thrown: None,
@@ -2898,7 +2888,7 @@ pub(super) mod tests {
         assert_eq!(value_of(&world, SCORE), 500);
         assert_eq!(value_of(&world, SCORE_NEGATIVE), 1);
         assert_eq!(value_of(&world, DEATHS), 1);
-        assert_eq!(value_of(&world, TEAM_WIPES), 0, "one player stands");
+        assert_eq!(value_of(&world, TEAM_WIPES), 0, "a death is no wipe");
         set_dead(&mut world, first, false);
         world.server_ms += 854 * MS_PER_S;
         world.complete_expedition_run();
@@ -2930,6 +2920,7 @@ pub(super) mod tests {
             set_dead(world, first, false);
             set_dead(world, second, false);
             world.tick_expedition_mode();
+            act(world, &[LevelAction::FightLost]);
         };
         wipe(&mut world);
         assert_eq!(value_of(&world, TEAM_WIPES), 1);
@@ -3032,6 +3023,30 @@ pub(super) mod tests {
             [PLAYING_STATUS],
             "an exit still leaves the lists"
         );
+    }
+
+    /// Retail: a downed player whose client left was dead in the same message.
+    #[test]
+    fn a_downed_player_who_goes_offline_is_dead_in_the_lists() {
+        const LETHAL: u32 = 1_000_000;
+        let mut world = opened();
+        for player in [PLAYER, OTHER] {
+            arrive(&mut world, player);
+        }
+        world.tick_expedition_mode();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let now_ms = world.last_now_ms;
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        vitals.health.take(LETHAL);
+        vitals.open_deaths_door(None, now_ms);
+        world.tick_expedition_mode();
+        assert_eq!(
+            statuses(&world),
+            [PLAYING_STATUS | DEATHS_DOOR_BIT, PLAYING_STATUS]
+        );
+        world.leave(&connection(PLAYER)).expect("left");
+        world.tick_expedition_mode();
+        assert_eq!(statuses(&world), [LOADED_BIT | DEAD_BIT, PLAYING_STATUS]);
     }
 
     /// Retail `gatherablesCollected`: each resource node gathered counts and adds the script's

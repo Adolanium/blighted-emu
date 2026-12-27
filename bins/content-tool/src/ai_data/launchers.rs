@@ -19,7 +19,7 @@ use nw_content::Tables;
 use nw_formats::objectstream::Element;
 use nw_world::effect_areas::slice_areas;
 use nw_world::level_script::{
-    AREA_SPAWNER_TYPE, NETWORK_POSITION_TYPE, SliceScript, SpawnerKind, slice_script,
+    AREA_SPAWNER_TYPE, NETWORK_POSITION_TYPE, SPARES_DOWNED, SliceScript, SpawnerKind, slice_script,
 };
 use nw_world::prefab_slices::{DELAYED_EVENT, PROJECTILE_SPAWNER};
 use nw_world::slice_components::{SlicePart, replicated_components};
@@ -280,6 +280,7 @@ fn hit(
         from_s,
         until_s: until_s.unwrap_or(lasts_s),
         structures: filters.meets_structures(filter),
+        spares_downed: part.flag(SPARES_DOWNED),
     })
 }
 
@@ -394,6 +395,7 @@ pub(super) fn launchers(
                 table: decoder.intern(table),
                 row: decoder.intern(row),
                 row_index: names.row_index(table, row)?,
+                spares_downed: spawner.flag(SPARES_DOWNED),
                 impact,
             };
             Some(SliceLauncher {

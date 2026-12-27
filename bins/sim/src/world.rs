@@ -187,6 +187,7 @@ mod points;
 mod progression;
 mod projectile;
 mod puzzles;
+mod pvp_track;
 mod quest_cooldowns;
 mod quest_credit;
 mod quest_objects;
@@ -288,7 +289,7 @@ pub use gm_chat::{GmChat, answer_lines};
 pub use gm_elsewhere::Elsewhere;
 pub use war_fight::CAPTURE_RADIUS_M as WAR_CAPTURE_RADIUS_M;
 
-use attack::{PendingMobSwing, Vitals};
+use attack::{Life, PendingMobSwing, Vitals};
 
 use crate::combat::{AttackOutcome, AttackRefusal, CombatSettings};
 use crate::login::{SessionIds, WorldIds, level_change_messages, login_level_info, login_messages};
@@ -1304,6 +1305,9 @@ struct Player {
     public_states: PublicStates,
     /// Server time of the first own state, the start of the own clock.
     own_spawned_ms: Option<u64>,
+    /// Server time of its last respawn or arrival. A revive does not count (retail, 56 of 56
+    /// revives at death's door).
+    lives_since_ms: Option<u64>,
     /// Moves of the player by the server so far.
     teleports: u8,
     /// Sim changes of the player since its first own state.
@@ -1340,6 +1344,8 @@ struct Player {
     rested: rested::RestedPool,
     /// Its town board state of each territory ([`community_goals`]).
     community_goals: Vec<nw_bus::CarriedCommunityGoal>,
+    /// Its PvP reward track ([`pvp_track`]).
+    pvp_track: pvp_track::PvpTrack,
     /// Its coins, and whether they changed since the last bundle.
     coins: u64,
     coins_changed: bool,
@@ -1562,6 +1568,15 @@ struct Player {
 }
 
 impl Player {
+    /// What the death recap of a player it kills shows of it now.
+    fn killer_facts(&self) -> nw_bus::KillerFacts {
+        nw_bus::KillerFacts {
+            company: self.social.company(),
+            pvp_rank: self.masteries.pvp_rank(),
+            weapon: self.gear.as_ref().and_then(Gear::killing_weapon),
+        }
+    }
+
     /// Its experience, coins, achievement bits, loot limit counts and loot tracker entries.
     fn progression(&self) -> PlayerProgression {
         PlayerProgression {
@@ -1628,6 +1643,7 @@ impl Player {
             away_ns: 0,
             held_weapon_option: self.gear.as_ref().map(Gear::active),
             community_goals: self.community_goals.clone(),
+            pvp_track: self.pvp_track.carried(self.masteries.pvp_rank()),
         }
     }
 
@@ -1650,6 +1666,7 @@ impl Player {
             items: self.gear.as_ref().map_or(0, Gear::version),
             mount: self.mount.list_version(),
             fishing: self.fishing.list_version(),
+            pvp_track: self.pvp_track.list_version(),
             ..self.travel.list_versions()
         }
     }
@@ -1689,6 +1706,17 @@ struct ReceivedGhost {
     mob: Option<MobGhost>,
     /// A player's state, for the players who see it.
     player: Option<PlayerGhost>,
+}
+
+impl ReceivedGhost {
+    /// the life of the player
+    fn life(&self) -> Life {
+        match &self.player {
+            Some(player) if player.downed => Life::DeathsDoor,
+            Some(player) if player.health == 0 => Life::Dead,
+            _ => Life::Alive,
+        }
+    }
 }
 
 /// The players of one sim.
@@ -1922,6 +1950,8 @@ pub struct SimWorld {
     arena_matches: arena_match::ArenaMatches,
     /// The company names and crests read from the world database ([`company_looks`]).
     company_looks: company_looks::CompanyLooks,
+    /// The players that left lately, for the recap of a player they still kill.
+    gone_killers: attack::GoneKillers,
     /// The matchmaking queue calls for the director since the last tick ([`queue`]).
     queue_calls: Vec<nw_bus::QueueCall>,
     /// The projectiles mobs fired, on their way to where they aimed.
@@ -2200,6 +2230,7 @@ impl SimWorld {
             duels: duel::Duels::default(),
             arena_matches: arena_match::ArenaMatches::default(),
             company_looks: company_looks::CompanyLooks::default(),
+            gone_killers: attack::GoneKillers::default(),
             queue_calls: Vec::new(),
             mob_shots: Vec::new(),
             mob_beams: mob_beams::MobBeams::default(),
@@ -2725,6 +2756,7 @@ impl SimWorld {
             player.mount.go_on_from(motion.mount);
             if let Some(own) = motion.own {
                 player.own_spawned_ms = Some(own.spawn_ms);
+                player.lives_since_ms = Some(own.lives_since_ms);
                 player.state_number = own
                     .number
                     .map(|(number, since_ms)| StateNumber { number, since_ms });
@@ -3051,8 +3083,27 @@ impl SimWorld {
         }
     }
 
-    /// Removes a player.
+    /// Removes a player whose own client left, or that was kicked: a downed one dies
+    /// ([`Self::leave_deaths_door_dead`]).
     pub fn leave(&mut self, connection: &ConnectionRef) -> Option<Departure> {
+        let entity = *self.by_connection.get(connection)?;
+        self.leave_deaths_door_dead(entity);
+        self.leave_body(connection)
+    }
+
+    /// Removes a player because a server stops: that is no death, and a downed one has no wear and
+    /// gives no kill. Its body goes at once, so no hit, no effect and no ground can kill it after
+    /// its save. The save of a downed one holds no health, so it comes back at the respawn screen.
+    pub fn leave_at_a_stop(&mut self, connection: &ConnectionRef) -> Option<Departure> {
+        let entity = *self.by_connection.get(connection)?;
+        let departure = self.leave_body(connection);
+        self.left_connections.remove(connection);
+        self.despawn_player(entity);
+        departure
+    }
+
+    /// The player of `connection` is gone; its body stays for [`LINGER_MS`].
+    fn leave_body(&mut self, connection: &ConnectionRef) -> Option<Departure> {
         let entity = *self.by_connection.get(connection)?;
         if let Some(player) = self.world.get::<Player>(entity) {
             let at = player.tracked.position();
@@ -3145,13 +3196,14 @@ impl SimWorld {
 
     /// Takes the body of player `entity` out of this world, with its raw id.
     fn despawn_player(&mut self, entity: Entity) {
+        self.note_gone_killer(entity);
         if let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) {
             nw_messages::release_raw_id(self.raw_ids, number);
         }
         self.world.despawn(entity);
     }
 
-    /// Removes every player of a gateway.
+    /// Removes every player of a gateway that stopped.
     pub fn leave_gateway(&mut self, gateway: &BusId) -> Vec<Departure> {
         let connections: Vec<ConnectionRef> = self
             .by_connection
@@ -3217,7 +3269,7 @@ impl SimWorld {
         if *from == self.me.id {
             return;
         }
-        let entities = entities
+        let entities: Vec<ReceivedGhost> = entities
             .into_iter()
             .filter(|ghost| ghost.position.is_finite())
             .map(|ghost| ReceivedGhost {
@@ -3227,6 +3279,25 @@ impl SimWorld {
                 player: ghost.player,
             })
             .collect();
+        // a player who lives again starts anew with the mobs, as one of this sim does
+        let fallen: HashSet<u64> = self
+            .ghosts
+            .get(from)
+            .into_iter()
+            .flat_map(|ghosts| &ghosts.entities)
+            .filter(|ghost| ghost.life() != Life::Alive)
+            .map(|ghost| ghost.entity)
+            .collect();
+        let companies = entities
+            .iter()
+            .filter_map(|ghost| ghost.player.as_ref()?.killer.company)
+            .map(Uuid::from_bytes);
+        self.ask_company_ids(companies);
+        for ghost in &entities {
+            if fallen.contains(&ghost.entity) && ghost.life() == Life::Alive {
+                self.mobs.forget(ghost.entity);
+            }
+        }
         self.ghosts.insert(
             from.clone(),
             ReceivedGhosts {
@@ -3298,6 +3369,7 @@ impl SimWorld {
             nw_messages::renew_raw_id(entity);
             self.recard(entity);
             self.mob_effects.remove(&entity);
+            self.kill_credits.forget(entity);
         }
         for entity in self.mobs.take_slept() {
             self.mob_timelines.forget(entity);
@@ -3510,6 +3582,7 @@ impl SimWorld {
         let mut mob_hits = self.mob_hits(intents, now_ms);
         // after its swings of the same moment: a dead mob hits nobody
         mob_hits.extend(self.mob_self_hits(now_ms));
+        mob_hits.extend(self.mob_own_deaths(now_ms));
         mob_hits.extend(self.mob_shots_due(now_ms));
         mob_hits.extend(self.tick_mob_beams(now_ms));
         mob_hits.extend(self.tick_launchers(now_ms));
@@ -3596,6 +3669,7 @@ impl SimWorld {
         groups.play(PlayGroup::Abilities);
         self.tick_meta_achievements();
         self.tick_seasons();
+        self.tick_pvp_track();
         self.send_owed_inventories();
         self.tick_travel(now_ms);
         self.tick_phasing();
@@ -3627,38 +3701,54 @@ impl SimWorld {
     }
 
     /// The players a mob may meet, of this sim and of the ghosts near it: a downed one too, as a
-    /// mob's hit finishes it (retail `NH-MSQ-5.1`), but no dead one.
+    /// mob's finisher ends it, but no dead one.
     fn players_seen(&mut self) -> Vec<Seen> {
+        let players = self.players_and_lives().into_iter();
+        players
+            .filter(|(_, life)| *life != Life::Dead)
+            .map(|(seen, _)| seen)
+            .collect()
+    }
+
+    /// every player of this sim and of the ghosts near it, with its life
+    fn players_and_lives(&mut self) -> Vec<(Seen, Life)> {
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-        let own = query
-            .iter(&self.world)
-            .filter(|(_, _, vitals)| !vitals.is_dead())
-            .map(|(player, body, _)| Seen {
+        let own = query.iter(&self.world).map(|(player, body, vitals)| {
+            let seen = Seen {
                 entity: player.number,
                 position: body.motion.position(),
                 facing: player.body_facing(),
-            });
+            };
+            (seen, vitals.life())
+        });
         let ghosts = self.ghosts.values().flat_map(|ghosts| &ghosts.entities);
-        let next_door = ghosts
-            .filter(|ghost| {
-                ghost.mob.is_none()
-                    && ghost
-                        .player
-                        .as_ref()
-                        .is_none_or(|player| player.health > 0 || player.downed)
-            })
-            .map(|ghost| Seen {
+        let next_door = ghosts.filter(|ghost| ghost.mob.is_none()).map(|ghost| {
+            let player = ghost.player.as_ref();
+            let seen = Seen {
                 entity: ghost.entity,
                 position: ghost.position,
-                facing: ghost.player.as_ref().and_then(|player| player.facing),
-            });
+                facing: player.and_then(|player| player.facing),
+            };
+            (seen, ghost.life())
+        });
         own.chain(next_door).collect()
     }
 
     /// Runs the mobs with the living players of this sim and the player ghosts of others; each
     /// mob reads the status effects held on it, and those its tree put on it join them.
     fn tick_mobs(&mut self, now_ms: u64) -> Vec<MobAttackIntent> {
-        let seen = self.players_seen();
+        let mut seen = Vec::new();
+        let (mut downed, mut dead) = (Vec::new(), Vec::new());
+        for (player, life) in self.players_and_lives() {
+            match life {
+                Life::Alive => seen.push(player),
+                Life::DeathsDoor => {
+                    downed.push(player.entity);
+                    seen.push(player);
+                }
+                Life::Dead => dead.push(player),
+            }
+        }
         self.forget_gone_objects();
         self.share_mob_effects();
         let stealthed = self
@@ -3669,6 +3759,7 @@ impl SimWorld {
             .map(|player| player.number)
             .collect();
         self.mobs.set_stealthed(stealthed);
+        self.mobs.set_fallen(downed, dead);
         let intents = self
             .mobs
             .tick(&seen, now_ms, &*self.mob_ground, self.settings.tick_threads);
@@ -4460,7 +4551,12 @@ impl SimWorld {
                         Some(if points {
                             mastery.checked_points(experience)
                         } else {
-                            u32::from(mastery.rank_of(experience).0)
+                            // the PvP rank is the reward track's, not one of the points
+                            u32::from(if mastery.id.eq_ignore_ascii_case(game_event_log::PVP_XP) {
+                                player.masteries.pvp_rank()
+                            } else {
+                                mastery.rank_of(experience).0
+                            })
                         })
                     }
                 };
@@ -5873,19 +5969,15 @@ impl SimWorld {
         if let Some(cells) = &self.cells {
             let radius = self.settings.interest_radius_m;
             let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-            // A dead player is no ghost: the mobs of other sims forget it too. They keep a downed
-            // one as a target, as the mobs here do.
-            for (player, body, vitals) in query
-                .iter(&self.world)
-                .filter(|(_, _, vitals)| !vitals.is_dead())
-            {
+            // a dead player too: the mobs of other sims keep it as the mobs here do
+            for (player, body, vitals) in query.iter(&self.world) {
                 let position = body.motion.position();
                 let near = cells.sims_near(position, radius);
                 if near.is_empty() {
                     continue;
                 }
-                let ghost =
-                    Self::replica_source(player, vitals, self.server_ms, &self.content).ghost();
+                let ghost = Self::replica_source(player, vitals, self.server_ms, &self.content)
+                    .ghost(player.killer_facts());
                 for sim in near {
                     lists.entry(sim.id.clone()).or_default().push(Ghost {
                         entity: player.number,
@@ -6293,6 +6385,7 @@ impl SimWorld {
                         PublicStates::default()
                     }),
                     own_spawned_ms: None,
+                    lives_since_ms: None,
                     teleports: 0,
                     migrations: 0,
                     encumbered: false,
@@ -6314,6 +6407,12 @@ impl SimWorld {
                         arrival.progression.away_ns,
                     ),
                     community_goals: arrival.progression.community_goals.clone(),
+                    pvp_track: pvp_track::PvpTrack::arrive(
+                        &arrival.progression.pvp_track,
+                        &self.content.kits,
+                        arrival.character,
+                        arrival.list_versions.pvp_track.max(FIRST_VERSION),
+                    ),
                     coins: arrival.progression.coins,
                     coins_changed: false,
                     coin_changes: Vec::new(),
@@ -6327,6 +6426,7 @@ impl SimWorld {
                         &self.content.progression,
                         arrival.mastery_versions,
                     )
+                    .with_pvp_rank(arrival.progression.pvp_track.rank)
                     .with_points(
                         &arrival.progression.weapon_points,
                         &self.content.progression,
@@ -6506,7 +6606,7 @@ impl SimWorld {
     fn leave_all(&mut self, connections: &[ConnectionRef]) -> Vec<Departure> {
         connections
             .iter()
-            .filter_map(|connection| self.leave(connection))
+            .filter_map(|connection| self.leave_at_a_stop(connection))
             .collect()
     }
 
@@ -6965,6 +7065,7 @@ impl Neighbourhood<'_> {
                     player.own_extras = replica::ExtrasEcho::after_card(OWN_MIGRATION_EXTRAS);
                 } else {
                     player.own_spawned_ms = Some(self.server_time);
+                    player.lives_since_ms = Some(self.server_time);
                     player.slayer.spawned();
                     player.own_extras = replica::ExtrasEcho::after_card(OWN_SPAWN_EXTRAS);
                 }
@@ -7944,6 +8045,7 @@ fn handoff_offer(
             mount: player.mount.carried_motion(),
             own: player.own_spawned_ms.map(|spawn_ms| OwnStream {
                 spawn_ms,
+                lives_since_ms: player.lives_since_ms.unwrap_or(spawn_ms),
                 number: player
                     .state_number
                     .map(|state| (state.number, state.since_ms)),
@@ -8049,6 +8151,7 @@ pub(crate) mod tests {
     use nw_carrier::sender::MAX_CHUNK_PAYLOAD;
     use nw_content::gathering::{Gatherable, Gatherables};
     use nw_content::loot::{LootContext, LootRow, LootSource, LootTables, MobLoot, MobLootRow};
+    use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
     use nw_messages::{
         ALC_TYPE_INDEX, ClientControls, ClientKey, GDE_METADATA_TYPE_INDEX, InputDevice,
         InputPosition, LOCAL_PLAYER_INTEREST, LOGIN_MESSAGE_TYPES, LOOK_CHOICES, MemberState,
@@ -8634,6 +8737,17 @@ pub(crate) mod tests {
         positions_seen_by(world, outgoing, who)
             .into_iter()
             .map(|(number, _)| number)
+            .collect()
+    }
+
+    /// The killers that the death recaps of player `number` name, of the messages of `world` now.
+    pub(super) fn named_killers(world: &mut SimWorld, number: u64) -> Vec<String> {
+        let messages = messages_to(&world.take_messages(), number).into_iter();
+        messages
+            .filter_map(|message| match message {
+                ServerMessage::DeathRecap(recap) => String::from_utf8(recap.killer_name).ok(),
+                _ => None,
+            })
             .collect()
     }
 
@@ -13129,7 +13243,7 @@ pub(crate) mod tests {
     fn a_jump_on_an_open_world_jump_pad_launches_the_body_and_one_beside_it_does_not() {
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
-        use nw_world::effect_areas::{AreaRules, EffectArea};
+        use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
         const PAD_EFFECT: &str = "GM_JumpPad_High";
         const PAD_RADIUS_M: f32 = 1.4;
         const PAD_SCALAR: f64 = 0.85;
@@ -13209,6 +13323,9 @@ pub(crate) mod tests {
                         remove_on_exit: true,
                         ..AreaRules::default()
                     },
+                    targets: AreaTargets::All,
+                    plays: None,
+                    boxed: false,
                 }],
             );
             join(&mut world, 1, PLAYER_X);
@@ -14937,7 +15054,7 @@ pub(crate) mod tests {
                     second_playing: None,
                     second_stopped: false,
                 }),
-                ..replica::tests::source().ghost()
+                ..replica::tests::source().ghost(nw_bus::KillerFacts::default())
             }),
         };
         world.set_ghosts(&slot("sim-b").id, vec![ghost.clone()], NOW);
@@ -15890,6 +16007,7 @@ pub(crate) mod tests {
             content: Some(nw_content::loot::loot_level(TEST_LEVEL)),
             player: None,
             poi: None,
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
         };
@@ -17560,6 +17678,7 @@ pub(crate) mod tests {
             items: 45,
             mount: 7,
             fishing: 30,
+            pvp_track: 9,
         };
         offer.list_versions = carried;
         let mut new = world_of("sim-b", settings(MANY, MAX_PLAYERS));
@@ -17578,7 +17697,8 @@ pub(crate) mod tests {
                 && held.iter().all(|versions| versions.mount > carried.mount
                     && versions.lists >= carried.lists
                     && versions.board >= carried.board
-                    && versions.fishing >= carried.fishing),
+                    && versions.fishing >= carried.fishing
+                    && versions.pvp_track >= carried.pvp_track),
             "the client drops a list that is not newer than its own: {held:?}"
         );
         for step in 1..=3 {
@@ -17612,6 +17732,7 @@ pub(crate) mod tests {
         if let Some(motion) = offer.motion.as_mut() {
             motion.own = Some(OwnStream {
                 spawn_ms: SERVER_TIME,
+                lives_since_ms: SERVER_TIME,
                 number: None,
                 teleports: 0,
                 migrations: 0,
@@ -17795,6 +17916,7 @@ pub(crate) mod tests {
             mob: Some(MobGhost {
                 health: 900,
                 max_health: 1000,
+                health_multiplier: PLAIN_STAT_MULTIPLIER,
                 returning: false,
                 vitals_id: 1,
                 category_id: 2,
@@ -18460,6 +18582,22 @@ pub(crate) mod tests {
         assert!(gap > -OVERLAP_SLACK_M, "closest {closest} m, gap {gap} m");
     }
 
+    /// a tornado's filter does not block the player's
+    #[test]
+    fn a_player_runs_through_a_creature_that_players_pass() {
+        const THROUGH_M: f32 = 0.2;
+        let mut world = world_for_a_run(0.0);
+        let id = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
+        let tornado = crate::mobs::CreatureBody {
+            passes_players: true,
+            ..crate::mobs::DEFAULT_MOB_BODY.into()
+        };
+        let bodies = crate::mobs::MobBodies::new([], [(id, tornado)]);
+        world.mobs.set_bodies(Arc::new(bodies));
+        let (closest, _) = run_at_a_mob(&mut world, RUN_PAST_RECORDS);
+        assert!(closest < THROUGH_M, "closest {closest} m");
+    }
+
     /// A creature whose capsule lies along its body stops the player along its whole middle
     /// line, on the keys and on the pad: head on at the end of its line, from the side at its
     /// radius. Live 2026-12-12 03:09:33.6: the client stopped a player's mount 1.91 m from the
@@ -18504,16 +18642,20 @@ pub(crate) mod tests {
 
     /// Client trace of 2026-12-26, records 14596 to 14629: a player touched a goat of scale 1.3
     /// 1.45 m from its place, where its ball ends; the server let it to 1.06 m and pulled it.
+    /// Its own body (0.25 m) and the default one (0.5 m) both end inside the ball.
     #[test]
     fn a_player_running_at_a_goat_stops_at_its_ball() {
         /// The goat's ball (`slices/characters/goat.dynamicslice`).
         const AHEAD_MM: i32 = 150;
         const UP_MM: i32 = 500;
         const RADIUS_MM: u32 = 650;
+        const BODY_RADII_M: [f32; 2] = [0.25, 0.5];
         const STOP_SLACK_M: f32 = 0.05;
         let goat = nw_formats::objectstream::lowercase_crc32(TEST_MOB);
         // the goat faces the player or looks away
-        for (facing, at_m) in [(1, 0.8), (-1, 0.5)] {
+        let ways = [(1, 0.8), (-1, 0.5)];
+        let cases = BODY_RADII_M.map(|radius_m| ways.map(|way| (radius_m, way)));
+        for (radius_m, (facing, at_m)) in cases.into_iter().flatten() {
             let mut world = world_for_a_run(0.0);
             let mob = crate::mobs::mob_entity(0);
             let yaw = world.mobs.facing(mob).expect("a tree");
@@ -18524,20 +18666,21 @@ pub(crate) mod tests {
                 middle_mm: [ahead[0] * facing, ahead[1] * facing, UP_MM],
                 radius_mm: RADIUS_MM,
             };
-            world
-                .mobs
-                .set_bodies(Arc::new(crate::mobs::MobBodies::default().with_repulsors(
-                    crate::mobs::ByLook::new([], [(goat, [ball][..].into())]),
-                )));
+            let own = crate::mobs::MobBody {
+                radius_m,
+                ..crate::mobs::DEFAULT_MOB_BODY
+            };
+            let balls = crate::mobs::ByLook::new([], [(goat, [ball][..].into())]);
+            let bodies = crate::mobs::MobBodies::new([], [(goat, own)]).with_repulsors(balls);
+            world.mobs.set_bodies(Arc::new(bodies));
             let scale = world.mobs.model_scale(mob);
-            // a hit on the goat still lands on the capsule it had
-            let struck_m = world.mobs.capsule(mob).radius_m;
-            assert_eq!(struck_m, crate::mobs::DEFAULT_MOB_CAPSULE.radius_m * scale);
+            // a hit on the goat still lands on its capsule
+            assert_eq!(world.mobs.capsule(mob).radius_m, radius_m * scale);
             let want_m = at_m * scale + nw_sim_core::character::PLAYER_RADIUS_M;
             let (closest, _) = run_at_a_mob(&mut world, RUN_PAST_RECORDS);
             assert!(
                 (closest - want_m).abs() < STOP_SLACK_M,
-                "facing {facing}: closest {closest} m, want {want_m} m"
+                "body {radius_m} facing {facing}: closest {closest} m, want {want_m} m"
             );
         }
     }

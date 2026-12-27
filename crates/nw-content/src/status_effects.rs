@@ -24,6 +24,7 @@ use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
 use crate::character_points::ATTRIBUTE_COUNT;
+use crate::combat::DamageCategory;
 use crate::generated::{AbilityData, StatusEffectData};
 use crate::mutations::non_empty;
 use crate::passive_abilities::Compare;
@@ -38,6 +39,15 @@ const MOD_SEPARATOR: char = '=';
 const HIT_TAKEN_CONDITION: &str = "OnHitTaken";
 /// Milliseconds per second.
 const MS_PER_SECOND: f64 = 1_000.0;
+/// Separates the limits of a `ValueLimits` cell, and each value's column from its limit
+/// (`PhysicalArmor:-0.7,ElementalArmor:-0.7`).
+const LIMIT_SEPARATOR: char = ',';
+const LIMIT_VALUE_SEPARATOR: char = ':';
+/// The start of the column of a damage type's `Dmg*` and `Abs*` value in a `ValueLimits` cell.
+const DAMAGE_LIMIT_PREFIX: &str = "DMG";
+const ABSORPTION_LIMIT_PREFIX: &str = "ABS";
+/// A `DMG*` limit is a multiple of the hit (`Weaken` 0.5), its column the share added to 1.
+const PLAIN_DAMAGE: f64 = 1.0;
 /// The stack limit of an effect whose `StackMax` is empty (567 rows): one stack.
 const DEFAULT_STACK_MAX: u8 = 1;
 
@@ -297,6 +307,71 @@ fn progression_shares(cell: Option<&str>) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// a value of the held effects whose sum a category can limit (`ValueLimits` of
+/// `StatusEffectCategoryData`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitedValue {
+    /// `Dmg*` of a damage type (`IntID`)
+    Damage(u8),
+    /// `Abs*` of a damage type (`IntID`)
+    Absorption(u8),
+    /// `PhysicalArmor`
+    PhysicalArmor,
+    /// `ElementalArmor`
+    ElementalArmor,
+    /// `MoveSpeedMod`
+    MoveSpeed,
+    /// `SprintSpeedMod`
+    SprintSpeed,
+    /// `StaminaRate`
+    StaminaRate,
+    /// `MaxHealth`
+    MaxHealth,
+    /// `HealMod`
+    Heal,
+    /// `ConsumableHealMod`
+    ConsumableHeal,
+    /// `NonConsumableHealMod`
+    NonConsumableHeal,
+    /// `HealScalingValueMultiplier`
+    OutgoingHeal,
+    /// `FactionReputationMod`
+    FactionReputation,
+    /// `FactionTokensMod`
+    FactionTokens,
+    /// `AzothMod`
+    Azoth,
+}
+
+impl LimitedValue {
+    /// the value of `column`; `None` for a column no rule reads (the fishing rolls,
+    /// `EffectDurationMods`: -0.9, no load goes past -0.2)
+    fn of(column: &str, damage_type: impl Fn(&str) -> Option<u8>) -> Option<Self> {
+        if let Some(name) = column.strip_prefix(DAMAGE_LIMIT_PREFIX) {
+            return damage_type(name).map(Self::Damage);
+        }
+        if let Some(name) = column.strip_prefix(ABSORPTION_LIMIT_PREFIX) {
+            return damage_type(name).map(Self::Absorption);
+        }
+        Some(match column {
+            "PhysicalArmor" => Self::PhysicalArmor,
+            "ElementalArmor" => Self::ElementalArmor,
+            "MoveSpeedMod" => Self::MoveSpeed,
+            "SprintSpeedMod" => Self::SprintSpeed,
+            "StaminaRate" => Self::StaminaRate,
+            "MaxHealth" => Self::MaxHealth,
+            "HealMod" => Self::Heal,
+            "ConsumableHealMod" => Self::ConsumableHeal,
+            "NonConsumableHealMod" => Self::NonConsumableHeal,
+            "HealScalingValueMultiplier" => Self::OutgoingHeal,
+            "FactionReputationMod" => Self::FactionReputation,
+            "FactionTokensMod" => Self::FactionTokens,
+            "AzothMod" => Self::Azoth,
+            _ => return None,
+        })
+    }
+}
+
 /// The rules of one status effect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusEffectRule {
@@ -336,6 +411,8 @@ pub struct StatusEffectRule {
     pub potency_per_level: Option<f64>,
     /// `EffectCategories`, lowercase.
     pub categories: Vec<String>,
+    /// the `ValueLimits` of its categories, as sums: `Weaken` holds a `Dmg*` sum at -0.5
+    pub value_limits: Vec<(LimitedValue, f64)>,
     /// `RemoveStatusEffectCategories`: its application ends the effects of these categories.
     pub remove_categories: Vec<String>,
     /// `RemoveStatusEffects`: its application ends these effects (CRC-32 of the lowercase ids).
@@ -359,6 +436,8 @@ pub struct StatusEffectRule {
     pub stamina: f64,
     /// The `DamageTypeData` `IntID` of its `DamageType`.
     pub damage_type: Option<u8>,
+    /// which armor takes its damage off: the `Category` of its `DamageType`
+    pub damage_category: DamageCategory,
     /// `RemoveOnDeath`.
     pub remove_on_death: bool,
     /// `RemoveOnRespawn`.
@@ -432,6 +511,8 @@ pub struct StatusEffectRule {
     /// `CastSpell`: the spell its holder casts as it gets the effect
     /// (`AI_GraveDigger_SiphonSpell` casts `AI_GraveDigger_Siphon`).
     pub cast_spell: Option<String>,
+    /// `TargetOwnsSpell`: that spell belongs to the holder, not to who gave the effect.
+    pub target_owns_spell: bool,
     /// The `MOD*` columns: the points added to each attribute, in
     /// [`crate::character_points::ATTRIBUTE_NAMES`] order (the `Food*` meals 10 to 24).
     pub attribute_mods: [i64; ATTRIBUTE_COUNT],
@@ -463,10 +544,19 @@ pub struct StatusEffectRule {
     pub elemental_armor: f64,
     /// `HealthRate`: the share added to the holder's health regen (`Erosion_lv1` -0.5).
     pub health_rate: f64,
+    /// `MaxHealthMod`: the share added to the holder's max health (`AI_Swamp_Dryad_Death_Buff`,
+    /// the eaten bag's, 0.25).
+    pub max_health_mod: f64,
     /// What it keeps its holder from doing.
     pub control: Control,
     /// `RemoveOnDeathsDoor`: it ends when its holder goes to death's door.
     pub remove_on_deaths_door: bool,
+    /// `DamageSkipsDeathsDoor`: its damage kills a player at once, not to death's door first (the
+    /// kill pits' `Dungeon_FallToDeath`).
+    pub skips_deaths_door: bool,
+    /// `IgnoreInvulnerable`: its damage reaches a holder that takes no damage else (a player in a
+    /// cutscene)
+    pub ignores_shields: bool,
     /// `RemoveOnDeathsDoorRevive`: it ends when its holder gets up from death's door.
     pub remove_on_deaths_door_revive: bool,
     /// `OnDeathStatusEffect`: added when its holder dies (CRC-32 of the lowercase ids).
@@ -636,6 +726,39 @@ impl StatusEffectRule {
         self.categories.iter().any(|own| own == category)
     }
 
+    /// what one stack adds to the sum of `value`
+    pub fn limited(&self, value: LimitedValue) -> f64 {
+        let of_type = |values: &[(u8, f64)], tag| {
+            let own = values.iter().filter(|(own, _)| *own == tag);
+            own.map(|(_, value)| value).sum::<f64>()
+        };
+        match value {
+            LimitedValue::Damage(tag) => of_type(&self.damage_mods, tag),
+            LimitedValue::Absorption(tag) => of_type(&self.absorption, tag),
+            LimitedValue::PhysicalArmor => self.physical_armor,
+            LimitedValue::ElementalArmor => self.elemental_armor,
+            LimitedValue::MoveSpeed => self.move_speed_mod,
+            LimitedValue::SprintSpeed => self.sprint_speed_mod,
+            LimitedValue::StaminaRate => self.stamina_rate,
+            LimitedValue::MaxHealth => self.max_health_mod,
+            LimitedValue::Heal => self.heal_mod,
+            LimitedValue::ConsumableHeal => self.consumable_heal_mod,
+            LimitedValue::NonConsumableHeal => self.non_consumable_heal_mod,
+            LimitedValue::OutgoingHeal => self.outgoing_heal_mod,
+            LimitedValue::FactionReputation => self.rewards.faction_reputation,
+            LimitedValue::FactionTokens => self.rewards.faction_tokens,
+            LimitedValue::Azoth => self.rewards.azoth,
+        }
+    }
+
+    /// the limits its categories give `value`, below 0 a lower one, above 0 an upper one
+    pub fn limits_of(&self, value: LimitedValue) -> impl Iterator<Item = f64> + '_ {
+        self.value_limits
+            .iter()
+            .filter(move |(own, _)| *own == value)
+            .map(|(_, limit)| *limit)
+    }
+
     /// Whether it changes the vitals at its changes.
     pub fn changes_vitals(&self) -> bool {
         self.health != 0.0
@@ -742,6 +865,8 @@ pub struct EffectSourceRow {
     pub equip_ability: Option<String>,
     /// `CastSpell`.
     pub cast_spell: Option<String>,
+    /// `TargetOwnsSpell`.
+    pub target_owns_spell: bool,
     /// The `MOD*` columns, in [`crate::character_points::ATTRIBUTE_NAMES`] order.
     pub attribute_mods: [Option<i64>; ATTRIBUTE_COUNT],
     /// `CritChanceModifier`.
@@ -764,10 +889,16 @@ pub struct EffectSourceRow {
     pub elemental_armor: Option<f64>,
     /// `HealthRate`.
     pub health_rate: Option<f64>,
+    /// `MaxHealthMod`.
+    pub max_health_mod: Option<f64>,
     /// The control flag columns.
     pub control: Control,
     /// `RemoveOnDeathsDoor` is set.
     pub remove_on_deaths_door: bool,
+    /// `DamageSkipsDeathsDoor` is set.
+    pub skips_deaths_door: bool,
+    /// `IgnoreInvulnerable` is set.
+    pub ignores_shields: bool,
     /// `RemoveOnDeathsDoorRevive` is set.
     pub remove_on_deaths_door_revive: bool,
     /// `OnDeathStatusEffect`.
@@ -936,6 +1067,7 @@ impl EffectSourceRow {
             equipped_block_stamina: None,
             equip_ability: row.equip_ability.as_deref().and_then(non_empty),
             cast_spell: row.cast_spell.as_deref().and_then(non_empty),
+            target_owns_spell: row.target_owns_spell == Some(true),
             attribute_mods: [
                 row.mod_constitution,
                 row.mod_focus,
@@ -953,6 +1085,7 @@ impl EffectSourceRow {
             physical_armor: row.physical_armor,
             elemental_armor: row.elemental_armor,
             health_rate: row.health_rate,
+            max_health_mod: row.max_health_mod,
             control: Control {
                 no_dodge: set(row.no_dodge),
                 stunned: set(row.stunned),
@@ -963,6 +1096,8 @@ impl EffectSourceRow {
                 no_run: set(row.no_run),
             },
             remove_on_deaths_door: set(row.remove_on_deaths_door),
+            skips_deaths_door: row.damage_skips_deaths_door == Some(true),
+            ignores_shields: row.ignore_invulnerable == Some(true),
             remove_on_deaths_door_revive: set(row.remove_on_deaths_door_revive),
             on_death: row.on_death_status_effect.clone(),
             initial_stacks: row.initial_stack_size,
@@ -996,10 +1131,12 @@ pub struct HitEffectRow {
 pub struct StatusEffectSource {
     /// Every `StatusEffectData` row of every table, in table order.
     pub effects: Vec<EffectSourceRow>,
-    /// The `DamageTypeData` rows: (`TypeID`, `IntID`).
-    pub damage_types: Vec<(String, u8)>,
+    /// The `DamageTypeData` rows: (`TypeID`, `IntID`, `Category`).
+    pub damage_types: Vec<(String, u8, DamageCategory)>,
     /// The attack rows that put effects on their target.
     pub hit_effects: Vec<HitEffectRow>,
+    /// the `StatusEffectCategoryData` rows with limits: (`StatusEffectCategoryID`, `ValueLimits`)
+    pub category_limits: Vec<(String, String)>,
 }
 
 impl StatusEffectSource {
@@ -1051,7 +1188,11 @@ impl StatusEffectSource {
                 .damage_type_data
                 .iter()
                 .flat_map(|table| &table.rows)
-                .filter_map(|row| Some((row.type_id.clone(), u8::try_from(row.int_id).ok()?)))
+                .filter_map(|row| {
+                    let tag = u8::try_from(row.int_id).ok()?;
+                    let category = DamageCategory::of(&row.category);
+                    Some((row.type_id.clone(), tag, category))
+                })
                 .collect(),
             hit_effects: tables
                 .damage_data
@@ -1066,6 +1207,15 @@ impl StatusEffectSource {
                             .clone()
                             .filter(|cell| !cell.trim().is_empty())?,
                     })
+                })
+                .collect(),
+            category_limits: tables
+                .status_effect_category_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let limits = row.value_limits.clone()?;
+                    Some((row.status_effect_category_id.clone(), limits))
                 })
                 .collect(),
         }
@@ -1115,10 +1265,15 @@ impl StatusEffectRules {
             .map(|row| lowercase_crc32(&row.status_id))
             .collect();
         sorted.sort_unstable();
-        let damage_types: HashMap<String, u8> = source
+        let damage_types: HashMap<String, (u8, DamageCategory)> = source
             .damage_types
             .iter()
-            .map(|(name, id)| (name.to_lowercase(), *id))
+            .map(|(name, id, category)| (name.to_lowercase(), (*id, *category)))
+            .collect();
+        let category_limits: HashMap<String, Vec<(LimitedValue, f64)>> = source
+            .category_limits
+            .iter()
+            .map(|(category, cell)| (category.to_lowercase(), value_limits(cell, &damage_types)))
             .collect();
         let mut by_crc = HashMap::new();
         for row in &source.effects {
@@ -1130,7 +1285,15 @@ impl StatusEffectRules {
             let Ok(key) = u16::try_from(sorted.partition_point(|other| *other < crc)) else {
                 continue;
             };
-            by_crc.insert(crc, rule(row, crc, key, &damage_types));
+            let mut rule = rule(row, crc, key, &damage_types);
+            rule.value_limits = rule
+                .categories
+                .iter()
+                .filter_map(|category| category_limits.get(category))
+                .flatten()
+                .copied()
+                .collect();
+            by_crc.insert(crc, rule);
         }
         let on_hit = source
             .hit_effects
@@ -1191,20 +1354,40 @@ impl StatusEffectRules {
     }
 }
 
+/// the limits of a `ValueLimits` cell, as sums; a 0 is no limit (`FUN_1467f13a0` passes over it)
+fn value_limits(
+    cell: &str,
+    damage_types: &HashMap<String, (u8, DamageCategory)>,
+) -> Vec<(LimitedValue, f64)> {
+    let damage_type = |name: &str| damage_types.get(&name.to_lowercase()).map(|(tag, _)| *tag);
+    cell.split(LIMIT_SEPARATOR)
+        .filter_map(|entry| {
+            let (column, limit) = entry.split_once(LIMIT_VALUE_SEPARATOR)?;
+            let value = LimitedValue::of(column.trim(), damage_type)?;
+            let limit: f64 = limit.trim().parse().ok()?;
+            (limit != 0.0).then_some(match value {
+                LimitedValue::Damage(_) => (value, limit - PLAIN_DAMAGE),
+                _ => (value, limit),
+            })
+        })
+        .collect()
+}
+
 /// The rule of `row`, the effect of CRC-32 `crc` and wire key `key`.
 fn rule(
     row: &EffectSourceRow,
     crc: u32,
     key: u16,
-    damage_types: &HashMap<String, u8>,
+    damage_types: &HashMap<String, (u8, DamageCategory)>,
 ) -> StatusEffectRule {
     let ms = |seconds: f64| (seconds * MS_PER_SECOND).round() as u64;
     let positive_ms = |seconds: Option<f64>| seconds.filter(|seconds| *seconds > 0.0).map(ms);
     let type_of = |name: &str| damage_types.get(&name.trim().to_lowercase()).copied();
+    let own_type = row.damage_type.as_deref().and_then(type_of);
     let typed = |values: &[(String, f64)]| {
         values
             .iter()
-            .filter_map(|(name, value)| Some((type_of(name)?, *value)))
+            .filter_map(|(name, value)| Some((type_of(name)?.0, *value)))
             .collect()
     };
     StatusEffectRule {
@@ -1228,6 +1411,7 @@ fn rule(
         potency_max: row.potency_max.filter(|max| *max > 0.0),
         potency_per_level: row.potency_per_level.filter(|per_level| *per_level != 0.0),
         categories: names(row.categories.as_deref()),
+        value_limits: Vec::new(),
         remove_categories: names(row.remove_categories.as_deref()),
         remove_effects: ids(row.remove_effects.as_deref()),
         blocked_by: names(row.antirequisite_categories.as_deref()),
@@ -1240,7 +1424,8 @@ fn rule(
             .unwrap_or_default(),
         hit_share: row.hit_share.unwrap_or(0.0),
         stamina: row.stamina.unwrap_or(0.0),
-        damage_type: row.damage_type.as_deref().and_then(type_of),
+        damage_type: own_type.map(|(tag, _)| tag),
+        damage_category: own_type.map(|(_, category)| category).unwrap_or_default(),
         remove_on_death: row.remove_on_death,
         remove_on_respawn: row.remove_on_respawn,
         runs_offline: row.runs_offline,
@@ -1272,6 +1457,7 @@ fn rule(
         equipped_block_stamina: row.equipped_block_stamina.unwrap_or(0.0),
         equip_ability: row.equip_ability.clone(),
         cast_spell: row.cast_spell.clone(),
+        target_owns_spell: row.target_owns_spell,
         attribute_mods: row.attribute_mods.map(Option::unwrap_or_default),
         crit_chance: row.crit_chance.unwrap_or(0.0),
         crit_damage: row.crit_damage.unwrap_or(0.0),
@@ -1283,8 +1469,11 @@ fn rule(
         physical_armor: row.physical_armor.unwrap_or(0.0),
         elemental_armor: row.elemental_armor.unwrap_or(0.0),
         health_rate: row.health_rate.unwrap_or(0.0),
+        max_health_mod: row.max_health_mod.unwrap_or(0.0),
         control: row.control,
         remove_on_deaths_door: row.remove_on_deaths_door,
+        skips_deaths_door: row.skips_deaths_door,
+        ignores_shields: row.ignores_shields,
         remove_on_deaths_door_revive: row.remove_on_deaths_door_revive,
         on_death: ids(row.on_death.as_deref()),
         initial_stacks: row
@@ -1413,15 +1602,58 @@ mod tests {
                 },
             ],
             damage_types: vec![
-                ("Slash".to_owned(), SLASH),
-                ("Standard".to_owned(), STANDARD),
+                ("Slash".to_owned(), SLASH, DamageCategory::Physical),
+                ("Standard".to_owned(), STANDARD, DamageCategory::Physical),
             ],
             hit_effects: vec![HitEffectRow {
                 table: "WolfDamageTable".to_owned(),
                 damage_id: "Bite".to_owned(),
                 status_effects: "AI_Bleed_9, AI_Bleed_9".to_owned(),
             }],
+            category_limits: vec![
+                // cells of the retail `Weaken`, `Slow` and `FishingBuff` rows
+                (
+                    "Weaken".to_owned(),
+                    "DMGStandard:0.5,DMGSlash:0.5".to_owned(),
+                ),
+                (
+                    "Slow".to_owned(),
+                    "MoveSpeedMod:-0.5,SprintSpeedMod:-0.5".to_owned(),
+                ),
+                (
+                    "FishingBuff".to_owned(),
+                    "FishingLineStrength:3.0".to_owned(),
+                ),
+            ],
         }
+    }
+
+    #[test]
+    fn an_effect_takes_the_value_limits_of_its_categories() {
+        const HALF: f64 = -0.5;
+        let mut source = source();
+        source.effects.push(EffectSourceRow {
+            categories: Some("Debuff+Weaken+Slow+FishingBuff".to_owned()),
+            damage_mods: vec![("Slash".to_owned(), -0.8)],
+            ..row("Both")
+        });
+        let rules = StatusEffectRules::build(source);
+        let both = rules.by_id("Both").expect("rule");
+        assert_eq!(
+            both.value_limits,
+            [
+                (LimitedValue::Damage(STANDARD), HALF),
+                (LimitedValue::Damage(SLASH), HALF),
+                (LimitedValue::MoveSpeed, HALF),
+                (LimitedValue::SprintSpeed, HALF),
+            ],
+            "a DMG limit is a multiple, a fishing limit has no rule"
+        );
+        let slash = LimitedValue::Damage(SLASH);
+        assert_eq!(both.limits_of(slash).collect::<Vec<_>>(), [HALF]);
+        assert!((both.limited(slash) + 0.8).abs() < f64::EPSILON);
+        let bleed = rules.by_id("AI_Bleed_9").expect("rule");
+        assert!(bleed.value_limits.is_empty());
     }
 
     /// Retail 608s (1,267 ledgers): instant effects (`BaseDuration` 0 or not set) play their
@@ -1562,6 +1794,8 @@ mod tests {
                 ..Control::default()
             },
             remove_on_deaths_door: true,
+            skips_deaths_door: true,
+            ignores_shields: true,
             remove_on_deaths_door_revive: true,
             on_death: Some("AI_Bleed_9".to_owned()),
             initial_stacks: Some(5),
@@ -1587,6 +1821,7 @@ mod tests {
         assert!(rule.scales_with_healer);
         assert!(!rule.control.may_dodge() && !rule.control.may_cast() && !rule.control.may_fight());
         assert!(rule.remove_on_deaths_door && rule.remove_on_deaths_door_revive);
+        assert!(rule.skips_deaths_door && rule.ignores_shields);
         assert_eq!(rule.on_death, vec![lowercase_crc32("ai_bleed_9")]);
         assert_eq!(rule.initial_stacks, Some(5));
         assert_eq!(
@@ -1662,6 +1897,32 @@ mod tests {
         assert_eq!(tick_ms(0.0), None);
         // no retail row is this small, but it would stop the sim
         assert_eq!(tick_ms(0.000_4), None);
+    }
+
+    #[test]
+    fn an_effect_knows_the_armor_of_its_damage_type() {
+        const NATURE: u8 = 14;
+        const FALLING: u8 = 2;
+        let of_type = |name: &str| EffectSourceRow {
+            damage_type: Some(name.to_owned()),
+            ..row(name)
+        };
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: ["Nature", "Standard", "Falling"].map(of_type).to_vec(),
+            damage_types: vec![
+                ("Nature".to_owned(), NATURE, DamageCategory::Elemental),
+                ("Standard".to_owned(), STANDARD, DamageCategory::Physical),
+                ("Falling".to_owned(), FALLING, DamageCategory::True),
+            ],
+            ..StatusEffectSource::default()
+        });
+        let of = |id: &str| {
+            let rule = rules.by_id(id).expect("rule");
+            (rule.damage_type, rule.damage_category)
+        };
+        assert_eq!(of("Nature"), (Some(NATURE), DamageCategory::Elemental));
+        assert_eq!(of("Standard"), (Some(STANDARD), DamageCategory::Physical));
+        assert_eq!(of("Falling"), (Some(FALLING), DamageCategory::True));
     }
 
     #[test]

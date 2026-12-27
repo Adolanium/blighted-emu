@@ -4,7 +4,8 @@
 //! a player's quests live on one sim at a time, and three paths would lose a credit:
 //!
 //! - A kill of a mob of this sim that credits a player of another sim: it goes with the kill's
-//!   [`nw_bus::KillCredit`] ([`SimWorld::remote_kill_credit`]), which feeds the quests there.
+//!   [`nw_bus::KillCredit`] ([`SimWorld::remote_kill_credit`]), which feeds the quests there. The
+//!   death of a player that credits one goes the same way ([`SimWorld::quest_event_anywhere`]).
 //! - An event of a player frozen for its handoff: its offer already carries its quests, so the
 //!   event waits on the player and goes with the answer, to the taker when it took the player,
 //!   into the player's own quests when it stays.
@@ -246,6 +247,32 @@ fn in_credit_range(position: Position, near: Point) -> bool {
 }
 
 impl SimWorld {
+    /// The sim that has player `number`, when that is another one: the one it was handed on to, or
+    /// the one whose ghost of it is seen here.
+    pub(super) fn player_elsewhere(&self, number: u64) -> Option<BusId> {
+        let taker = self.credit_routes.taker_of(number, self.last_now_ms);
+        taker.cloned().or_else(|| {
+            let (owner, _) = self
+                .ghost(number)
+                .filter(|(_, ghost)| ghost.player.is_some())?;
+            Some(owner.clone())
+        })
+    }
+
+    /// Event `event` for every quest of player `number` at `now_ms`, here or on the sim that has it.
+    pub(super) fn quest_event_anywhere(&mut self, number: u64, event: Event<'_>, now_ms: u64) {
+        if self.player_by_number(number).is_some() {
+            self.quest_event(number, event, now_ms);
+        } else if let Some(sim) = self.player_elsewhere(number) {
+            let credit = QuestCreditEvent {
+                objective: None,
+                near: None,
+                event: owned(event),
+            };
+            self.credit_routes.send(sim, number, vec![credit]);
+        }
+    }
+
     /// Event `event` of player `number` for quest `objective` (`None`: every quest): a frozen
     /// player keeps it for its handoff's answer, and `true` comes back; a player a handoff
     /// brought here notes a copy for a cancel of that handoff (module text).
@@ -383,9 +410,12 @@ impl SimWorld {
 mod tests {
     use std::sync::Arc;
 
-    use nw_bus::HandoffOffer;
+    use nw_bus::{Ghost, HandoffOffer, KillerFacts, KillingWeapon, Point};
+    use nw_content::deaths_door::DeathsDoorRules;
     use nw_formats::objectstream::lowercase_crc32;
+    use nw_messages::ServerMessage;
     use nw_sim_core::test_support::NoGround;
+    use uuid::Uuid;
 
     use super::*;
     use crate::combat::test_support::TEST_MOB;
@@ -394,10 +424,13 @@ mod tests {
     use crate::objectives::{KillTypes, TaskBook, TaskRow};
     use crate::player_content::{ObjectiveRow, PlayerContent, QuestBook};
     use crate::world::HandoffEnd;
+    use crate::world::attack::{PLAYER_KILL_EVENT, Vitals};
+    use crate::world::status_effects::VitalsTick;
     use crate::world::tests::{
-        BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, connection, join, settings, slot,
-        table, test_spawn, tick,
+        BORDER_X, CELL_M, MANY, MAX_PLAYERS, NOW, SERVER_TIME, admit_at, connection, join,
+        messages_to, named_killers, settings, slot, table, test_spawn, tick,
     };
+    use crate::world::{Player, replica};
 
     /// The quest: kill [`KILLS`] boars.
     const QUEST: &str = "Border_Boars";
@@ -410,24 +443,38 @@ mod tests {
     /// The test mob's place on the mob's sim.
     const MOB_X: f32 = CELL_M / 2.0;
 
-    /// The content of both sims: the boar quest and the test mob as a boar.
+    /// The quest: kill [`KILLS`] players.
+    const FOE_QUEST: &str = "Border_Foes";
+    const FOE_TASK: &str = "Border_Foes_Kill";
+    /// The player whom [`PLAYER`] puts down.
+    const FOE: u64 = 2;
+    const DOOR_MS: u64 = 120_000;
+    const LETHAL: u32 = 100_000;
+
+    /// The content of both sims: both quests, the test mob as a boar and death's door.
     fn content() -> Arc<PlayerContent> {
+        let quest = |id: &str, root: &str| ObjectiveRow {
+            id: id.to_owned(),
+            root: root.to_owned(),
+            ..ObjectiveRow::default()
+        };
+        let task = |id: &str, kind: &str, enemy: &str| TaskRow {
+            task_id: id.to_owned(),
+            kind: kind.to_owned(),
+            kill_enemy_type: Some(enemy.to_owned()),
+            target_qty: Some(KILLS),
+            ..TaskRow::default()
+        };
         Arc::new(PlayerContent {
             kill_types: KillTypes::build([(TEST_MOB.to_owned(), format!("{TEST_MOB},{BOAR}"))]),
             quests: QuestBook::build(
-                [ObjectiveRow {
-                    id: QUEST.to_owned(),
-                    root: TASK.to_owned(),
-                    ..ObjectiveRow::default()
-                }],
-                TaskBook::new(vec![TaskRow {
-                    task_id: TASK.to_owned(),
-                    kind: "TaskKillContribution".to_owned(),
-                    kill_enemy_type: Some(BOAR.to_owned()),
-                    target_qty: Some(KILLS),
-                    ..TaskRow::default()
-                }]),
+                [quest(QUEST, TASK), quest(FOE_QUEST, FOE_TASK)],
+                TaskBook::new(vec![
+                    task(TASK, "TaskKillContribution", BOAR),
+                    task(FOE_TASK, "TaskGameEvent", PLAYER_KILL_EVENT),
+                ]),
             ),
+            deaths_door: DeathsDoorRules::new((DOOR_MS, 0), &[], None),
             ..PlayerContent::default()
         })
     }
@@ -450,12 +497,223 @@ mod tests {
 
     /// The boars player `number` killed for the quest.
     fn kills(world: &SimWorld, number: u64) -> u32 {
+        counted(world, number, TASK)
+    }
+
+    /// What `task` of player `number` counted.
+    fn counted(world: &SimWorld, number: u64, task: &str) -> u32 {
         world
             .quests_of_player(number)
             .iter()
             .flat_map(|quest| quest.run.progress())
-            .find(|task| task.task == lowercase_crc32(TASK))
-            .map_or(0, |task| task.progress)
+            .find(|run| run.task == lowercase_crc32(task))
+            .map_or(0, |run| run.progress)
+    }
+
+    /// [`PLAYER`] and [`FOE`], both on the quest to kill players, `x` along the cells of `sim-a`;
+    /// the player put the foe down.
+    fn foe_down(x: f32) -> (SimWorld, Entity) {
+        let mut world = world_of("sim-a", &["sim-a", "sim-b"]);
+        for number in [PLAYER, FOE] {
+            join(&mut world, number, x);
+            world.start_quest(number, FOE_QUEST, NOW).expect("quest");
+        }
+        world.apply_hit(FOE, PLAYER, LETHAL, 0, NOW);
+        let foe = world.player_by_number(FOE).expect("foe");
+        assert!(world.world.get::<Vitals>(foe).expect("vitals").downed());
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 0, "not dead yet");
+        (world, foe)
+    }
+
+    /// Retail names the one who put a player down as the killer, also after a give up.
+    #[test]
+    fn a_foe_that_gives_up_or_runs_out_of_time_is_the_kill_of_who_put_it_down() {
+        let (mut world, foe) = foe_down(MOB_X);
+        assert!(world.give_up_deaths_door(foe, FOE, NOW + 1));
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 1);
+        assert_eq!(counted(&world, FOE, FOE_TASK), 0, "it did not kill itself");
+
+        let (mut world, _) = foe_down(MOB_X);
+        world.tick_deaths_door(NOW + DOOR_MS);
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 1);
+        assert_eq!(counted(&world, FOE, FOE_TASK), 0);
+    }
+
+    /// A downed player who logs out is one kill, also after the login that brings it back dead.
+    #[test]
+    fn a_foe_that_logs_out_is_one_kill() {
+        let (mut world, foe) = foe_down(MOB_X);
+        let mut player = world.world.get_mut::<Player>(foe).expect("player");
+        player.health_sent = Some(0);
+        let left = world.leave(&connection(FOE)).expect("left");
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 1);
+        let mut back = admit_at(FOE, MOB_X, true);
+        back.progression = left.progression.expect("saved");
+        world.admit(&back, NOW + 1, SERVER_TIME).expect("back");
+        let foe = world.player_by_number(FOE).expect("foe");
+        let vitals = *world.world.get::<Vitals>(foe).expect("vitals");
+        assert!(vitals.fallen() && !vitals.downed(), "dead");
+        tick(&mut world, NOW + DOOR_MS);
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 1, "once");
+    }
+
+    /// A stop of the server (a maintenance close, a lost gateway) is no death of a downed player:
+    /// no kill and no death screen. It comes back at the respawn screen, and that is no kill too.
+    #[test]
+    fn a_server_stop_does_not_kill_a_downed_player() {
+        let gateway = connection(FOE).gateway;
+        for lost_gateway in [false, true] {
+            let (mut world, foe) = foe_down(MOB_X);
+            let mut player = world.world.get_mut::<Player>(foe).expect("player");
+            player.health_sent = Some(0);
+            named_killers(&mut world, FOE);
+            let left = if lost_gateway {
+                let mut left = world.leave_gateway(&gateway).into_iter();
+                left.find(|departure| departure.connection == connection(FOE))
+            } else {
+                world.leave_at_a_stop(&connection(FOE))
+            };
+            assert!(named_killers(&mut world, FOE).is_empty());
+            // No body is left that a mob or a foe can finish, and the door does not run out.
+            assert!(world.player_by_number(FOE).is_none(), "no body");
+            assert_eq!(world.apply_hit(FOE, PLAYER, LETHAL, 0, NOW + DOOR_MS), None);
+            world.tick_deaths_door(NOW + DOOR_MS);
+            let mut back = admit_at(FOE, MOB_X, true);
+            back.progression = left.expect("left").progression.expect("saved");
+            world.admit(&back, NOW + 1, SERVER_TIME).expect("back");
+            let foe = world.player_by_number(FOE).expect("foe");
+            let vitals = *world.world.get::<Vitals>(foe).expect("vitals");
+            assert!(vitals.fallen() && !vitals.downed(), "the respawn screen");
+            tick(&mut world, NOW + DOOR_MS);
+            if !lost_gateway {
+                assert_eq!(counted(&world, PLAYER, FOE_TASK), 0);
+            }
+            assert_eq!(counted(&world, FOE, FOE_TASK), 0);
+        }
+    }
+
+    /// A server stop leaves no body, also of a player who lives: a hit of a player, a ground and an
+    /// effect of it kill nobody after the save.
+    #[test]
+    fn a_server_stop_leaves_no_body_to_kill() {
+        let (mut world, foe) = foe_down(MOB_X);
+        world.world.get_mut::<Vitals>(foe).expect("vitals").rise();
+        named_killers(&mut world, FOE);
+        world.leave_at_a_stop(&connection(FOE)).expect("left");
+        assert_eq!(world.apply_hit(FOE, PLAYER, LETHAL, 0, NOW), None);
+        let ground = world.area_hit(FOE, PLAYER, f64::from(LETHAL), None, NOW);
+        assert_eq!(ground, None);
+        let burn = VitalsTick {
+            effect: 0,
+            source: PLAYER,
+            health: -f64::from(LETHAL),
+            stamina: 0.0,
+            damage_type: None,
+            armor: None,
+            cast: None,
+        };
+        world.player_vitals_tick(foe, FOE, burn, NOW);
+        assert!(named_killers(&mut world, FOE).is_empty());
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 0);
+    }
+
+    #[test]
+    fn a_kill_counts_for_a_player_who_walked_into_the_next_sim() {
+        let (mut giver, foe) = foe_down(BORDER_X + 50.0);
+        let handoffs = tick(&mut giver, NOW).handoffs;
+        let [handoff] = &handoffs[..] else {
+            panic!("the downed player stays: {} handoffs", handoffs.len());
+        };
+        assert_eq!(handoff.offer.entity, PLAYER);
+        let killer = giver.player_by_number(PLAYER).expect("player");
+        let killer = giver
+            .world
+            .get::<Player>(killer)
+            .expect("player")
+            .name
+            .clone();
+        giver.handoff_done(&connection(PLAYER), Some(&slot("sim-b").id), NOW);
+        giver.take_quest_credits();
+        named_killers(&mut giver, FOE);
+
+        assert!(giver.give_up_deaths_door(foe, FOE, NOW + 1));
+        assert_eq!(named_killers(&mut giver, FOE), [killer]);
+        let credits = giver.take_quest_credits();
+        assert_eq!(counted(&giver, FOE, FOE_TASK), 0);
+        let mut taker = world_of("sim-b", &["sim-a", "sim-b"]);
+        taker.take(&handoff.offer, NOW, SERVER_TIME).expect("take");
+        for (sim, credit) in credits {
+            assert_eq!(sim, slot("sim-b").id);
+            taker.quest_credit_in(credit, NOW + 1);
+        }
+        assert_eq!(counted(&taker, PLAYER, FOE_TASK), 1);
+    }
+
+    /// The death screen names a killer who never was on this sim, with its company, rank and
+    /// weapon, also when it is out of sight at the death.
+    #[test]
+    fn a_death_names_a_killer_of_the_next_sim() {
+        use crate::world::company_looks::tests::listing;
+        const GHOST: u64 = 9;
+        const COMPANY: Uuid = Uuid::from_u128(0xc0_ffee);
+        const COMPANY_NAME: &str = "Test Company";
+        const FACTS: KillerFacts = KillerFacts {
+            company: Some(*COMPANY.as_bytes()),
+            pvp_rank: 7,
+            weapon: Some(KillingWeapon {
+                item: 0x9edd_4d8b,
+                gear_score: 795,
+                perks: [1, 2, 3, 0, 0],
+            }),
+        };
+        let mut world = world_of("sim-a", &["sim-a", "sim-b"]);
+        join(&mut world, FOE, BORDER_X - 2.0);
+        let seen = Ghost {
+            entity: GHOST,
+            position: Point {
+                x: BORDER_X + 1.0,
+                y: 10.0,
+                z: 50.0,
+            },
+            mob: None,
+            player: Some(replica::tests::source().ghost(FACTS)),
+        };
+        let next = slot("sim-b").id;
+        world.set_ghosts(&next, vec![seen], NOW);
+        assert_eq!(world.take_company_reads(), [COMPANY]);
+        world.companies_read(&[listing(COMPANY, COMPANY_NAME)]);
+        world.apply_hit(FOE, GHOST, LETHAL, 0, NOW);
+        world.set_ghosts(&next, Vec::new(), NOW + 1);
+        named_killers(&mut world, FOE);
+        let foe = world.player_by_number(FOE).expect("foe");
+        assert!(world.give_up_deaths_door(foe, FOE, NOW + 1));
+        let recap = messages_to(&world.take_messages(), FOE)
+            .into_iter()
+            .find_map(|message| match message {
+                ServerMessage::DeathRecap(recap) => Some(recap),
+                _ => None,
+            })
+            .expect("a recap");
+        let character = Uuid::from_bytes(replica::tests::source().character).to_string();
+        assert_eq!(recap.killer_name, replica::tests::NAME.as_bytes());
+        assert_eq!(recap.killer_character, character.as_bytes());
+        assert!(recap.by_player);
+        assert_eq!(recap.guild_name, COMPANY_NAME.as_bytes());
+        assert_eq!(recap.killer_pvp_rank, u32::from(FACTS.pvp_rank));
+        assert_eq!(recap.weapon.item_crc, 0x9edd_4d8b);
+        assert_eq!(recap.weapon.gear_score, 795);
+        assert_eq!(recap.weapon.perks, [1, 2, 3]);
+    }
+
+    /// A player who got up again has no killer: what kills it next does not count for the first.
+    #[test]
+    fn a_player_who_got_up_forgets_who_put_it_down() {
+        let (mut world, foe) = foe_down(MOB_X);
+        world.world.get_mut::<Vitals>(foe).expect("vitals").rise();
+        world.apply_hit(FOE, FOE, LETHAL, 0, NOW + 1);
+        assert!(world.give_up_deaths_door(foe, FOE, NOW + 2));
+        assert_eq!(counted(&world, PLAYER, FOE_TASK), 0);
+        assert_eq!(counted(&world, FOE, FOE_TASK), 0, "a fall is nobody's kill");
     }
 
     /// A boar kill credit for [`PLAYER`], near `near`.

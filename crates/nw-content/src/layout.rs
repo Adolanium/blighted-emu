@@ -1081,7 +1081,14 @@ pub const STEPS: [StepSpec; 53] = [
         "effect-areas",
         StepLevels::None,
         &[StepFile::Build(EFFECT_AREAS)],
-        &[StepFile::Build(DUNGEON_SCRIPTS), StepFile::Build(BUNDLE)],
+        &[
+            StepFile::Build(DUNGEON_SCRIPTS),
+            StepFile::Build(DUNGEON_GATES),
+            StepFile::Build(CATACOMB_TILES),
+            StepFile::Build(INVASION_FORTS),
+            StepFile::Build(MOB_PREFABS),
+            StepFile::Build(BUNDLE),
+        ],
     ),
     StepSpec {
         step: Step::AiData,

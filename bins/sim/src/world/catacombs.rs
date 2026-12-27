@@ -554,6 +554,8 @@ pub(super) struct CatacombRun {
     /// The run's erosion chests and shrines, start objects to take away at its end
     /// ([`super::afflictions`]).
     erosion_props: Vec<u64>,
+    /// the open areas of its gameplay tiles, by handle ([`SimWorld::open_slice_areas`])
+    pits: Vec<u64>,
 }
 
 /// A ground the run keeps to give back ([`CatacombRun::base_mob_ground`]).
@@ -968,6 +970,7 @@ pub(super) fn open_run(
         base_mob_ground: None,
         gates: secret_gates(&spawns.secrets),
         erosion_props: Vec::new(),
+        pits: Vec::new(),
         layout,
     })
 }
@@ -1101,6 +1104,17 @@ impl SimWorld {
                 }))
             })
             .collect();
+        // the pits of the tiles (`tile1` to `tile5_d_gameplay`); an encounter opens its own areas
+        let gameplay = self
+            .catacomb_run()
+            .map_or_else(Vec::new, |run| run.gameplay.clone());
+        let pits = gameplay
+            .into_iter()
+            .filter_map(|piece| {
+                let tile = pieces.get(piece)?;
+                self.open_slice_areas(&tile.slice, tile.position, tile.yaw_deg)
+            })
+            .collect();
         let mode_entity = self.place_game_mode_entity(RUN_NAMESPACE, None, start, mode_state);
         tracing::info!(entities = placed.len(), "catacombs tiles placed");
         if let Some(run) = self.catacomb_run_mut() {
@@ -1111,6 +1125,7 @@ impl SimWorld {
                 run.pool.add_chest(object, base);
             }
             run.erosion_props = erosion_props;
+            run.pits = pits;
             run.placed = placed.into_iter().flatten().collect();
             run.placed.push(mode_entity.0);
             run.progress.entity = Some(mode_entity);
@@ -1135,8 +1150,11 @@ impl SimWorld {
         tracing::info!(bodies, "catacombs tile solids laid");
     }
 
-    /// Takes the tile entities of the ended run `run` away.
+    /// Takes the tile entities of the ended run `run` away, and closes its pits.
     pub(super) fn remove_catacomb_tiles(&mut self, run: &mut CatacombRun) {
+        for pit in std::mem::take(&mut run.pits) {
+            self.close_slice_areas(pit);
+        }
         for number in run.take_placed() {
             self.stations.remove_camp(number);
         }
@@ -2448,6 +2466,63 @@ pub(in crate::world) mod tests {
                 .is_none(),
             "the end gives the sim's own ground back"
         );
+    }
+
+    /// The pits of the tiles stand once each while their run does, and the next run on the same
+    /// sim has only its own.
+    #[test]
+    fn the_pits_of_a_run_go_with_it() {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
+        const NEXT_INSTANCE: u128 = INSTANCE + 1;
+        const PIT_RADIUS_M: f32 = 1.0;
+        fn rooms(content: &PlayerContent, instance: u128) -> Vec<[f32; 3]> {
+            let layout = run_layout(content, Uuid::from_u128(instance)).expect("layout");
+            layout.rooms.iter().map(|room| room.position).collect()
+        }
+        let pit = EffectArea {
+            effects: vec!["Dungeon_FallToDeath".to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere {
+                    radius: PIT_RADIUS_M,
+                },
+                place: IDENTITY_AFFINE,
+            },
+            rules: AreaRules {
+                remove_on_exit: true,
+                initial_delay_ms: 0,
+                reapply_ms: 0,
+            },
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
+        };
+        let mut content = content();
+        content.effect_areas.slices = content
+            .catacomb_tiles
+            .by_variation
+            .values()
+            .map(|tile| (tile.gameplay.slice.clone(), vec![pit.clone()]))
+            .collect();
+        let (mut world, _) = arrived_run_with(content);
+        let first = rooms(&world.content, INSTANCE);
+        assert_eq!(world.open_slice_centres(), first);
+        world.leave(&connection(PLAYER)).expect("left");
+        world.close_instance(Uuid::from_u128(INSTANCE));
+        assert_eq!(world.open_slice_centres(), Vec::<[f32; 3]>::new());
+        let opened = world.open_instance(
+            Uuid::from_u128(NEXT_INSTANCE),
+            &catacombs().id,
+            PHASE,
+            Vec::new(),
+            None,
+            NOW,
+        );
+        assert_eq!(opened, InstanceOpened::Opened);
+        let next = rooms(&world.content, NEXT_INSTANCE);
+        assert_eq!(world.open_slice_centres(), next);
     }
 
     /// Each room kind spawns the slot of its `AliasCategory1`, its checkpoint and a gate on

@@ -32,10 +32,11 @@ use std::sync::Arc;
 
 use nw_ai::data::{
     AiData, ArcTrajectory, Archetype, BlockActivity, BlockEffect, CageAction, CageCondition,
-    Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EntityTrigger,
-    FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid, NavConfig,
-    OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack,
-    RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef, Vision,
+    Completion, Creature, DamageTableRows, DelayedEvent, EffectActivity, EffectRemoval,
+    EntityTrigger, FacingLength, FacingMode, FragmentCase, FragmentLength, FragmentVariant, Grid,
+    NavConfig, OutOfReach, ProcWindow, ProjectileEntity, ProjectileImpact, ProjectileSlice,
+    RangedAttack, RangedAttackStream, SliceTriggerRef, TagActivity, TagCase, TagEffect, TreeRef,
+    Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
@@ -52,8 +53,8 @@ use nw_formats::caf::Caf;
 use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
     ActionList, AnimClip, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid,
-    Condition, EngineTest, EntityTrigger as NwEntityTrigger, Fragment,
-    FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip,
+    Condition, DeathActivity, EngineTest, EntityTrigger as NwEntityTrigger, Fragment,
+    FragmentCase as NwFragmentCase, GridList, MannequinError, Node as XmlNode, ProcClip, StackTest,
     StaminaActivities, StateCase, StatusEffectChange, StatusTest, TagActivity as NwTagActivity,
     TagChange, ValueCompare, parse_tree, same_condition_name,
 };
@@ -61,10 +62,10 @@ use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
 use nw_formats::skeleton::Skeleton;
 use nw_oodle::KrakenDecompressor;
-use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, STUNNED_TEST};
+use nw_sim_core::hit_tests::{DAMAGED_POWER_TEST, DAMAGED_TEST, STUNNED_TEST};
 use nw_world::level_script::{
     AssetRef, DELAYED_EVENT_TYPE, DETECTABLE_OBJECT_TYPE, NETWORK_POSITION_TYPE,
-    PROJECTILE_COMPONENT_TYPE, asset as level_asset,
+    PROJECTILE_COMPONENT_TYPE, SPARES_DOWNED, asset as level_asset,
 };
 use nw_world::slice_triggers::slice_triggers;
 use nw_world::stations::OWNERSHIP;
@@ -253,6 +254,14 @@ const OPERATOR_ATTRIBUTE: &str = "Operator";
 const RIGHT_OPERAND_ATTRIBUTE: &str = "RightOperand";
 /// What encloses the key's name in an operand (`%Phase2%false`: the key and its fall-back).
 const KEY_MARK: char = '%';
+/// the effects of the jesters' halls, which only ground areas for mobs give
+/// (`jester_hall_check.dynamicslice`, filter `AI`) and the effect areas file leaves out. with none
+/// of them on, each jester would play `Reaction_OOB` as it comes; retail: 1 of 18
+const UNGIVEN_EFFECTS: [&str; 3] = [
+    "AI_Jester_Hall_Check",
+    "AI_Jester_Church_Check",
+    "AI_Jester_Tree_Check",
+];
 /// Tests that the runtime answers by their element name: a living mob is not dead.
 const NAMED_TESTS: [&str; 2] = ["IfHasAttackTarget", "IfDead"];
 
@@ -785,6 +794,8 @@ struct ListAction {
     /// the mob lists write it, never `Clear`).
     tags: Vec<NwTagActivity>,
     triggers: Vec<NwEntityTrigger>,
+    death: Option<DeathActivity>,
+    orders: Vec<(Condition, String)>,
     motion_multiplier: Option<f32>,
     facing: Option<FacingMode>,
     activation: Option<Condition>,
@@ -953,6 +964,8 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
             effects: Vec::new(),
             tags: Vec::new(),
             triggers: Vec::new(),
+            death: None,
+            orders: Vec::new(),
             motion_multiplier,
             facing,
             activation: None,
@@ -966,6 +979,8 @@ fn list_actions(text: &str) -> Result<ParsedList, MannequinError> {
     for action in &mut out {
         if let Some(list_action) = parsed.action(&action.name) {
             action.triggers.clone_from(&list_action.triggers);
+            action.death = list_action.death;
+            action.orders.clone_from(&list_action.orders);
             action.tags.clone_from(&list_action.tag_activities);
             action.activation.clone_from(&list_action.activation);
             action.deactivation.clone_from(&list_action.deactivation);
@@ -1046,7 +1061,8 @@ fn end_offset_s(condition: &Condition, own: Option<&str>) -> Option<f32> {
 /// Whether the runtime answers every test of `condition`, the activation of a move that does
 /// not play yet. One it does not know would read as not holding, and behind a `<Not>` it would
 /// start the move at once: the tests of a hit (`IfDamaged`, `IfDeathsDoor`, `IfStaminaValue`,
-/// `IfActionStatus`), whose reactions the sim starts, and the stacks of a status effect.
+/// `IfActionStatus`), whose reactions the sim starts, and an effect that nothing here gives
+/// ([`UNGIVEN_EFFECTS`]).
 fn answers(condition: &Condition) -> bool {
     match condition {
         Condition::All(parts) | Condition::Any(parts) => parts.iter().all(answers),
@@ -1054,7 +1070,7 @@ fn answers(condition: &Condition) -> bool {
         Condition::True | Condition::Tag(_) | Condition::Marker(_) => true,
         // The move's own fragment does not play before it starts, whatever its time.
         Condition::FragmentPlaying { fragment, time } => fragment.is_none() || time.is_none(),
-        Condition::StatusEffect(test) => plain_effect(test).is_some(),
+        Condition::StatusEffect(test) => mob_status(test).is_some_and(|status| status.is_given()),
         Condition::Other(test) => reads_mob(test) || NAMED_TESTS.contains(&test.name.as_str()),
         _ => false,
     }
@@ -1075,24 +1091,79 @@ fn has_mob_test(condition: &Condition) -> bool {
     }
 }
 
-/// The effect a test asks for alone, with no category, stack, owner or prediction setting.
-fn plain_effect(test: &StatusTest) -> Option<&str> {
-    match test {
-        StatusTest {
-            effect: Some(effect),
-            category: None,
-            stack: None,
-            owned_only: false,
-            predicted: false,
-        } => Some(effect),
+/// what a status test of a mob asks for
+enum MobStatus<'a> {
+    /// an effect, with its stack test
+    Effect(&'a str, Option<StackTest>),
+    /// an effect of a category
+    Category(&'a str),
+}
+
+impl MobStatus<'_> {
+    fn is_given(&self) -> bool {
+        match self {
+            Self::Effect(effect, _) => !UNGIVEN_EFFECTS.contains(effect),
+            Self::Category(_) => true,
+        }
+    }
+}
+
+/// What `test` asks for; `None` with an owner or a prediction setting, which no mob's list has.
+/// Observed (client, `FUN_142c1de30`): it looks at the category only without an effect.
+fn mob_status(test: &StatusTest) -> Option<MobStatus<'_>> {
+    if test.owned_only || test.predicted {
+        return None;
+    }
+    match (&test.effect, &test.category) {
+        (Some(effect), _) => Some(MobStatus::Effect(effect, test.stack)),
+        (None, Some(category)) => Some(MobStatus::Category(category)),
+        (None, None) => None,
+    }
+}
+
+/// Whether `effect` must be on (`true`) or off for `condition` to hold; `None` when it has no say
+/// alone, as when a number of its stacks must not be there. `holds`: the condition itself must
+/// hold, not fail.
+fn demands(condition: &Condition, effect: &str, holds: bool) -> Option<bool> {
+    let each = |parts: &[Condition], all: bool| {
+        (all || parts.len() == 1)
+            .then(|| parts.iter().find_map(|part| demands(part, effect, holds)))
+            .flatten()
+    };
+    match condition {
+        Condition::All(parts) => each(parts, holds),
+        Condition::Any(parts) => each(parts, !holds),
+        Condition::Not(part) => demands(part, effect, !holds),
+        Condition::StatusEffect(test) => match mob_status(test)? {
+            MobStatus::Effect(tested, stack) => {
+                (tested.eq_ignore_ascii_case(effect) && (holds || stack.is_none())).then_some(holds)
+            }
+            MobStatus::Category(_) => None,
+        },
         _ => None,
     }
 }
 
+/// Whether an effect that `action` puts on or takes off as it starts shuts its own activation.
+fn shuts_its_own_tests(action: &ListAction) -> bool {
+    let Some(tests) = action.activation.as_ref() else {
+        return false;
+    };
+    let shut = |effects: &[String], on: bool| {
+        effects
+            .iter()
+            .any(|it| demands(tests, it, true) == Some(!on))
+    };
+    action.effects.iter().any(|(_, change)| {
+        shut(&change.apply_on_enter, true) || shut(&change.remove_on_enter, false)
+    })
+}
+
 /// Whether `action` is a move of the mob's own ([`CageAction::own_move`]): it keeps the whole
-/// body, no task starts it, the runtime answers its tests, and it ends with its fragment.
+/// body or shuts its own tests as it starts, no task starts it, the runtime answers its tests, and
+/// it ends with its fragment.
 fn is_own_move(action: &ListAction) -> bool {
-    action.body == BodyUse::Whole
+    (action.body == BodyUse::Whole || shuts_its_own_tests(action))
         && action.tasks.is_empty()
         && testing(action.activation.as_ref()).is_some_and(answers)
         && action
@@ -1100,6 +1171,37 @@ fn is_own_move(action: &ListAction) -> bool {
             .as_ref()
             .and_then(|condition| end_offset_s(condition, Some(&action.fragment)))
             .is_some()
+}
+
+/// Whether `action` is a move that a hit starts and that kills ([`CageAction::hit_move`]). Its tests
+/// must ask for a hit, and it ends with its fragment.
+fn is_hit_move(action: &ListAction) -> bool {
+    action.body == BodyUse::Whole
+        && action.tasks.is_empty()
+        && action.death.is_some()
+        && testing(action.activation.as_ref()).is_some_and(needs_hit)
+        && action
+            .deactivation
+            .as_ref()
+            .and_then(|condition| end_offset_s(condition, Some(&action.fragment)))
+            .is_some()
+}
+
+/// Whether `condition` holds only on a hit.
+fn needs_hit(condition: &Condition) -> bool {
+    match condition {
+        Condition::All(parts) => parts.iter().any(needs_hit),
+        Condition::Any(parts) => !parts.is_empty() && parts.iter().all(needs_hit),
+        Condition::DamagedByAngle { .. } => true,
+        Condition::Other(test) => asks_any_hit(test),
+        _ => false,
+    }
+}
+
+/// Whether `test` is an `<IfDamaged>` that asks nothing of the hit: each of its settings is off.
+fn asks_any_hit(test: &EngineTest) -> bool {
+    let mut settings = test.attributes.iter();
+    test.name == DAMAGED_TEST && settings.all(|(_, value)| value.is_empty() || value == "false")
 }
 
 /// The status effect activity `change` in the branch `condition`, with its names interned.
@@ -1121,6 +1223,10 @@ fn effect_activity(
         condition: cage_condition(decoder, condition),
         on_enter,
         on_exit,
+        removal: EffectRemoval {
+            one_stack: change.one_stack,
+            owned_only: change.owned_only,
+        },
     }
 }
 
@@ -1754,9 +1860,14 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
         Condition::True => CageCondition::True,
         Condition::Tag(tag) => CageCondition::Tag(decoder.tag(tag)),
         Condition::Marker(marker) => CageCondition::Marker(decoder.intern(marker)),
-        Condition::StatusEffect(test) if let Some(effect) = plain_effect(test) => {
-            CageCondition::StatusEffect(decoder.intern(effect))
-        }
+        Condition::StatusEffect(test) if let Some(status) = mob_status(test) => match status {
+            MobStatus::Effect(effect, stack) => {
+                CageCondition::StatusEffect(decoder.intern(effect), stack)
+            }
+            MobStatus::Category(category) => {
+                CageCondition::StatusCategory(decoder.intern(category))
+            }
+        },
         Condition::FragmentPlaying {
             fragment: Some(fragment),
             time: None,
@@ -1768,13 +1879,13 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
             max_deg: *max_deg,
         },
         Condition::Other(test) if test.name == STUNNED_TEST => CageCondition::Stunned,
+        Condition::Other(test) if asks_any_hit(test) => CageCondition::Damaged,
         Condition::Other(test) if let Some((compare, level)) = damaged_power(test) => {
             CageCondition::DamagedByPower { compare, level }
         }
         Condition::Other(test) if reads_mob(test) => mob_test(decoder, test)
             .unwrap_or_else(|| CageCondition::Other(decoder.intern(&test.name))),
-        // A mob reads tags, markers, named status effects, named playing fragments with no time,
-        // its stun, the power level of its hit, its health and its blackboard: every other test
+        // A mob reads tags, markers, status effects, named playing fragments with no time, its stun, the power level of its hit, its health and its blackboard: every other test
         // stays a test by its element name.
         other => CageCondition::Other(decoder.intern(other.test_element().unwrap_or_default())),
     }
@@ -1920,7 +2031,7 @@ fn slice_root(bytes: &[u8]) -> Result<Element, String> {
 }
 
 /// The collision filters of the paks of `source`.
-fn collision_filters(source: &GameSource) -> Result<CollisionFilters, AiDataError> {
+pub(crate) fn collision_filters(source: &GameSource) -> Result<CollisionFilters, AiDataError> {
     let entry = HashSet::from([COLLISION_FILTERS_ENTRY.to_owned()]);
     let failed = |reason: String| AiDataError::CollisionFilters(reason);
     let bytes = read_entries(source, &entry)
@@ -2577,8 +2688,9 @@ pub(crate) fn projectile_component(root: &Element) -> Option<(u64, f32, Option<A
 }
 
 /// The area hit of the impact slice `root`: the first component whose `m_damageData` names a
-/// row, with the radius of its shape; `None` when no component of it hurts.
-fn impact_hit(root: &Element) -> Option<(String, String, f32)> {
+/// row, with the radius of its shape and whether it spares a downed player; `None` when no
+/// component of it hurts.
+fn impact_hit(root: &Element) -> Option<(String, String, f32, bool)> {
     let mut stack = vec![root];
     while let Some(next) = stack.pop() {
         let damage = child(next, DAMAGE_DATA);
@@ -2593,7 +2705,10 @@ fn impact_hit(root: &Element) -> Option<(String, String, f32)> {
             let radius_m = first(next, DAMAGE_SHAPE)
                 .and_then(|shape| first(shape, SHAPE_RADIUS))
                 .and_then(|radius| radius.as_f32().ok())?;
-            return Some((table, row, radius_m));
+            let spares_downed = damage
+                .and_then(|damage| child(damage, SPARES_DOWNED)?.as_bool().ok())
+                .unwrap_or_default();
+            return Some((table, row, radius_m, spares_downed));
         }
         stack.extend(next.children.iter().rev());
     }
@@ -2610,6 +2725,8 @@ pub(crate) struct ImpactParts {
     pub row: String,
     /// The `m_radius` of its damage shape, m.
     pub radius_m: f32,
+    /// [`SPARES_DOWNED`]
+    pub spares_downed: bool,
     /// The component of its ownership state, when it has one.
     pub ownership_component: Option<u64>,
     /// The component of its position state, when it has one.
@@ -2620,7 +2737,7 @@ pub(crate) struct ImpactParts {
 
 /// The parts of the impact slice `root`; `None` when it hurts no one.
 pub(crate) fn impact_parts(root: &Element) -> Option<ImpactParts> {
-    let (table, row, radius_m) = impact_hit(root)?;
+    let (table, row, radius_m, spares_downed) = impact_hit(root)?;
     let mut delayed_events: Vec<DelayedEvent> = components_of(root, &DELAYED_EVENT_TYPE)
         .into_iter()
         .filter_map(|event| {
@@ -2635,6 +2752,7 @@ pub(crate) fn impact_parts(root: &Element) -> Option<ImpactParts> {
         table,
         row,
         radius_m,
+        spares_downed,
         ownership_component: replicated(root, &OWNERSHIP),
         position_component: replicated(root, &NETWORK_POSITION_TYPE),
         delayed_events,
@@ -2653,6 +2771,7 @@ fn projectile_impact(
         table: decoder.intern(&parts.table),
         row: decoder.intern(&parts.row),
         radius_m: parts.radius_m,
+        spares_downed: parts.spares_downed,
         ownership_component: parts.ownership_component,
         position_component: parts.position_component,
         delayed_events: parts.delayed_events,
@@ -2963,7 +3082,7 @@ impl<'a> CageBuilder<'a> {
                 // names; no knight of `Evil_Knights_Combat.actionlist` but the flamekeeper, whose
                 // grid alone names it, plays `Flamekeeper_Phase_2_Transition` at two thirds of
                 // its health.
-                if cage.own_move && !named {
+                if (cage.own_move || cage.hit_move) && !named {
                     continue;
                 }
                 let name = cage.action;
@@ -3043,6 +3162,7 @@ impl<'a> CageBuilder<'a> {
             })
             .collect();
         let own_move = is_own_move(action);
+        let hit_move = is_hit_move(action);
         CageAction {
             list,
             action: decoder.intern(&action.name),
@@ -3077,13 +3197,27 @@ impl<'a> CageBuilder<'a> {
             deactivation: testing(action.deactivation.as_ref())
                 .map(|condition| cage_condition(decoder, condition)),
             end_offset_s: action.deactivation.as_ref().and_then(|condition| {
-                let own = own_move.then_some(action.fragment.as_str());
+                let own = (own_move || hit_move).then_some(action.fragment.as_str());
                 end_offset_s(condition, own)
             }),
             own_move,
+            gives_way: own_move && action.body == BodyUse::Free,
+            hit_move,
+            death: action.death,
+            // a branch with a test that the runtime does not know gives no order
+            orders: action
+                .orders
+                .iter()
+                .filter(|(condition, _)| answers(condition))
+                .map(|(condition, order)| {
+                    (cage_condition(decoder, condition), lowercase_crc32(order))
+                })
+                .collect(),
+            // a branch with a test that the runtime does not know gives nothing
             effects: action
                 .effects
                 .iter()
+                .filter(|(condition, _)| answers(condition))
                 .map(|(condition, change)| effect_activity(decoder, condition, change))
                 .collect(),
             blocks: action
@@ -3594,7 +3728,8 @@ pub(crate) mod tests {
             deactivation.holds_with(&nw_ai::data::MobCage {
                 has_tag: &|_| false,
                 has_marker: &|_| false,
-                has_effect: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
                 plays_fragment: &|fragment| playing && fragment == stagger,
                 holds_test: &|_| false,
                 hit: nw_ai::data::HitFacts::default(),
@@ -3608,8 +3743,8 @@ pub(crate) mod tests {
     }
 
     /// The own moves of a list: retail `damned_reaction.actionlist` and
-    /// `lost_palatineguard_archer_combat.actionlist` (build 25810808), trimmed, a move that reads
-    /// the stacks of an effect (`twin_jesters_combat.actionlist`), and a hit's reaction.
+    /// `lost_palatineguard_archer_combat.actionlist` (build 25810808), trimmed, a move that asks
+    /// for an effect nothing gives (`twin_jesters_combat.actionlist`), and a hit's reaction.
     #[test]
     fn a_whole_body_move_that_starts_by_the_mobs_health_is_its_own_move() {
         const TABLE: &str =
@@ -3639,7 +3774,7 @@ pub(crate) mod tests {
             ),
             action(
                 "Out_Of_Bounds",
-                r#"<Not><IfHasStatusEffect StatusEffect="Hall_Check" Comparison="GreaterThanOrEqual" StackSize="1"/></Not>"#,
+                r#"<Not><IfHasStatusEffect StatusEffect="AI_Jester_Hall_Check" ComparisonType="GreaterThanOrEqual" StackSize="1"/></Not>"#,
                 host
             ),
             action("Hit", r#"<Not><IfDamaged/></Not>"#, host),
@@ -3658,6 +3793,7 @@ pub(crate) mod tests {
                 condition: CageCondition::True,
                 on_enter: vec![(absorb, true)],
                 on_exit: vec![(absorb, false)],
+                removal: EffectRemoval::WHOLE,
             }
         );
         let kneel = &parsed.actions[1];
@@ -3704,6 +3840,104 @@ pub(crate) mod tests {
         );
     }
 
+    /// `Nearby2` of `lost_palatineguard_swordsman_combat.actionlist` (build 25810808), a category
+    /// (`Root`), and one stack that comes off as `Attack_Whirlwind` of an upyr guardian ends.
+    #[test]
+    fn a_move_keeps_the_stacks_that_it_asks_for_and_takes_off() {
+        const TEXT: &str = r#"<ActionList><Actions><Action Name="Nearby2">
+  <ActivationCondition><IfHasStatusEffect StatusEffect="Nearby" ComparisonType="Equal" StackSize="2"/></ActivationCondition>
+  <DeactivationCondition><Not><IfHasStatusEffect StatusEffectCategory="Root"/></Not></DeactivationCondition>
+  <Activities><ModifyStatusEffects><Default OnlyRemoveOwnedStatusEffects="false" OnlyRemoveOneStack="true"><EffectsToRemoveOnExit><EffectId EffectId="Fortify"/></EffectsToRemoveOnExit></Default></ModifyStatusEffects></Activities>
+ </Action></Actions></ActionList>"#;
+        let parsed = list_actions(TEXT).expect("list");
+        let action = &parsed.actions[0];
+        let mut decoder = TreeDecoder::default();
+        let [nearby, root, fortify] =
+            ["Nearby", "Root", "Fortify"].map(|name| decoder.intern(name));
+        let starts = action.activation.as_ref().expect("an activation");
+        assert!(answers(starts));
+        let parts = |condition| match condition {
+            CageCondition::All(mut parts) if parts.len() == 1 => parts.remove(0),
+            other => other,
+        };
+        assert_eq!(
+            parts(cage_condition(&mut decoder, starts)),
+            CageCondition::StatusEffect(nearby, Some((ValueCompare::Equal, 2)))
+        );
+        let ends = action.deactivation.as_ref().expect("an end");
+        let CageCondition::Not(part) = parts(cage_condition(&mut decoder, ends)) else {
+            panic!("a not: {ends:?}");
+        };
+        assert_eq!(parts(*part), CageCondition::StatusCategory(root));
+        let [(condition, change)] = &action.effects[..] else {
+            panic!("one activity: {:?}", action.effects);
+        };
+        assert_eq!(
+            effect_activity(&mut decoder, condition, change),
+            EffectActivity {
+                condition: CageCondition::True,
+                on_enter: Vec::new(),
+                on_exit: vec![(fortify, false)],
+                removal: EffectRemoval {
+                    one_stack: true,
+                    owned_only: false,
+                },
+            }
+        );
+    }
+
+    /// The two moves of `upyr_thrall_meatbag_reaction.actionlist` and
+    /// `upyr_thrall_meatbag_death.actionlist` (build 25810808), trimmed, and a stun of a boss,
+    /// whose own effects leave its tests alone.
+    #[test]
+    fn a_move_that_shuts_its_own_tests_is_the_mobs_own() {
+        let action = |name: &str, tests: &str, body: &str, effects: &str| {
+            format!(
+                r#"<Action Name="{name}" FragmentName="{name}_F">
+  <ActivationCondition><And>{tests}</And></ActivationCondition>
+  <DeactivationCondition><IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.25"/></DeactivationCondition>
+  <Activities>{body}<ModifyStatusEffects><Default>{effects}</Default></ModifyStatusEffects></Activities>
+ </Action>"#
+            )
+        };
+        const REACTS: &str = r#"<SetReactionFragment><Default ReactionTablePath="CAGE/BaseAI_ReactionTableHarness.actionlist" IsFullBody="true"/></SetReactionFragment>"#;
+        let text = format!(
+            "<ActionList><Actions>{}{}{}</Actions></ActionList>",
+            action(
+                "Intro",
+                r#"<BlackboardCondition LeftOperand="%Communicator_ID%0" Operator="NotEqual" RightOperand="0"/><Not><IfHasStatusEffect StatusEffect="Sequence" OnlyCheckOwnedStatusEffects="false"/></Not>"#,
+                "",
+                r#"<EffectsToApplyOnEnter><EffectId EffectId="Sequence"/></EffectsToApplyOnEnter>"#
+            ),
+            action(
+                "Consume_Death",
+                r#"<IfHasStatusEffect StatusEffect="Consuming" OnlyCheckOwnedStatusEffects="false"/><Not><IfDead ServerOnly="true"/></Not>"#,
+                REACTS,
+                r#"<EffectsToRemoveOnEnter><EffectId EffectId="Consuming"/></EffectsToRemoveOnEnter>"#
+            ),
+            action(
+                "Stunned",
+                r#"<IfHasStatusEffect StatusEffect="Boss_Stun" OnlyCheckOwnedStatusEffects="false"/>"#,
+                REACTS,
+                r#"<EffectsToApplyOnEnter><EffectId EffectId="Other"/></EffectsToApplyOnEnter>"#
+            ),
+        );
+        let parsed = list_actions(&text).expect("list");
+        let own: Vec<(bool, BodyUse)> = parsed
+            .actions
+            .iter()
+            .map(|action| (is_own_move(action), action.body))
+            .collect();
+        assert_eq!(
+            own,
+            [
+                (true, BodyUse::Free),
+                (true, BodyUse::Reacts),
+                (false, BodyUse::Reacts)
+            ]
+        );
+    }
+
     /// A change of the fact of a condition with `AutoPlan` starts a new plan, of another does not.
     #[test]
     fn only_a_condition_with_auto_plan_names_facts_that_start_a_plan() {
@@ -3731,6 +3965,57 @@ pub(crate) mod tests {
         let kinds = tree_nodes(&data.nodes, &data.child_ids, root);
         assert_eq!(plan_facts(&kinds), BTreeSet::from([cage]));
         assert_eq!(tree_tasks(&kinds, &data.archetypes[0]).len(), 1);
+    }
+
+    /// `ExplosiveReaction` of `bomber_reaction.actionlist` (build 25810808), trimmed: a hit starts
+    /// it and it kills. Without its `Death`, or with a test of a named hit volume alone, it is one
+    /// of the reactions that the sim picks.
+    #[test]
+    fn a_move_that_a_hit_starts_and_that_kills_is_a_hit_move() {
+        const PLAIN: &str = r#"<IfDamaged RequireDamageWasBlocked="false" RequireHitVolumeName="" RequireRanged="false"/>"#;
+        const ON_BACK: &str = r#"<IfDamaged RequireHitVolumeName="Back" RequireRanged="true"/>"#;
+        const DEATH: &str = r#"<Death><Default TriggerOption="OnEnter" SkipDeathsDoor="true" ClearContributors="false"/></Death>"#;
+        let action = |hit: &str, death: &str| {
+            format!(
+                r#"<Action Name="ExplosiveReaction" FragmentName="r_Explosive_B" ServerStarted="true">
+  <ActivationCondition><And>{hit}<IfMannequinTag TagName="LitFuse"/><Not><IfGritValue RequireGritActive="true" ComparisonValue="0" ComparisonType="GreaterThan"/></Not></And></ActivationCondition>
+  <DeactivationCondition><IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.3"/></DeactivationCondition>
+  <Activities><SetReactionFragment><Default ReactionTablePath="CAGE/EmptyReactionTableHarness.actionlist" IsFullBody="true"/></SetReactionFragment>{death}</Activities>
+ </Action>"#
+            )
+        };
+        let text = format!(
+            "<ActionList><Actions>{}{}{}</Actions></ActionList>",
+            action(PLAIN, DEATH),
+            action(PLAIN, ""),
+            action(ON_BACK, DEATH)
+        );
+        let parsed = list_actions(&text).expect("list");
+        let moves: Vec<(bool, bool)> = parsed
+            .actions
+            .iter()
+            .map(|action| (is_hit_move(action), is_own_move(action)))
+            .collect();
+        assert_eq!(moves, [(true, false), (false, false), (false, false)]);
+        let mut decoder = TreeDecoder::default();
+        let lit = decoder.tag("LitFuse");
+        let test = parsed.actions[0].activation.as_ref().expect("its tests");
+        let test = cage_condition(&mut decoder, test);
+        let starts = |hit_angle_deg| {
+            test.holds_with(&nw_ai::data::MobCage {
+                has_tag: &|tag| tag == lit,
+                has_marker: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
+                plays_fragment: &|_| false,
+                holds_test: &|_| false,
+                hit: nw_ai::data::HitFacts::default(),
+                health_share: None,
+                holds_fact: &|_| false,
+                hit_angle_deg,
+            })
+        };
+        assert!(starts(Some(0.0)) && !starts(None), "only on a hit");
     }
 
     /// A cut of `evil_knights_longsword.grid` and `evil_knights_combat.actionlist` (build
@@ -3806,7 +4091,8 @@ pub(crate) mod tests {
             side.holds_with(&nw_ai::data::MobCage {
                 has_tag: &|_| false,
                 has_marker: &|_| false,
-                has_effect: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
                 hit: nw_ai::data::HitFacts::default(),

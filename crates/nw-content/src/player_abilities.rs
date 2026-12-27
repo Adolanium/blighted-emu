@@ -49,8 +49,10 @@ pub enum PlayerAbilitiesError {
 /// also holds the damage fall of the bow's shots ([`DamageFalloff`]). Form 4 says which spells tie
 /// one target ([`SpellRow::siphon`]) and which blasts come where a shot lands: without it the Claw
 /// Shot pulls everybody in 100 m. Form 6 holds each volume with a beat, its times and its way
-/// ([`SpellRow::pulses`]).
-const TABLE_VERSION: u32 = 6;
+/// ([`SpellRow::pulses`]). Form 7 says which volumes leave a downed player be
+/// ([`PulseVolume::spares_downed`]). Form 8 holds the volumes that take their targets in the box
+/// around their shape ([`PulseShape::Boxed`]).
+const TABLE_VERSION: u32 = 8;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -131,6 +133,10 @@ pub struct SpellRow {
     /// the volume of its slice meets the structures of a fort too, by its collision filter
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structures: bool,
+    /// the hit of its own row does not end a player at death's door, by the volume of its slice
+    /// that has that row
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spares_downed: bool,
     /// what it throws while it stands
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rain: Option<Box<SpellRain>>,
@@ -324,6 +330,9 @@ pub struct PulseVolume {
     /// a block does not stop it, whatever its row says
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unblockable: bool,
+    /// it does not end a player at death's door (`m_doNotKillOnDeathsDoor`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spares_downed: bool,
     /// its shape
     pub shape: PulseShape,
     /// where it is
@@ -378,6 +387,19 @@ pub enum PulseShape {
     },
     /// a sphere, a capsule, a box or a cylinder
     Solid(ShapeKind),
+    /// the box along the world's axes around the turned own box of this shape: for a prism or a
+    /// cylinder that its slice does not mark as exact.
+    ///
+    /// Observed (retail, 46 siphons of the grave digger): a player outside the wedge and in the
+    /// box around it was hit in 20 of 26 samples, one outside both in 26 of 447.
+    /// Observed (retail, the core of the seraph's extinguishing pyre, a cylinder of 2 m turned by
+    /// 26 degrees): 2 of its 5 hits took a player beside the circle, 0.66 m off it in one, and in
+    /// this box.
+    /// Unknown: a box or a capsule. No recording has a player in the box around a long one
+    /// (`AI_Mordred_Ritual`, `AI_Gorilla_Boss_FlamingRush_Spawn`) and beside it when it hits, and
+    /// nobody cast `AI_LostHeiress_WitheringWave` or `AI_Thorpe_MistShockwave_*` in one. They keep
+    /// their own shape
+    Boxed(Box<PulseShape>),
 }
 
 /// where a volume is in the frame of its slice
@@ -442,7 +464,11 @@ impl PulseVolume {
         let alone = alone && self.every_ms.is_some() && self.hits == PulseTargets::Players;
         let stands_on_middle =
             self.path.step_ms == 0 && self.path.poses.iter().all(|pose| pose.translation == ZERO);
-        let shape = match (self.shape, radius_m) {
+        let (shape, boxed) = match self.shape {
+            PulseShape::Boxed(shape) => (*shape, true),
+            shape => (shape, false),
+        };
+        let shape = match (shape, radius_m) {
             (PulseShape::OfItsSpell, radius_m) => {
                 let radius_m = radius_m?;
                 let half_height_m = row.height.map(|height| height as f32 * HALF);
@@ -473,6 +499,11 @@ impl PulseVolume {
                 })
             }
             (shape, _) => shape,
+        };
+        let shape = if boxed {
+            PulseShape::Boxed(Box::new(shape))
+        } else {
+            shape
         };
         Some(Self { shape, ..self })
     }
@@ -536,6 +567,9 @@ pub struct SpellBlast {
     /// slice stays for 3 s.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_impact: bool,
+    /// [`PulseVolume::spares_downed`]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spares_downed: bool,
 }
 
 /// The spells whose slice turns a volume on for a moment that has no shape and no damage row: it
@@ -561,6 +595,7 @@ impl SpellBlast {
             radius_m: 0.0,
             damage_row: String::new(),
             on_impact: false,
+            spares_downed: false,
         }
     }
 
@@ -636,6 +671,7 @@ impl SpellRow {
             slice_life_ms: None,
             pulses,
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -668,6 +704,7 @@ impl SpellRow {
             slice_life_ms: life_ms,
             pulses,
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -951,6 +988,7 @@ mod tests {
                 radius_m: 5.0,
                 damage_row: "Explosion".to_owned(),
                 on_impact: false,
+                spares_downed: false,
             })
         );
         assert_eq!(bare.for_spell(&row("Dryad_Bomb")), None);
@@ -960,6 +998,7 @@ mod tests {
             radius_m: 4.0,
             damage_row: "GreatAxe_GravityWell_Vortex".to_owned(),
             on_impact: false,
+            spares_downed: false,
         };
         for id in ["AI_Explosion", "Dryad_Bomb"] {
             assert_eq!(own.clone().for_spell(&row(id)), Some(own.clone()));

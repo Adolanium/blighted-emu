@@ -3326,6 +3326,22 @@
               "proof": "tests"
             },
             {
+              "check": "Armor and resistances count on the burn, poison or bleed that a creature's hit gives, and its size comes from the creature's plain hit (2026-12-27, written, not built and not tested). An effect that no hit gave takes no armor, as on retail. It stays right when the creature is gone, and thorns give back a share of the player's own hit.",
+              "proof": "code"
+            },
+            {
+              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (2026-12-27, written, not built and not tested). A ground that is off at the start stays off until the level turns it on, such as the portals of the Tempest's Heart and the plates of the sand worm. The ground of a gate, such as the lava of the Great Cleave, follows the present state of its gate.",
+              "proof": "code"
+            },
+            {
+              "check": "A kill pit of an expedition kills a player at once, past death's door, and the death message names no killer (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "Harmful grounds that a creature carries with it, and grounds that only reach creatures, do nothing yet (2026-12-27, not done).",
+              "proof": "none"
+            },
+            {
               "check": "Status effects that fill or empty a meter tick it while held (the Fulgoris gas 5 blight a second, the corruption touches, the sandworm acid pools, the catacombs erosion potion and shrine). Built 2026-11-13; tests not run yet.",
               "proof": "tests"
             },
@@ -3412,6 +3428,14 @@
               "proof": "tests"
             },
             {
+              "check": "Only a mob's finisher, a boss's victory, or an area, shot or beam that the game data allows ends a downed player; ordinary moves do nothing to them (2026-12-26, code only, not built). Retail: ordinary moves reached a downed player 72 times and ended none.",
+              "proof": "code"
+            },
+            {
+              "check": "A mob keeps a dead player as its target over a server border too, and lets go when the player is gone, is moved away or lives again (2026-12-26, code only, not built).",
+              "proof": "code"
+            },
+            {
               "check": "Live check of death's door.",
               "proof": "none"
             },
@@ -3440,8 +3464,24 @@
               "proof": "tests"
             },
             {
-              "check": "A downed player who holds the interact key to give up (3897) dies at once and can respawn; a player who is not down gets nothing (2026-12-19, tests). Before, the server did not read the call and the give up did nothing. The call's layout comes from the client, not from a capture: a live check is open.",
-              "proof": "tests"
+              "check": "A downed player gives up with the give up key, from 3 s after the fall on, dies at once and can respawn (2026-12-27, written, not built). Retail: 176 of 176 deaths 3 to 5 s after a fall came with this key press. Before, the server waited for a call (3897) that no retail capture has, so the key did nothing.",
+              "proof": "code"
+            },
+            {
+              "check": "A downed player in water dies at once (2026-12-27, written, not built). Retail: 3 of 3 deaths in deep water had no death's door, and none of 371 stays at death's door was in deep water.",
+              "proof": "code"
+            },
+            {
+              "check": "A burn, poison or bleed does not end a downed player, and a siege weapon's shot does (2026-12-27, tests written, not run). Retail: none of 45 hits that ended a downed player was damage over time. The game data sets no such shot to spare a downed player.",
+              "proof": "code"
+            },
+            {
+              "check": "The death message names the one who put the player down when the player gives up or the time ends, and the finisher when a hit ends it (2026-12-27, written, not built and not tested). Retail: 143 of 150 deaths.",
+              "proof": "code"
+            },
+            {
+              "check": "The death recap of a player who was killed by a player shows the name, the company and its crest, the icon, the PvP rank and the weapon with its perks, and how long the player lived since the last respawn (2026-12-27, written, not built and not tested). Not done: the best survival time is not saved, and a killer in the area of another server shows no company, weapon or rank. The PvP rank is always 0 until the PvP track gives ranks.",
+              "proof": "code"
             },
             {
               "check": "The respawn points, town points, shrine points and inn names come from the level's own objects (2026-12-23, tests). Before, they were three lists in the server's code. A dead player whose client names no point comes back at the nearest town, outpost, shrine or permanent camp.",
@@ -3568,6 +3608,28 @@
             {
               "check": "a backstab on a foe from behind crits",
               "proof": "tests"
+            }
+          ]
+        },
+        {
+          "name": "PvP reward track",
+          "proof": "code",
+          "checks": [
+            {
+              "check": "PvP experience counts: the server holds the points of the PvP rank, also past the full track, and the rank is saved and goes with a player to the next sim (tests written, not run yet).",
+              "proof": "code"
+            },
+            {
+              "check": "Each stage shows three rewards when its points are reached; one of a stage is taken for its azoth salt cost: items, coins, faction tokens, umbral shards, skins and emotes (tests written, not run yet).",
+              "proof": "code"
+            },
+            {
+              "check": "Rank up at the full track: one rank, the track starts again, and the salt and item of the new rank come, as retail paid them (tests written, not run yet).",
+              "proof": "code"
+            },
+            {
+              "check": "Open: which rewards the retail server held back from a draw is not known. A reward taken once and a reward type already taken stay out here; retail showed artifacts about half as often as the pool weights give.",
+              "proof": "none"
             }
           ]
         }
@@ -4237,6 +4299,42 @@
             {
               "check": "Deep water stops only the kinds of mobs that cannot swim, by the navigation abilities of the game's own mob data: 1,082 of 1,103 mob kinds swim, and 21 (such as rabbits and turkeys) do not (2026-12-26, tests). Before, deep water stopped every mob.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob runs straight at the player and stops with its nose at the player, by a setting of the game's own mob data (2026-12-27, tested against a retail boar fight, not played). Before, it could stop beside the player and had to turn again.",
+              "proof": "tests"
+            },
+            {
+              "check": "A vampire that calls a meatbag eats of it and gets its power for the rest of the fight (2026-12-27, written, not built and not tested). The eaten meatbag gets a quarter more health for 30 seconds, as on retail.",
+              "proof": "code"
+            },
+            {
+              "check": "A mob that can not get back to its place dies there, as on retail, and nobody gets the credit when the game data says so. A move of rage or a blast that kills its mob does so (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "Called mobs die when their caller has lost its target, dies or resets, also by the order of a hit reaction or of a death move (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "Creatures count the stacks of an effect, such as the hits that a gorilla boss takes before it changes its move (2026-12-27, written, not built and not tested). Not done: the auras that tell two boss guards who stands near them.",
+              "proof": "code"
+            },
+            {
+              "check": "A bomber with a lit fuse that is hit from behind falls forward, explodes and dies, as in 96 retail plays. A bomber that explodes by itself does not fall down after it, and its body goes after 7 s, as in 85 of 91 retail deaths. A hit that does no harm does not light it (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "Goats, sheep, cows and about 100 more creatures have the body size of the game data, and a player runs through a creature that the game lets players pass (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "An effect that raises or lowers the most health of a creature works in a fight too: the creature keeps its share of health when the effect starts, and goes back when it ends (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "A creature's spell that jumps from target to target takes as many targets, one after the other, as the game data says (2026-12-27, written, not built and not tested).",
+              "proof": "code"
             }
           ]
         },
@@ -6353,6 +6451,10 @@
               "proof": "tests"
             },
             {
+              "check": "Things that a creature's spell puts down in a mutated run, such as the cores of the corrupted naga, keep their plain health, as in two retail runs (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
               "check": "An expedition player whose connection ends keeps its place in the run's lists with the active bit off, and gets the bit back when it comes again, as retail does with the player's online state (2026-11-13, tests only).",
               "proof": "tests"
             },
@@ -6579,6 +6681,26 @@
             {
               "check": "Not done: a group that enters an expedition without the matchmaking queue does not get the shared \"dungeon is open\" sign of its group.",
               "proof": "none"
+            },
+            {
+              "check": "A downed player does not reset a boss fight: the fight resets at the death or at the respawn, as on retail (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "A team loses a boss fight in an instance when its last dead player is back and nobody fights on: the boss stands anew, and the score counts one team wipe (2026-12-27, written, not built and not tested). Retail: 37 of 41 counted wipes. Before, a team whose players came back one by one never got a new boss. A boss that dies after the last player, such as from poison, is won.",
+              "proof": "code"
+            },
+            {
+              "check": "No timed stage of an instance is won or lost while all its players are dead (2026-12-27, written, not built and not tested). This is our choice: no recording shows it.",
+              "proof": "code"
+            },
+            {
+              "check": "A stop of the server does not kill a downed player; one who leaves while down dies, as on retail (2026-12-27, written, not built and not tested).",
+              "proof": "code"
+            },
+            {
+              "check": "Six fights know again who stands in them: two of Medusa, two of Isabella, a corruption portal and a siren of a stronghold (2026-12-27, written, not built and not tested). Their fight area has a shape with many corners, and a player inside did not count.",
+              "proof": "code"
             }
           ]
         },
@@ -7667,6 +7789,7 @@
     }
   ],
   "nextSteps": [
+    "**PvP reward track: live check.** Join a faction, earn PvP experience up to each stage, take one reward of each kind, rank up at the full track, then log out and in and go to another sim: the rank, the points and the drawn and taken rewards stay.",
     "**Play check of the mob fight fixes (2026-12-26, not played).** The content tables must be built again first.\n\n- Fight wolves, bison, an alligator and a dryad soldier: hits land when the swing touches you, no jump back, no slide in an idle pose, animals run away.\n- Walk behind a risen, a boar or a swamp fiend: it turns first, then it starts to walk, then it runs.\n- Use the Claw Shot in a group of mobs: only the one it hits is pulled. Use the mortar and the grenade: the blast hurts.\n- Use up the last potion of a quick slot: the slot is empty, and a new stack works.\n- Walk to a glyph chest: the lid is there and solid.",
     "**Live check of the void gauntlet and of solo dungeons (2026-12-24, not played).**\n\n- Void gauntlet: press Q for the void blade, do light and heavy attacks, press Q again. The normal gauntlet attacks must come back at once. Do light chains with two other weapons too.\n- Solo dungeons: set `allowed = true` in `[solo_dungeons]`, start the servers and the game again. Go alone into one expedition, one raid and one season trial, and come out again. Then open a raid door, walk away without entering, and see that the raid of one ends.",
     "**Live check of boss targets (2026-12-24, tests only).** Build the AI table again (`content-tool ai-data`), then start the servers. In a dungeon with two or more players, stand at different distances from a boss: its leaps and thrown spells for a far target should go to the farthest player, and random ones not always to the same player.",
@@ -8224,6 +8347,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-26",
-  "lastCommit": "d9991600"
+  "updated": "2026-12-27",
+  "lastCommit": "f30c9951"
 }

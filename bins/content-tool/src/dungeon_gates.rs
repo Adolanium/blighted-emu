@@ -48,7 +48,7 @@ use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
     DungeonScriptsBuildError, PakSlices, SliceSource, placed_scripts, position_of, read_script,
 };
-use crate::gatherable_states::{gate_break, gate_parts};
+use crate::gatherable_states::{gate_break, gate_parts, gate_triggers};
 use crate::object_scripts::{object_encounters, object_script};
 use crate::plant_gatherables::variation_gatherables;
 use crate::slice_events::SliceTimelines;
@@ -107,6 +107,9 @@ pub(crate) fn latest_clip_end(element: &Element) -> Option<f32> {
         .reduce(f32::max)
 }
 
+/// how near 1 a scale is that changes nothing
+const OWN_SIZE: f32 = 1e-3;
+
 /// A spawner of a level script.
 struct Spawns<'a> {
     name: &'a str,
@@ -126,11 +129,15 @@ impl Spawns<'_> {
         // Degrees of a yaw.
         #[allow(clippy::cast_possible_truncation, reason = "degrees")]
         let yaw_deg = self.placed.yaw_degrees() as f32;
+        // each spawner's scale is the same on every axis
+        #[allow(clippy::cast_possible_truncation, reason = "a scale")]
+        let scale = self.placed.scale()[0] as f32;
         Gate {
             name: self.name.to_owned(),
             entity: self.entity,
             position: position_of(self.placed),
             yaw_deg,
+            scale: Some(scale).filter(|scale| (scale - 1.0).abs() > OWN_SIZE),
             script: self.script,
             stands: self.stands,
             ..Gate::default()
@@ -260,10 +267,11 @@ impl Reader<'_> {
             )?,
             None => None,
         };
-        let (mut parts, breaks) = root.map_or_else(Default::default, |root| {
+        let (mut parts, breaks, triggers) = root.map_or_else(Default::default, |root| {
             (
                 gate_parts(&root, spawned, &self.assets.layers, spawns.placed),
                 gate_break(&root, spawned, &self.assets.layers, spawns.placed).filter(|_| !acts),
+                gate_triggers(&root, spawned, &self.assets.layers),
             )
         });
         let variation = node.map(|(variation, gatherable)| {
@@ -283,6 +291,7 @@ impl Reader<'_> {
             interact_component,
             parts,
             breaks,
+            triggers,
             variation,
             creature: vitals.filter(|_| acts).map(str::to_owned),
             object: object.map(Box::new),

@@ -5,7 +5,8 @@
 //! creature's lies along its body, `collider_half_line_m`), and the player's capsule does not
 //! walk or attack through one. A step meets a body where the player's capsule along the whole
 //! step first touches the body's capsule; a step that starts in a body leaves it freely and
-//! goes no deeper in. A body above or under the player's capsule is not met.
+//! goes no deeper in. A body above or under the player's capsule is not met, and round ends that
+//! pass over each other meet nearer ([`CharacterBody::stop_m`]).
 
 use crate::character::PLAYER_RADIUS_M;
 use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
@@ -88,9 +89,22 @@ impl CharacterBody {
         (x - near[0]).hypot(y - near[1])
     }
 
-    /// Whether its capsule reaches into the heights from `low_m` to `high_m`.
-    pub fn spans(&self, low_m: f32, high_m: f32) -> bool {
-        self.feet_m <= high_m && self.feet_m + self.height_m >= low_m
+    /// How near to its middle line an upright capsule of radius `radius_m` from `low_m` to `high_m`
+    /// comes on the ground plane; `None` when it passes over or under it. Both ends are round, so a
+    /// player gets nearer to a middle line that ends under or over his own. Observed (retail,
+    /// 2026-12-26): at 133 big round bodies the players rest at this line, up to 0.55 m inside both
+    /// radii (a brute boss, Medusa), and they walk over a small spider's (radius 0.01 m).
+    pub fn stop_m(&self, radius_m: f32, low_m: f32, high_m: f32) -> Option<f32> {
+        const HALF: f32 = 0.5;
+        let end_m = self.radius_m.min(self.height_m * HALF);
+        let over_m = self.feet_m + end_m - (high_m - radius_m);
+        let under_m = low_m + radius_m - (self.feet_m + self.height_m - end_m);
+        let apart_m = over_m.max(under_m);
+        let radii_m = self.radius_m + radius_m;
+        if apart_m <= 0.0 {
+            return Some(radii_m);
+        }
+        (apart_m < radii_m).then(|| (radii_m * radii_m - apart_m * apart_m).sqrt())
     }
 }
 
@@ -115,9 +129,8 @@ impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
     /// into one ends where the two meet, so [`TOUCH_SLACK_M`] past that still touches.
     pub fn touches(&self, at: Position) -> bool {
         self.characters.iter().any(|body| {
-            body.spans(at.z, at.z + self.player_height_m)
-                && body.middle_distance_m(at.x, at.y)
-                    <= body.radius_m + PLAYER_RADIUS_M + TOUCH_SLACK_M
+            body.stop_m(PLAYER_RADIUS_M, at.z, at.z + self.player_height_m)
+                .is_some_and(|stop_m| body.middle_distance_m(at.x, at.y) <= stop_m + TOUCH_SLACK_M)
         })
     }
 
@@ -158,9 +171,8 @@ impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
         let end = [from.x + way[0] * step_m, from.y + way[1] * step_m];
         self.characters
             .iter()
-            .filter(|body| body.spans(low_m, high_m))
             .filter_map(|body| {
-                let touch_m = body.radius_m + PLAYER_RADIUS_M;
+                let touch_m = body.stop_m(PLAYER_RADIUS_M, low_m, high_m)?;
                 let ends = [
                     [body.x - body.half_line_m[0], body.y - body.half_line_m[1]],
                     [body.x + body.half_line_m[0], body.y + body.half_line_m[1]],
@@ -194,10 +206,10 @@ impl<G: Ground + ?Sized> AmongCharacters<'_, G> {
 impl<G: ?Sized> AmongCharacters<'_, G> {
     /// The characters' capsules within `reach_m` of the player's capsule of radius `radius_m`
     /// around the upright middle line `line`, as contacts ([`CapsuleContact`]): each body
-    /// that reaches into the heights of the player's capsule ([`CharacterBody::spans`]) pushes
+    /// that meets the player's capsule ([`CharacterBody::stop_m`]) pushes
     /// it straight away from the body's middle line on the ground plane, at the height of the
-    /// player's middle. The rule of [`Self::character_wall`]: a capsule meets a body at both
-    /// radii, and a body that it stands in (a negative gap) pushes it out (`push_out` of the
+    /// player's middle. The rule of [`Self::character_wall`]: a capsule meets a body where the two
+    /// touch, and a body that it stands in (a negative gap) pushes it out (`push_out` of the
     /// slide).
     fn character_contacts(
         &self,
@@ -207,30 +219,28 @@ impl<G: ?Sized> AmongCharacters<'_, G> {
     ) -> impl Iterator<Item = CapsuleContact> + '_ {
         let (low_m, high_m) = (bottom.z - radius_m, top.z + radius_m);
         let middle_m = f32::midpoint(bottom.z, top.z);
-        self.characters
-            .iter()
-            .filter(move |body| body.spans(low_m, high_m))
-            .filter_map(move |body| {
-                let near = body.nearest_middle(bottom.x, bottom.y);
-                let apart = [bottom.x - near[0], bottom.y - near[1]];
-                let apart_m = apart[0].hypot(apart[1]);
-                let gap_m = apart_m - body.radius_m - radius_m;
-                if apart_m <= f32::EPSILON || gap_m > reach_m {
-                    return None;
-                }
-                let normal = [apart[0] / apart_m, apart[1] / apart_m, 0.0];
-                Some(CapsuleContact {
-                    point: [
-                        near[0] + normal[0] * body.radius_m,
-                        near[1] + normal[1] * body.radius_m,
-                        middle_m,
-                    ],
-                    normal,
-                    gap_m,
-                    face: normal,
-                    solid: None,
-                })
+        self.characters.iter().filter_map(move |body| {
+            let stop_m = body.stop_m(radius_m, low_m, high_m)?;
+            let near = body.nearest_middle(bottom.x, bottom.y);
+            let apart = [bottom.x - near[0], bottom.y - near[1]];
+            let apart_m = apart[0].hypot(apart[1]);
+            let gap_m = apart_m - stop_m;
+            if apart_m <= f32::EPSILON || gap_m > reach_m {
+                return None;
+            }
+            let normal = [apart[0] / apart_m, apart[1] / apart_m, 0.0];
+            Some(CapsuleContact {
+                point: [
+                    near[0] + normal[0] * (stop_m - radius_m),
+                    near[1] + normal[1] * (stop_m - radius_m),
+                    middle_m,
+                ],
+                normal,
+                gap_m,
+                face: normal,
+                solid: None,
             })
+        })
     }
 }
 
@@ -565,6 +575,51 @@ mod tests {
         assert_eq!(step(over_head_m), None, "over the head");
         assert_normal(step(UNDER_ROOF_M - 1.0), [-1.0, 0.0]);
         assert_normal(step(UNDER_ROOF_M + 1.0), [-1.0, 0.0]);
+    }
+
+    /// The own bodies of a Medusa, a small spider, the broodmother's ooze and a sailor (their
+    /// slices, build 25810808) beside a standing player.
+    #[test]
+    fn a_round_body_is_met_where_the_two_capsules_touch() {
+        const NEAR_M: f32 = 0.03;
+        let body = |radius_m: f32, feet_m: f32, height_m: f32| CharacterBody {
+            radius_m,
+            feet_m,
+            height_m,
+            ..BODY
+        };
+        for (body, stop_m) in [
+            (body(2.5, 0.0, 5.5), Some(2.609)),
+            (body(0.01, 0.0, 0.02), Some(0.128)),
+            (body(0.1, -0.6, 0.3), None),
+            (body(0.5, 0.0, 1.8), Some(0.91)),
+        ] {
+            let height_m = CapsuleShape::Default.height_m();
+            let found = body.stop_m(PLAYER_RADIUS_M, 0.0, height_m);
+            assert_eq!(found.is_some(), stop_m.is_some(), "{body:?}");
+            let characters = [body];
+            let among = among_body(&characters);
+            let line = [PLAYER_RADIUS_M, height_m - PLAYER_RADIUS_M];
+            let contacts = |x: f32| {
+                let mut contacts = Vec::new();
+                let line = line.map(|z| Position { x, y: 0.0, z });
+                among.capsule_contacts(line, PLAYER_RADIUS_M, 0.0, &mut contacts);
+                contacts
+            };
+            let Some(stop_m) = stop_m else {
+                assert!(contacts(body.x + NEAR_M).is_empty(), "{body:?}");
+                assert!(!among.touches(to(body.x, 0.0)));
+                continue;
+            };
+            assert!((found.expect("a stop") - stop_m).abs() < 1e-3, "{found:?}");
+            assert!(among.touches(to(body.x + stop_m, 0.0)));
+            assert!(!among.touches(to(body.x + stop_m + NEAR_M, 0.0)));
+            assert!(contacts(body.x + stop_m + NEAR_M).is_empty());
+            let [inside] = contacts(body.x + stop_m - NEAR_M)[..] else {
+                panic!("one contact with {body:?}");
+            };
+            assert!((inside.gap_m + NEAR_M).abs() < 2e-3, "{inside:?}");
+        }
     }
 
     /// Before, only the step's end counted, inside the body's own radius: these steps went

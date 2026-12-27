@@ -12,7 +12,8 @@
 //!   clear.
 //! - Isabella (`QuestIsabella`, `Isabella_MSQ2`): her health stops at 80, 65, 55, 40 and 25 %
 //!   (the `AI_Isabella_MinHealth_*` effects); at each floor she turns invulnerable and plays its
-//!   turn: she consumes her cultists, transforms, or calls the water.
+//!   turn: she consumes her cultists, transforms, or calls the water. The lava of her arena rises
+//!   with the water ([`LAVA_RISES`]).
 //! - Adiana (`QuestAdiana`, `FL_AI_Adiana_Bow`): shadow archers on a timer, a second phase below
 //!   half health.
 //! - Alecksi (`QuestDracula`, `Trial_Quest_Dracula_Boss_Alecksi`): his phase events at health
@@ -140,6 +141,16 @@ const WATER_2_AFTER_MS: u64 = 2_600;
 /// Her water summon, invulnerable: from `Water_2` + 3.1 s for 4.5 s. Observed: 385.920 ->
 /// 389.018 -> 393.518 s, 272.462 -> 275.561 -> 280.059 s.
 const SUMMON_AFTER_MS: u64 = 3_100;
+/// the lava of her arena, by the name the level script spawns it by
+const LAVA_GATE: &str = "LavaPlane";
+/// its triggers. Observed: the first with `Water_1` and the second with her water summon (six
+/// fights of four captures each), the third with `Water_3` (one fight). When the fourth comes is
+/// Unknown: no fight lasted that long
+const LAVA_RISES: [&str; 3] = ["Rise_1", "Rise_2", "Rise_3"];
+/// `Water_3` this long after `Water_2`. Observed: 454.640 -> 516.654 s, the one fight that lasted
+/// so long
+const WATER_3_EVENT: &str = "Water_3";
+const WATER_3_AFTER_MS: u64 = 62_000;
 const SUMMON_MS: u64 = 4_500;
 /// The event her death sends.
 const DEFEAT_EVENT: &str = "Defeat";
@@ -268,6 +279,8 @@ enum Step {
     TakePlayers,
     /// It calls its shadow archers.
     Shadows,
+    /// the lava of her arena gets this trigger
+    Rise(&'static str),
 }
 
 /// Prince Liang's fight.
@@ -403,8 +416,10 @@ struct Isabella {
     floor: usize,
     /// The turn running: when it started, and for a single consume the cultist it takes.
     turn: Option<(u64, Option<usize>)>,
-    /// The events of the transformation and the water sent so far.
+    /// The events of the transformation and the water, and the rises of the lava, sent so far.
     sent: Vec<&'static str>,
+    /// when `Water_2` went out
+    water_2_ms: Option<u64>,
     /// The players were taken in the transformation.
     took_players: bool,
     /// She can be hurt again from this time.
@@ -418,6 +433,7 @@ impl Isabella {
             floor: 0,
             turn: None,
             sent: Vec::new(),
+            water_2_ms: None,
             took_players: false,
             vulnerable_ms: None,
         }
@@ -437,10 +453,30 @@ impl Isabella {
         }
     }
 
+    /// the step that `step` makes of `name`, once in the fight
+    fn once(&mut self, name: &'static str, step: fn(&'static str) -> Step, steps: &mut Vec<Step>) {
+        if !self.sent.contains(&name) {
+            self.sent.push(name);
+            steps.push(step(name));
+        }
+    }
+
     fn send(&mut self, event: &'static str, steps: &mut Vec<Step>) {
-        if !self.sent.contains(&event) {
-            self.sent.push(event);
-            steps.push(Step::Event(event));
+        self.once(event, Step::Event, steps);
+    }
+
+    /// the lava rises on after the last floor
+    fn rises(&mut self, now_ms: u64, steps: &mut Vec<Step>) {
+        let Some(water_2_ms) = self.water_2_ms else {
+            return;
+        };
+        let since = now_ms.saturating_sub(water_2_ms);
+        if since >= SUMMON_AFTER_MS {
+            self.once(LAVA_RISES[1], Step::Rise, steps);
+        }
+        if since >= WATER_3_AFTER_MS {
+            self.send(WATER_3_EVENT, steps);
+            self.once(LAVA_RISES[2], Step::Rise, steps);
         }
     }
 
@@ -458,6 +494,7 @@ impl Isabella {
             return steps;
         }
         let Some((_, turn)) = FLOORS.get(self.floor).copied() else {
+            self.rises(now_ms, &mut steps);
             return steps;
         };
         let Some((started_ms, target)) = self.turn else {
@@ -517,6 +554,7 @@ impl Isabella {
                     .filter(|at| now_ms >= *at);
                 if let Some(at) = water {
                     self.send(WATER_1_EVENT, &mut steps);
+                    self.once(LAVA_RISES[0], Step::Rise, &mut steps);
                     self.vulnerable_ms = Some(at.saturating_add(WINGED_VULNERABLE_AFTER_MS));
                 }
                 water.is_some()
@@ -524,6 +562,7 @@ impl Isabella {
             Turn::Water => {
                 if since >= WATER_2_AFTER_MS {
                     self.send(WATER_2_EVENT, &mut steps);
+                    self.water_2_ms = Some(now_ms);
                     let summon = started_ms
                         .saturating_add(WATER_2_AFTER_MS)
                         .saturating_add(SUMMON_AFTER_MS);
@@ -1145,6 +1184,7 @@ impl SimWorld {
                     }
                 }
                 Step::Shadows => self.call_shadows(boss, now_ms),
+                Step::Rise(rise) => self.trigger_gate(LAVA_GATE, rise, now_ms),
             }
         }
     }
@@ -1539,7 +1579,7 @@ mod tests {
 
     /// Retail: at 40 % Transform_Winged 4.5 s later, the players taken 2.1 s after it,
     /// Winged_Ready 57.3 s after its stage, Water_1 2.07 s after its stage; at 25 % Water_2
-    /// 2.6 s later and the summon; then no floor is left.
+    /// 2.6 s later and the summon; then no floor is left, and the lava rises twice more.
     #[test]
     fn isabella_transforms_at_forty_and_calls_the_water_at_twenty_five() {
         let mut isabella = Isabella {
@@ -1569,6 +1609,7 @@ mod tests {
         let water_1 = stage + WINGED_AFTER_MS + WATER_1_AFTER_MS;
         let steps = isabella.tick(water_1, &winged);
         assert_eq!(events(&steps), [WATER_1_EVENT]);
+        assert!(steps.contains(&Step::Rise("Rise_1")));
         assert!(isabella.invulnerable(water_1).is_some());
         assert!(
             isabella
@@ -1586,11 +1627,19 @@ mod tests {
         let summon = low + WATER_2_AFTER_MS + SUMMON_AFTER_MS;
         assert!(isabella.invulnerable(summon).is_some());
         assert!(isabella.invulnerable(summon + SUMMON_MS).is_none());
-        assert!(
-            isabella
-                .tick(summon + SUMMON_MS + 60_000, &view(true))
-                .is_empty()
+        assert!(isabella.tick(summon - 1, &view(true)).is_empty());
+        assert_eq!(
+            isabella.tick(summon, &view(true)),
+            [Step::Rise("Rise_2")],
+            "the lava rises with the summon"
         );
+        let water_3 = low + WATER_2_AFTER_MS + WATER_3_AFTER_MS;
+        assert!(isabella.tick(water_3 - 1, &view(true)).is_empty());
+        assert_eq!(
+            isabella.tick(water_3, &view(true)),
+            [Step::Event(WATER_3_EVENT), Step::Rise("Rise_3")]
+        );
+        assert!(isabella.tick(water_3 + 60_000, &view(true)).is_empty());
     }
 
     /// Retail `quest_18025-To-Face-the-End-2`: Alecksi takes no hits in his intro, his health

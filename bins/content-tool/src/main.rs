@@ -126,7 +126,7 @@ use nw_world::records::RecordCounts;
 const DEFAULT_CLIENT_BUILD_CONFIG: &str = "config/client-build.toml";
 /// The levels whose effect areas `effect-areas` reads by default: every level of the client
 /// whose chunks place some.
-const DEFAULT_EFFECT_AREA_LEVELS: [&str; 12] = [
+const DEFAULT_EFFECT_AREA_LEVELS: [&str; 31] = [
     OPEN_WORLD_LEVEL,
     CATACOMB_LEVEL,
     "nw_dungeon_brimstonesands_00",
@@ -139,6 +139,25 @@ const DEFAULT_EFFECT_AREA_LEVELS: [&str; 12] = [
     "nw_dungeon_shattermtn_00",
     "nw_opr_004_trench",
     "nw_opr_005_vertical",
+    "nw_dungeon_everfall_00",
+    "nw_dungeon_firstlight_01",
+    "nw_dungeon_greatcleave_00",
+    "nw_dungeon_greatcleave_01",
+    "nw_dungeon_reekwater_00",
+    "nw_dungeon_windsward_00",
+    "nw_raid_cutlasskeys_00",
+    "nw_raid_monarchbluff_00",
+    "nw_trial_season_02",
+    "nw_trial_season_02_q13",
+    "nw_trial_season_04",
+    "nw_trial_season_04_deviceroom",
+    "nw_trial_dw_dracula",
+    "nw_ori_fl_questadiana",
+    "nw_ori_sm_questisabella",
+    "nw_arena01",
+    "nw_arena02",
+    "nw_arena_3v3_04",
+    "nw_ctf_003_long",
 ];
 /// The team's design files (admin studio spec section 5).
 const DEFAULT_DESIGN_DIR: &str = "content";
@@ -1593,14 +1612,25 @@ fn print_migration(plan: &MigratePlan) {
 
 fn print_effect_areas(report: &EffectAreasReport) {
     println!(
-        "{}: {} slices read, level areas {:?}, stage areas {:?}, {} spells with areas, {} areas whose volume does not read",
+        "{}: {} slices read, level areas {:?} (from spawners {:?}), script areas {:?}, {} slices \
+         with areas that a gate turns, {} that its triggers turn, {} creatures that carry areas, \
+         stage areas {:?}, {} spells with areas, {} areas whose \
+         volume does not read",
         report.path.display(),
         report.slices,
         report.level_areas,
+        report.started_areas,
+        report.script_areas,
+        report.turned_slices,
+        report.triggered_slices,
+        report.creature_slices,
         report.stage_areas,
         report.spells,
-        report.unread_volumes
+        report.tally.unread_volumes
     );
+    for (why, effects) in &report.tally.left_out {
+        println!("  left out, {why:?}: {effects:?}");
+    }
 }
 
 fn print_quest_guide(report: &QuestGuideReport) {

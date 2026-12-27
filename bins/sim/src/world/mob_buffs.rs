@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The buffs of new mobs: each mob rolls the buff buckets of its vitals row and of its point
 //! spawner once per life ([`nw_content::buff_buckets::BuffBuckets::of_spawn`]), holds the status
-//! effects and has its maximum health times their health factor.
+//! effects, and shows them and the health they give from its first card on.
 //!
 //! In a mutated run the mutation's buckets stand in place of the mob's own
 //! ([`MutationCatalog::replaces_buckets`]).
@@ -9,10 +9,8 @@
 use std::sync::Arc;
 
 use nw_content::mutations::MutationCatalog;
-use nw_sim_core::Health;
 
 use super::SimWorld;
-use super::mutations::scaled;
 
 impl SimWorld {
     /// Rolls the buffs of the mobs made since the last call, and their launchers stand. An instance waits for its first
@@ -21,10 +19,15 @@ impl SimWorld {
         if self.instance_run.is_some() && self.by_connection.is_empty() {
             return;
         }
-        for entity in self.mobs.take_made() {
+        let made = self.mobs.take_made();
+        if made.is_empty() {
+            return;
+        }
+        for entity in made {
             self.buff_mob(entity);
             self.set_up_launchers(entity);
         }
+        self.share_mob_effects();
     }
 
     /// Rolls the buffs of mob `entity`; none for a mob without a bucket.
@@ -39,21 +42,16 @@ impl SimWorld {
             return;
         }
         let dice = &mut self.dice;
-        let Some(buffs) = content.buff_buckets.of_spawn(
+        let effects = content.buff_buckets.of_spawn(
             vitals,
             self.mobs.spawner_buckets(entity),
             &mut |below| dice.below(below),
-        ) else {
+        );
+        if effects.is_empty() {
             return;
-        };
-        let Some(mob) = self.mobs.get_mut(entity) else {
-            return;
-        };
-        let max = scaled(mob.health.max(), buffs.health_factor);
-        mob.health = Health::full(max);
-        self.keep_mutated(entity, max);
+        }
         let held = self.mob_effects.entry(entity).or_default();
-        for effect in buffs.effects {
+        for effect in effects {
             held.add_by_id(
                 &content.status_effects,
                 &effect.status_id,
@@ -72,6 +70,7 @@ mod tests {
     use nw_content::status_effects::StatusEffectRules;
     use nw_content::table::Table;
     use nw_formats::objectstream::lowercase_crc32;
+    use nw_sim_core::Health;
     use nw_sim_core::test_support::NoGround;
 
     use super::*;
@@ -153,8 +152,54 @@ mod tests {
             .is_some_and(|held| held.holds(lowercase_crc32(effect)))
     }
 
+    fn health(world: &SimWorld, entity: u64) -> u32 {
+        world.mobs.get(entity).expect("mob").health.current()
+    }
+
     fn max_health(world: &SimWorld, entity: u64) -> u32 {
         world.mobs.get(entity).expect("mob").health.max()
+    }
+
+    /// An effect of a fight raises the max health of a hurt mob and its health with it, and its
+    /// end takes both back; a mutation's share adds to it (Observed: 4.75 for 4.5 and 0.25). The
+    /// dead stay dead.
+    #[test]
+    fn an_effect_in_a_fight_moves_the_max_health_of_a_mob() {
+        const MUTATED_HEALTH: f64 = 3.5;
+        const PLAIN_DAMAGE: f64 = 1.0;
+        let mob = mob_entity(0);
+        let mut world = world();
+        tick(&mut world, NOW);
+        let end = |world: &mut SimWorld| {
+            let held = world.mob_effects.entry(mob).or_default();
+            held.remove(lowercase_crc32(HEALTH_BUFF));
+            world.share_mob_effects();
+        };
+        end(&mut world);
+        let plain = max_health(&world, mob);
+        let half = plain / 2;
+        world.mobs.get_mut(mob).expect("mob").health = Health::at(half, plain);
+        let begin = |world: &mut SimWorld| {
+            let rules = &world.content.status_effects;
+            let held = world.mob_effects.entry(mob).or_default();
+            held.add_by_id(rules, HEALTH_BUFF, 1.0, mob, NOW);
+            world.share_mob_effects();
+        };
+        let near = |health: u32, of: u32, factor: f64| {
+            (f64::from(health) - f64::from(of) * factor).abs() <= 1.0
+        };
+        begin(&mut world);
+        assert!(near(max_health(&world, mob), plain, 1.0 + HEALTH_MOD));
+        assert!(near(health(&world, mob), half, 1.0 + HEALTH_MOD));
+        world.mobs.mutate(mob, MUTATED_HEALTH, PLAIN_DAMAGE);
+        let both = 1.0 + HEALTH_MOD + MUTATED_HEALTH;
+        assert!(near(max_health(&world, mob), plain, both));
+        end(&mut world);
+        assert!(near(max_health(&world, mob), plain, 1.0 + MUTATED_HEALTH));
+        let dead = Health::at(0, plain);
+        world.mobs.get_mut(mob).expect("mob").health = dead;
+        begin(&mut world);
+        assert_eq!(world.mobs.get(mob).expect("mob").health, dead);
     }
 
     /// A new mob holds its buffs and their health once, however often the beat runs; the buckets

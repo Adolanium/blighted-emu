@@ -139,7 +139,7 @@ fn reels(
         facing: None,
         stood_up: true,
         turn_rad: None,
-        stunned: false,
+        ends_reaction: false,
     };
     let mut answers = Vec::new();
     let mut events = (0u32..).zip(&chain.events).peekable();

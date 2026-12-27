@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nw_formats::mannequin::AccuracyBonus;
+use nw_messages::items::PERK_SLOTS;
+use nw_messages::stat_multipliers::{PLAIN_STAT_MULTIPLIER, multiplied};
 use nw_messages::{GDE_ID_LEN, LOOK_CHOICES, RAW_ID_LEN};
 use nw_sim_core::slayer_script::layers::Layer;
 use nw_sim_core::{Character, Position};
@@ -779,6 +781,8 @@ pub struct OwnStream {
     /// The server time of the client's first own state (ms since 2000-01-01): the own clock
     /// starts there.
     pub spawn_ms: u64,
+    /// The server time of its last respawn or arrival, for the time it lived in a death recap.
+    pub lives_since_ms: u64,
     /// The number of the newest own state and the server time of the first state with it, when
     /// the client numbers its input records.
     pub number: Option<(u16, u64)>,
@@ -979,6 +983,46 @@ pub struct PlayerProgression {
     /// migration 0090), in the order they came.
     #[serde(default)]
     pub community_goals: Vec<CarriedCommunityGoal>,
+    /// Its PvP rank and reward track (world migration 0093).
+    #[serde(default)]
+    pub pvp_track: CarriedPvpTrack,
+}
+
+/// A player's PvP rank and reward track (world migration 0093), as a join, a handoff and a save
+/// carry it. The points of the rank are the `PvP_XP` progression of its masteries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedPvpTrack {
+    /// The PvP rank.
+    pub rank: u16,
+    /// The rewards drawn for this track; a reward's place is its slot.
+    pub rewards: Vec<CarriedTrackReward>,
+    /// The slots of the rewards taken, in the order taken.
+    pub selected: Vec<u8>,
+    /// The stored track did not read: it is left as it is, and no track is played.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+}
+
+/// One drawn reward of the PvP track.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedTrackReward {
+    /// Its `RewardId`.
+    pub reward: String,
+    /// Its stage, from 1.
+    pub stage: u8,
+    /// The item rolled when it was drawn (`RollOnPresent`).
+    pub item: Option<CarriedTrackItem>,
+}
+
+/// The rolled item of a drawn reward.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedTrackItem {
+    /// The item id.
+    pub item: String,
+    /// How many.
+    pub quantity: u32,
+    /// Its rolled gear score and perks; `None` for an item that rolls none.
+    pub values: Option<ItemState>,
 }
 
 /// A player's town board state of one territory (world migration 0090), as a join, a handoff and
@@ -1196,6 +1240,9 @@ pub struct ListVersions {
     /// The fishing step list's version (5338).
     #[serde(default)]
     pub fishing: u64,
+    /// The version of the PvP reward track lists (4913).
+    #[serde(default)]
+    pub pvp_track: u64,
 }
 
 /// A player's travel and housing state (world migration 0010), as a join, a handoff and a save
@@ -1647,9 +1694,10 @@ pub const MOB_ENTITY_BASE: u64 = 1 << 34;
 /// [`MAX_GHOST_REMOTE_EFFECTS`] entries), its loadout swap count (a `u8`) and whether it opened its
 /// inventory (a `bool`), its teleport number (a `u8`), its stance accuracy (a float), its grit
 /// breaks (a `u8`), whether it is encumbered (a `bool`), its two invulnerability counts (a `u8`
-/// each), whether it is downed (a `bool`), how long its death's door lasted (a `u64`) and its
-/// account's Steam id (an optional `u64`).
+/// each), whether it is downed (a `bool`), how long its death's door lasted (a `u64`), its
+/// account's Steam id (an optional `u64`) and what a recap shows of it ([`KILLER_FACTS_BYTES`]).
 pub const MAX_GHOST_BYTES: usize = 211
+    + KILLER_FACTS_BYTES
     + GHOST_VISIBLE_ITEMS * (GHOST_ITEM_BYTES + GHOST_ITEM_LOOK_BYTES)
     + GHOST_UPPER_SLOTS_BYTES
     + nw_messages::UPPER_SLOTS * OPTION_F32_BYTES
@@ -1959,7 +2007,39 @@ pub struct PlayerGhost {
     /// How long its last death's door lasted, ms (its dead block's time).
     #[serde(default)]
     pub deaths_door_ms: u64,
+    /// What the death recap of a player it kills shows of it.
+    #[serde(default)]
+    pub killer: KillerFacts,
 }
+
+/// What a death recap shows of the player who killed, past its name and its look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillerFacts {
+    /// Its company.
+    pub company: Option<[u8; RAW_ID_LEN]>,
+    /// Its `PvP_XP` rank.
+    pub pvp_rank: u16,
+    /// The weapon in its hand.
+    pub weapon: Option<KillingWeapon>,
+}
+
+/// A weapon as a death recap shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillingWeapon {
+    /// CRC-32 of the lowercase item id.
+    pub item: u32,
+    /// Its gear score.
+    pub gear_score: u16,
+    /// CRC-32 of each lowercase perk id, 0 for an empty slot.
+    pub perks: [u32; PERK_SLOTS],
+}
+
+/// Most `postcard` bytes of a [`KillingWeapon`].
+const KILLING_WEAPON_BYTES: usize = U32_BYTES + U16_MAX_VARINT_BYTES + PERK_SLOTS * U32_BYTES;
+/// Most `postcard` bytes of a [`KillerFacts`]: the tag and the id of the company, the rank, the
+/// tag and the weapon.
+const KILLER_FACTS_BYTES: usize =
+    BOOL_BYTES + RAW_ID_LEN + U16_MAX_VARINT_BYTES + BOOL_BYTES + KILLING_WEAPON_BYTES;
 
 /// One entry of a player ghost's remote effect map: its key, its stacks and whether its potency
 /// is above 0.
@@ -2064,13 +2144,21 @@ pub struct GhostSlayer {
     pub second_stopped: bool,
 }
 
+/// The health multiplier of a mob whose effects do not change it.
+const fn plain_multiplier() -> u32 {
+    PLAIN_STAT_MULTIPLIER
+}
+
 /// The state of a mob ghost (M6-A spec section 6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobGhost {
     /// Health now.
     pub health: u32,
-    /// Max health.
+    /// Max health without the effects on it.
     pub max_health: u32,
+    /// Its max health with them, in ten-thousandths of `max_health`.
+    #[serde(default = "plain_multiplier")]
+    pub health_multiplier: u32,
     /// The mob walks back to its spawn and takes no damage.
     pub returning: bool,
     /// crc32 of the lower-case vitals id (the world file's value).
@@ -2085,6 +2173,13 @@ pub struct MobGhost {
     /// The entity number of its target.
     #[serde(default)]
     pub target: Option<u64>,
+}
+
+impl MobGhost {
+    /// Its max health with the effects on it.
+    pub fn most_health(&self) -> u32 {
+        multiplied(self.max_health, self.health_multiplier)
+    }
 }
 
 /// The public part of one own state of a player ghost
@@ -2140,6 +2235,9 @@ pub struct Hit {
     /// A mob's hit that no block stops (its row is `Unblockable` or not `CanBeBlocked`).
     #[serde(default)]
     pub unblockable: bool,
+    /// a mob's hit that does nothing to a player at death's door
+    #[serde(default)]
+    pub spares_downed: bool,
     /// A mob's hit on a player: its row's power level (the player's sim takes the level gap and
     /// plays the hit reaction); 0 for a player's hit.
     #[serde(default)]
@@ -2693,6 +2791,23 @@ mod tests {
                 mission_seed: u32::MAX,
                 unavailable_missions: vec![u32::MAX, 1],
             }],
+            pvp_track: CarriedPvpTrack {
+                rank: u16::MAX,
+                rewards: vec![CarriedTrackReward {
+                    reward: "LB_BasicArmorFilter".to_owned(),
+                    stage: 3,
+                    item: Some(CarriedTrackItem {
+                        item: "MadeUpHelm".to_owned(),
+                        quantity: u32::MAX,
+                        values: Some(ItemState {
+                            gear_score: Some(u32::MAX),
+                            ..ItemState::default()
+                        }),
+                    }),
+                }],
+                selected: vec![u8::MAX],
+                unread: false,
+            },
         }
     }
 
@@ -2977,6 +3092,7 @@ mod tests {
                 items: 17,
                 mount: 6,
                 fishing: 9,
+                pvp_track: 10,
             },
             fishing_sequence: 4,
             targeted_by: vec![7, 9],
@@ -3072,6 +3188,7 @@ mod tests {
                 },
                 own: Some(OwnStream {
                     spawn_ms: 850_000_000_000,
+                    lives_since_ms: 850_000_030_000,
                     number: Some((25_951, 850_000_060_000)),
                     teleports: 3,
                     migrations: 17,
@@ -3238,6 +3355,7 @@ mod tests {
             mob: Some(MobGhost {
                 health: u32::MAX,
                 max_health: u32::MAX,
+                health_multiplier: u32::MAX,
                 returning: true,
                 vitals_id: u32::MAX,
                 category_id: u32::MAX,
@@ -3362,6 +3480,15 @@ mod tests {
                 shields_shown: u8::MAX,
                 downed: true,
                 deaths_door_ms: u64::MAX,
+                killer: KillerFacts {
+                    company: Some([u8::MAX; RAW_ID_LEN]),
+                    pvp_rank: u16::MAX,
+                    weapon: Some(KillingWeapon {
+                        item: u32::MAX,
+                        gear_score: u16::MAX,
+                        perks: [u32::MAX; PERK_SLOTS],
+                    }),
+                },
             }),
             ..ghost
         };
@@ -3397,6 +3524,7 @@ mod tests {
             block_raise_milli: 0,
             ranged: false,
             unblockable: false,
+            spares_downed: false,
             power_level: 0,
             hit_stun: 0,
             stagger_milli: 0,
@@ -3414,6 +3542,7 @@ mod tests {
             block_raise_milli: -250,
             ranged: true,
             unblockable: true,
+            spares_downed: true,
             power_level: 2,
             hit_stun: 18,
             stagger_milli: 50_000,

@@ -34,6 +34,8 @@ pub struct SliceSpawner {
     pub slice: String,
     /// It spawns when its slice starts (`m_spawnOnInitialize`).
     pub on_initialize: bool,
+    /// it is on as its slice starts and spawns then (`m_spawnOnInitialize`, `m_spawnOnEnable`)
+    pub at_start: bool,
     /// It persists its spawn.
     pub persists: bool,
     /// Where it spawns the slice, from its own slice's spawner: one place, or one for each
@@ -144,28 +146,40 @@ impl SliceSpawns {
         sent: bool,
         visit: &mut impl FnMut(&SliceSpawner, &Transform),
     ) {
-        self.walk_to(path, place, sent, MAX_SPAWN_DEPTH, visit);
+        self.walk_to(path, place, (sent, MAX_SPAWN_DEPTH), &|_| true, visit);
+    }
+
+    /// Calls `visit` with each spawn of the slice `path` at `place`, spawned directly or through
+    /// others, of the spawners that `follows` picks, and its place.
+    pub fn walk_where(
+        &self,
+        path: &str,
+        place: &Transform,
+        follows: impl Fn(&SliceSpawner) -> bool,
+        visit: &mut impl FnMut(&SliceSpawner, &Transform),
+    ) {
+        self.walk_to(path, place, (true, MAX_SPAWN_DEPTH), &follows, visit);
     }
 
     fn walk_to(
         &self,
         path: &str,
         place: &Transform,
-        sent: bool,
-        depth: usize,
+        (sent, depth): (bool, usize),
+        follows: &impl Fn(&SliceSpawner) -> bool,
         visit: &mut impl FnMut(&SliceSpawner, &Transform),
     ) {
         if depth == 0 {
             return;
         }
-        for spawner in self.of(path) {
+        for spawner in self.of(path).iter().filter(|spawner| follows(spawner)) {
             let sent = sent || spawner.is_sent();
             for at in &spawner.places {
                 let world = place.then(at);
                 if sent {
                     visit(spawner, &world);
                 }
-                self.walk_to(&spawner.slice, &world, sent, depth - 1, visit);
+                self.walk_to(&spawner.slice, &world, (sent, depth - 1), follows, visit);
             }
         }
     }
@@ -210,6 +224,9 @@ fn spawners_of(
                 entity: entity.id,
                 slice: path_of(&slice.guid, &slice.path),
                 on_initialize: spawner.on_initialize,
+                at_start: script.is_on_at_load(entity.id)
+                    && (spawner.on_initialize
+                        || entity.rules.is_some_and(|rules| rules.spawn_on_enable)),
                 persists: spawner.persists,
                 places: at
                     .iter()
@@ -293,6 +310,7 @@ mod tests {
             entity: 1,
             slice: slice.to_owned(),
             on_initialize: true,
+            at_start: true,
             persists: false,
             places: vec![at(x)],
         };
@@ -313,12 +331,53 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_from_the_start_leaves_out_the_spawners_that_wait() {
+        const HOUSE: &str = "slices/house.dynamicslice";
+        let entity = |id, inactive_at_load, slice: &str, on_initialize| ScriptEntity {
+            id,
+            inactive_at_load,
+            spawner: Some(Spawner {
+                slice: Some(AssetRef {
+                    path: slice.to_owned(),
+                    ..AssetRef::default()
+                }),
+                on_initialize,
+                ..Spawner::default()
+            }),
+            ..ScriptEntity::default()
+        };
+        let town = SliceScript {
+            entities: vec![
+                entity(1, false, LAMP, true),
+                entity(2, true, HOUSE, true),
+                entity(3, false, HOUSE, false),
+            ],
+        };
+        let spawns = SliceSpawns {
+            spawners: HashMap::from([(
+                TOWN.to_owned(),
+                spawners_of(&town, |_, path| path.to_owned()),
+            )]),
+            ..SliceSpawns::default()
+        };
+        let mut started = Vec::new();
+        spawns.walk_where(
+            TOWN,
+            &at(0.0),
+            |spawner| spawner.at_start,
+            &mut |spawner, _| started.push(spawner.entity),
+        );
+        assert_eq!(started, [1], "one is off, one waits for a trigger");
+    }
+
+    #[test]
     fn a_spawn_is_sent_when_it_persists_or_waits_or_its_slice_was_sent() {
         const HOUSE: &str = "slices/house.dynamicslice";
         let spawner = |slice: &str, persists| SliceSpawner {
             entity: 1,
             slice: slice.to_owned(),
             on_initialize: true,
+            at_start: true,
             persists,
             places: vec![at(0.0)],
         };

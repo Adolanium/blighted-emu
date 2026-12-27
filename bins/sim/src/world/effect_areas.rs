@@ -2,7 +2,8 @@
 //! The status effect areas of the level and of the open spell areas' slices
 //! ([`nw_world::effect_areas`]; findings `2026-11-13-catacomb-erosion.md` section C10): the
 //! `ApplyBlight`, `ApplyCurse`, `Env_SulfurPool_DoT` and `Fatigue` volumes of the level's chunks
-//! and the Fulgoris gas and spew pools, and the jump pads' `GM_JumpPad_*` volumes.
+//! and the Fulgoris gas and spew pools, the jump pads' `GM_JumpPad_*` volumes, the lava, the
+//! braziers and the kill pits (`Dungeon_FallToDeath`), and the pools that creatures leave.
 //! Each gives its effects to the living players in its volume; the affliction runtime
 //! ([`super::afflictions`]) then ticks their meters, and the player's script scales a jump by a
 //! held jump pad effect ([`nw_sim_core::slayer_script::HeldStatusEffect`]).
@@ -33,38 +34,46 @@
 //! dungeon script places their slice, turned with it, from [`SimWorld::open_slice_areas`] to
 //! [`SimWorld::close_slice_areas`] ([`super::dungeon_script`]: the darkness hazards of the
 //! corrupted breaches and of the Myrkgard events); they apply as no one too. So do those that
-//! the shot of a launcher leaves where it lands ([`super::launchers`]).
+//! the shot of a launcher leaves where it lands ([`super::launchers`]), those of a gate's slice while
+//! the gate stands, and those of the level script's own slice while its gates are there
+//! ([`super::gates`]): the script and the states of a gate turn single ones on and off
+//! ([`SimWorld::turn_slice_areas`]).
+//!
+//! The areas that a creature carries ([`nw_world::effect_areas::EffectAreas::creatures`]) go with it
+//! while it lives. **Observed** (retail): the ticks of the poison of an earth wolf name that wolf as
+//! the attacker and take the 2.0 % of the row's own share, nothing for its damage. **Inferred**: the
+//! time of an area that its slice turns on later counts from when its creature wakes.
 //!
 //! **Inferred**: an area without a reapplication delay gives its effects once per entry; a
 //! player that leaves an area with `m_removeOnExit` (every level area found), dies in it, or
 //! stays in it when its spell ends, loses the applications that area gave; the level areas
-//! apply as no one (source 0); a spell's
-//! slice areas are not turned with the spell (the ones found are spheres, which a turn does not
-//! change).
+//! apply as no one (source 0). A player is in an area while its feet are. A spell's slice areas
+//! stand in the spell's frame, turned with it, from and until their own times and along their own
+//! way ([`nw_world::effect_areas::AreaPlay`]); whom they take goes by their caster
+//! ([`AreaTargets`]): the players are the foes of a mob, and a player's friends are those who are
+//! not its PvP foes.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_formats::objectstream::lowercase_crc32;
+use nw_bus::MobGhost;
+use nw_formats::objectstream::{UUID_SIZE, lowercase_crc32};
+use nw_formats::rigid::Rigid;
 use nw_sim_core::Position;
-use nw_world::collision::Affine;
+use nw_world::collision::{Affine, IDENTITY_AFFINE, compose, place_of};
 use nw_world::collision_index::{Bounds, BoxGrid};
-use nw_world::effect_areas::{AreaRules, EffectArea};
+use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
 
-/// The world origin: the place of the level and stage areas, whose volumes are in the world.
-const ORIGIN: Position = Position {
-    x: 0.0,
-    y: 0.0,
-    z: 0.0,
-};
-
+use super::hit_shape::body_frame;
+use super::ice_pylons::IcePylon;
+use super::status_effects::Application;
 use super::{Body, Player, SimWorld, Vitals};
 use crate::player_content::PlayerContent;
 
-/// The potency of an area's effects.
-const AREA_POTENCY: f64 = 1.0;
-/// The source of a level area's effects: no character.
-const LEVEL_AREA_SOURCE: u64 = 0;
+/// How a level area gives its effects: as no character.
+const LEVEL_AREA: Application = Application::plain(0);
 /// The next application of a character in an area that gives its effects once per entry.
 const NEVER_MS: u64 = u64::MAX;
 
@@ -90,12 +99,41 @@ struct AreaStep<T> {
     lost: Vec<(T, u8)>,
 }
 
-/// An open spell area whose slice has effect areas.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SpellKey {
+/// an open spell area as its slice's effect areas see it
+#[derive(Debug, Clone)]
+struct OpenSpell {
+    /// its number ([`super::spell_areas::SpellArea::ground`])
+    ground: u64,
     source: u64,
     spell: String,
     starts_ms: u64,
+    frame: Rigid,
+    hit_amount: f64,
+    /// the player that cast it
+    player: Option<Entity>,
+}
+
+/// the players in the effect areas of an open spell area
+#[derive(Debug, Clone)]
+struct SpellRuns {
+    /// its number ([`super::spell_areas::SpellArea::ground`])
+    ground: u64,
+    source: u64,
+    spell: String,
+    /// by area of its slice
+    runs: Vec<Vec<Inside<Entity>>>,
+}
+
+/// a creature that carries areas: its number and its slice
+type Carrier = (u64, [u8; UUID_SIZE]);
+
+/// the players in the areas that a creature carries
+#[derive(Debug, Clone)]
+struct CarriedRuns {
+    /// since when it is awake
+    since_ms: u64,
+    /// by area of its slice
+    runs: Vec<Vec<Inside<Entity>>>,
 }
 
 /// The open areas of an encounter stage, in the world, and the players in each.
@@ -107,13 +145,66 @@ struct OpenStage {
     runs: Vec<Vec<Inside<Entity>>>,
 }
 
-/// The open areas of a slice the dungeon script placed, in the world, and the players in each.
+/// an open area of a slice, and the players in it
+#[derive(Debug, Clone)]
+struct OpenArea {
+    /// in the world; one with times of its own in the space of its slice
+    area: EffectArea,
+    run: Vec<Inside<Entity>>,
+    /// what a script or a gate made it last; `None`: its own times count
+    turned: Option<bool>,
+}
+
+impl OpenArea {
+    /// the area in the world, `since_ms` after its slice came to `place`; `None` while it is off
+    fn standing(&self, place: &Affine, since_ms: u64) -> Option<Cow<'_, EffectArea>> {
+        if self.turned == Some(false) {
+            return None;
+        }
+        let Some(plays) = &self.area.plays else {
+            return Some(Cow::Borrowed(&self.area));
+        };
+        let way = match (plays.place_at(since_ms), self.turned) {
+            (Some(way), _) => way,
+            (None, Some(true)) => Rigid::IDENTITY,
+            (None, _) => return None,
+        };
+        let way = place_of(way.rotation, 1.0, way.translation);
+        Some(Cow::Owned(self.area.placed(&compose(place, &way))))
+    }
+}
+
+/// an area that is turned on or off later
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DueTurn {
+    at_ms: u64,
+    area: usize,
+    on: bool,
+}
+
+/// The open areas of a slice that something placed.
 #[derive(Debug, Clone)]
 struct OpenSlice {
     /// Its handle ([`SimWorld::open_slice_areas`]).
     handle: u64,
-    areas: Vec<EffectArea>,
-    runs: Vec<Vec<Inside<Entity>>>,
+    /// the world from the slice's space
+    place: Affine,
+    opened_ms: u64,
+    areas: Vec<OpenArea>,
+    /// in the order they come
+    due: Vec<DueTurn>,
+}
+
+impl OpenSlice {
+    /// turns the areas whose time came by `now_ms`
+    fn turn_due(&mut self, now_ms: u64) {
+        let later = self.due.partition_point(|turn| turn.at_ms <= now_ms);
+        for turn in self.due.drain(..later) {
+            if let Some(open) = self.areas.get_mut(turn.area) {
+                open.turned = Some(turn.on);
+            }
+        }
+    }
 }
 
 /// The boxes of the level areas of one content and their grid, made once: the level areas
@@ -145,22 +236,54 @@ pub(super) struct EffectAreaRuns {
     level: Vec<Vec<Inside<Entity>>>,
     /// The boxes of the level areas, made at the first tick of each content.
     level_boxes: Option<LevelBoxes>,
-    /// By open spell area, then by area of its slice.
-    spells: Vec<(SpellKey, Vec<Vec<Inside<Entity>>>)>,
+    /// the open spell areas whose slice has effect areas
+    spells: Vec<SpellRuns>,
     /// The open stage areas, in the order they opened.
     stages: Vec<OpenStage>,
     /// The open areas of placed slices, in the order they opened.
     slices: Vec<OpenSlice>,
-    /// The handles given so far.
+    /// those of the living creatures that are awake
+    carried: BTreeMap<Carrier, CarriedRuns>,
+    /// The handles of slices and the numbers of spell areas given so far.
     handles: u64,
 }
 
 /// The world place of a slice standing at `at`, turned `yaw_deg` counter-clockwise about the up
-/// axis.
-fn yaw_place(at: [f32; 3], yaw_deg: f32) -> Affine {
+/// axis, `scale` times its size.
+pub(super) fn yaw_place(at: [f32; 3], yaw_deg: f32, scale: f32) -> Affine {
     let (sin, cos) = yaw_deg.to_radians().sin_cos();
+    let (sin, cos) = (sin * scale, cos * scale);
     let [x, y, z] = at;
-    [[cos, -sin, 0.0, x], [sin, cos, 0.0, y], [0.0, 0.0, 1.0, z]]
+    [
+        [cos, -sin, 0.0, x],
+        [sin, cos, 0.0, y],
+        [0.0, 0.0, scale, z],
+    ]
+}
+
+/// the players of `players` in `area` of a slice that stands at `frame`, `since_ms` after it came;
+/// nobody while the area is off
+fn standing_in(
+    area: &EffectArea,
+    frame: &Rigid,
+    since_ms: u64,
+    players: &[(Entity, Position)],
+) -> Vec<Entity> {
+    let place = match &area.plays {
+        Some(plays) => plays.place_at(since_ms).map(|way| frame.then_local(&way)),
+        None => Some(*frame),
+    };
+    let Some(place) = place else {
+        return Vec::new();
+    };
+    let bounds = area.bounds_at(&place_of(place.rotation, 1.0, place.translation));
+    let into = place.inverse();
+    let within = |at: [f32; 3]| bounds.holds(at) && (area.boxed || area.contains(into.apply(at)));
+    players
+        .iter()
+        .filter(|(_, at)| within([at.x, at.y, at.z]))
+        .map(|(entity, _)| *entity)
+        .collect()
 }
 
 /// One step of an area with `rules` at `now_ms`, whose volume holds `present` now (module
@@ -231,11 +354,14 @@ impl SimWorld {
             .collect();
         // The box first: a load run with 110 players spent a seventh of the sim's time in the
         // mesh test of every level area for every player (profile, 2026-11-15).
-        let within = |area: &EffectArea, bounds: &Bounds, centre: Position| -> Vec<Entity> {
+        let holds = |area: &EffectArea, bounds: &Bounds, point: [f32; 3]| {
+            bounds.holds(point) && area.contains(point)
+        };
+        let within = |area: &EffectArea, bounds: &Bounds| -> Vec<Entity> {
             players
                 .iter()
-                .map(|(entity, at)| (entity, [at.x - centre.x, at.y - centre.y, at.z - centre.z]))
-                .filter(|(_, point)| bounds.holds(*point) && area.contains(*point))
+                .filter(|_| area.targets != AreaTargets::Friends)
+                .filter(|(_, at)| holds(area, bounds, [at.x, at.y, at.z]))
                 .map(|(entity, _)| *entity)
                 .collect()
         };
@@ -266,85 +392,189 @@ impl SimWorld {
         due.dedup();
         for index in due {
             let area = level[index];
-            let present = within(area, &boxes.bounds[index], ORIGIN);
+            let present = within(area, &boxes.bounds[index]);
             let done = step(
                 &mut self.effect_area_runs.level[index],
                 &present,
                 area.rules,
                 now_ms,
             );
-            self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+            self.run_effect_area(area, LEVEL_AREA, &done, now_ms);
         }
         self.effect_area_runs.level_boxes = Some(boxes);
         let mut stages = std::mem::take(&mut self.effect_area_runs.stages);
         for open in &mut stages {
             for (area, run) in open.areas.iter().zip(&mut open.runs) {
-                let present = within(area, &area.bounds(), ORIGIN);
+                let present = within(area, &area.bounds());
                 let done = step(run, &present, area.rules, now_ms);
-                self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+                self.run_effect_area(area, LEVEL_AREA, &done, now_ms);
             }
         }
         self.effect_area_runs.stages = stages;
         let mut slices = std::mem::take(&mut self.effect_area_runs.slices);
         for open in &mut slices {
-            for (area, run) in open.areas.iter().zip(&mut open.runs) {
-                let present = within(area, &area.bounds(), ORIGIN);
-                let done = step(run, &present, area.rules, now_ms);
-                self.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+            open.turn_due(now_ms);
+            let since_ms = now_ms.saturating_sub(open.opened_ms);
+            for own in &mut open.areas {
+                let standing = own.standing(&open.place, since_ms);
+                let present = standing.map_or_else(Vec::new, |area| within(&area, &area.bounds()));
+                let done = step(&mut own.run, &present, own.area.rules, now_ms);
+                self.run_effect_area(&own.area, LEVEL_AREA, &done, now_ms);
             }
         }
         self.effect_area_runs.slices = slices;
-        let open: Vec<(SpellKey, Position)> = self
-            .spell_areas
-            .iter()
-            .filter_map(|spell_area| spell_area.open_slice(now_ms))
-            .filter(|(_, spell, _, _)| !areas.of_spell(spell).is_empty())
-            .map(|(source, spell, starts_ms, centre)| {
-                (
-                    SpellKey {
-                        source,
-                        spell: spell.to_owned(),
-                        starts_ms,
-                    },
-                    centre,
-                )
-            })
-            .collect();
+        self.step_carried_areas(&players, now_ms);
+        let open = self.open_spells(now_ms);
         let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut self.effect_area_runs.spells)
             .into_iter()
-            .partition(|(key, _)| open.iter().any(|(open, _)| open == key));
+            .partition(|known| open.iter().any(|open| open.ground == known.ground));
         self.effect_area_runs.spells = kept;
-        for (key, runs) in ended {
-            for (area, run) in areas.of_spell(&key.spell).iter().zip(runs) {
-                self.close_effect_area(area, key.source, &run, now_ms);
+        for SpellRuns {
+            source,
+            spell,
+            runs,
+            ..
+        } in ended
+        {
+            for (area, run) in areas.of_spell(&spell).iter().zip(runs) {
+                self.close_effect_area(area, Application::plain(source), &run, now_ms);
             }
         }
-        for (key, centre) in open {
-            let slice_areas = areas.of_spell(&key.spell);
+        for OpenSpell {
+            ground,
+            source,
+            spell,
+            starts_ms,
+            frame,
+            hit_amount,
+            player,
+        } in open
+        {
+            let giver = Application {
+                hit_amount,
+                ..Application::plain(source)
+            };
+            let slice_areas = areas.of_spell(&spell);
             let index = match self
                 .effect_area_runs
                 .spells
                 .iter()
-                .position(|(known, _)| *known == key)
+                .position(|known| known.ground == ground)
             {
                 Some(index) => index,
                 None => {
-                    self.effect_area_runs
-                        .spells
-                        .push((key.clone(), vec![Vec::new(); slice_areas.len()]));
+                    self.effect_area_runs.spells.push(SpellRuns {
+                        ground,
+                        source,
+                        spell,
+                        runs: vec![Vec::new(); slice_areas.len()],
+                    });
                     self.effect_area_runs.spells.len() - 1
                 }
             };
             for (slot, area) in slice_areas.iter().enumerate() {
-                let present = within(area, &area.bounds(), centre);
+                let since_ms = now_ms.saturating_sub(starts_ms);
+                let mut present = standing_in(area, &frame, since_ms, &players);
+                present.retain(|entity| self.spell_area_takes(player, area.targets, *entity));
                 let done = step(
-                    &mut self.effect_area_runs.spells[index].1[slot],
+                    &mut self.effect_area_runs.spells[index].runs[slot],
                     &present,
                     area.rules,
                     now_ms,
                 );
-                self.run_effect_area(area, key.source, &done, now_ms);
+                self.run_effect_area(area, giver, &done, now_ms);
             }
+        }
+    }
+
+    /// one step of the areas that the living creatures carry, for `players`. some reach far: 50 m
+    /// the cold of the ice guardian's trial. a creature that dies, goes or sleeps takes back what
+    /// they gave
+    fn step_carried_areas(&mut self, players: &[(Entity, Position)], now_ms: u64) {
+        let content = Arc::clone(&self.content);
+        let areas = &content.effect_areas;
+        if areas.creatures.is_empty() {
+            return;
+        }
+        let shown = |(mob, place, state): (u64, Position, MobGhost)| {
+            let look = content.mob_looks.look(state.vitals_id, state.asset)?;
+            Some((mob, place, look.asset.id))
+        };
+        let carriers: Vec<(u64, Position, [u8; UUID_SIZE])> = self
+            .mobs
+            .awake_states()
+            .filter(|(_, _, state)| state.health > 0)
+            .filter_map(shown)
+            .filter(|(_, _, slice)| !areas.of_creature(*slice).is_empty())
+            .collect();
+        let mut known = std::mem::take(&mut self.effect_area_runs.carried);
+        for (mob, place, slice) in carriers {
+            let own = areas.of_creature(slice);
+            let frame = body_frame(place, self.mobs.facing(mob).unwrap_or_default());
+            let mut carried = known.remove(&(mob, slice)).unwrap_or_else(|| CarriedRuns {
+                since_ms: now_ms,
+                runs: vec![Vec::new(); own.len()],
+            });
+            let since_ms = now_ms.saturating_sub(carried.since_ms);
+            for (area, run) in own.iter().zip(&mut carried.runs) {
+                let mut present = standing_in(area, &frame, since_ms, players);
+                present.retain(|_| area.targets != AreaTargets::Friends);
+                let done = step(run, &present, area.rules, now_ms);
+                self.run_effect_area(area, Application::plain(mob), &done, now_ms);
+            }
+            self.effect_area_runs.carried.insert((mob, slice), carried);
+        }
+        for ((mob, slice), carried) in known {
+            for (area, run) in areas.of_creature(slice).iter().zip(&carried.runs) {
+                self.close_effect_area(area, Application::plain(mob), run, now_ms);
+            }
+        }
+    }
+
+    /// the spell areas and the ice pylons open at `now_ms` whose slice has effect areas
+    fn open_spells(&mut self, now_ms: u64) -> Vec<OpenSpell> {
+        let numbers = &mut self.effect_area_runs.handles;
+        let pylons = self.ice_pylons.iter_mut().map(IcePylon::area_mut);
+        for spell_area in self.spell_areas.iter_mut().chain(pylons) {
+            spell_area.number_ground(numbers);
+        }
+        let mut open: Vec<OpenSpell> = Vec::new();
+        let pylons = self.ice_pylons.iter().filter_map(IcePylon::open_area);
+        for spell_area in self.spell_areas.iter().chain(pylons) {
+            let Some((source, spell, starts_ms, _)) = spell_area.open_slice(now_ms) else {
+                continue;
+            };
+            if self.content.effect_areas.of_spell(spell).is_empty() {
+                continue;
+            }
+            open.push(OpenSpell {
+                ground: spell_area.ground(),
+                source,
+                spell: spell.to_owned(),
+                starts_ms,
+                frame: self.area_frame(spell_area),
+                hit_amount: spell_area.slice_hit_amount(&self.content.spell_slices),
+                player: spell_area.player_caster(),
+            });
+        }
+        open
+    }
+
+    /// whether an area for `targets` of a spell takes the player `entity`; `caster`: the player
+    /// that cast it, `None` for a mob or a game mode
+    fn spell_area_takes(
+        &self,
+        caster: Option<Entity>,
+        targets: AreaTargets,
+        entity: Entity,
+    ) -> bool {
+        let Some(caster) = caster else {
+            return targets != AreaTargets::Friends;
+        };
+        match targets {
+            AreaTargets::All => true,
+            AreaTargets::Friends => caster == entity || !self.pvp_foes(caster, entity),
+            AreaTargets::Foes => caster != entity && self.pvp_foes(caster, entity),
         }
     }
 
@@ -388,7 +618,7 @@ impl SimWorld {
         let now_ms = self.server_ms;
         for closed in closed {
             for (area, run) in closed.areas.iter().zip(&closed.runs) {
-                self.close_effect_area(area, LEVEL_AREA_SOURCE, run, now_ms);
+                self.close_effect_area(area, LEVEL_AREA, run, now_ms);
             }
         }
     }
@@ -402,33 +632,79 @@ impl SimWorld {
         at: [f32; 3],
         yaw_deg: f32,
     ) -> Option<u64> {
-        let place = yaw_place(at, yaw_deg);
-        let areas: Vec<EffectArea> = self
-            .content
-            .effect_areas
-            .of_slice(slice)
-            .iter()
-            .map(|area| area.placed(&place))
-            .collect();
+        self.open_slice_areas_at(slice, &yaw_place(at, yaw_deg, 1.0))
+    }
+
+    /// the same for a slice that stands at `place`
+    pub(super) fn open_slice_areas_at(&mut self, slice: &str, place: &Affine) -> Option<u64> {
+        let areas = self.content.effect_areas.of_slice(slice);
         if areas.is_empty() {
             return None;
         }
+        let areas: Vec<EffectArea> = areas
+            .iter()
+            .map(|area| match area.plays {
+                Some(_) => area.clone(),
+                None => area.placed(place),
+            })
+            .collect();
         tracing::debug!(slice, areas = areas.len(), "slice areas open");
-        Some(self.open_areas(areas))
+        Some(self.open_placed(areas, *place))
     }
 
     /// Opens `areas`, which are in the world; they give their effects from the next step on.
     /// Their handle.
     pub(super) fn open_areas(&mut self, areas: Vec<EffectArea>) -> u64 {
+        self.open_placed(areas, IDENTITY_AFFINE)
+    }
+
+    /// opens `areas`, those with times of their own in the space of a slice that stands at `place`
+    fn open_placed(&mut self, areas: Vec<EffectArea>, place: Affine) -> u64 {
         let runs = &mut self.effect_area_runs;
         runs.handles += 1;
         let handle = runs.handles;
         runs.slices.push(OpenSlice {
             handle,
-            runs: vec![Vec::new(); areas.len()],
-            areas,
+            place,
+            opened_ms: self.server_ms,
+            areas: areas
+                .into_iter()
+                .map(|area| OpenArea {
+                    area,
+                    run: Vec::new(),
+                    turned: None,
+                })
+                .collect(),
+            due: Vec::new(),
         });
         handle
+    }
+
+    /// turns areas of handle `handle` on or off: each of `turns` is an area by its place in its
+    /// slice, how long from now, ms, and whether it goes on. a new turn of an area ends the old ones
+    pub(super) fn turn_slice_areas(&mut self, handle: u64, turns: &[(usize, u64, bool)]) {
+        let now_ms = self.server_ms;
+        let mut slices = self.effect_area_runs.slices.iter_mut();
+        let Some(open) = slices.find(|open| open.handle == handle) else {
+            return;
+        };
+        open.due
+            .retain(|due| !turns.iter().any(|(area, ..)| *area == due.area));
+        open.due
+            .extend(turns.iter().map(|(area, after_ms, on)| DueTurn {
+                at_ms: now_ms.saturating_add(*after_ms),
+                area: *area,
+                on: *on,
+            }));
+        open.due.sort_by_key(|due| due.at_ms);
+    }
+
+    /// the centres of the open areas of placed slices, in the order they opened
+    #[cfg(test)]
+    pub(super) fn open_slice_centres(&self) -> Vec<[f32; 3]> {
+        let open = self.effect_area_runs.slices.iter();
+        open.flat_map(|open| open.areas.iter().map(|own| own.area.centre()))
+            .collect()
     }
 
     /// Closes the areas of handle `handle`: the players in one with `m_removeOnExit` give back
@@ -439,19 +715,17 @@ impl SimWorld {
             .partition(|open| open.handle == handle);
         self.effect_area_runs.slices = open;
         let now_ms = self.server_ms;
-        for closed in closed {
-            for (area, run) in closed.areas.iter().zip(&closed.runs) {
-                self.close_effect_area(area, LEVEL_AREA_SOURCE, run, now_ms);
-            }
+        for own in closed.into_iter().flat_map(|closed| closed.areas) {
+            self.close_effect_area(&own.area, LEVEL_AREA, &own.run, now_ms);
         }
     }
 
-    /// `area`, whose effects come from `source`, closes at `now_ms` with the players `run` in
+    /// `area`, whose effects come by `giver`, closes at `now_ms` with the players `run` in
     /// it: with `m_removeOnExit` they give back the applications it gave them.
     fn close_effect_area(
         &mut self,
         area: &EffectArea,
-        source: u64,
+        giver: Application,
         run: &[Inside<Entity>],
         now_ms: u64,
     ) {
@@ -463,16 +737,16 @@ impl SimWorld {
             again: Vec::new(),
             lost: run.iter().map(|held| (held.who, held.given)).collect(),
         };
-        self.run_effect_area(area, source, &done, now_ms);
+        self.run_effect_area(area, giver, &done, now_ms);
     }
 
-    /// Runs step `done` of `area`, whose effects come from `source`, at server ms `now_ms`:
+    /// Runs step `done` of `area`, whose effects come by `giver`, at server ms `now_ms`:
     /// the entered players lose its `removes` and get its effects, the others of `again` get
     /// its effects, and the lost players give back the applications it gave them.
     fn run_effect_area(
         &mut self,
         area: &EffectArea,
-        source: u64,
+        giver: Application,
         done: &AreaStep<Entity>,
         now_ms: u64,
     ) {
@@ -487,13 +761,9 @@ impl SimWorld {
         for entity in done.entered.iter().chain(&done.again) {
             if let Some(mut player) = self.world.get_mut::<Player>(*entity) {
                 for effect in &area.effects {
-                    player.status_effects.add_by_id(
-                        &content.status_effects,
-                        effect,
-                        AREA_POTENCY,
-                        source,
-                        now_ms,
-                    );
+                    player
+                        .status_effects
+                        .add_named(&content.status_effects, effect, giver, now_ms);
                 }
             }
         }
@@ -583,19 +853,11 @@ mod tests {
         );
     }
 
-    /// A world with one player and the status effect `ApplyCurseL4`; the file holds one
-    /// `Setup` stage area around the whole test world (Observed: the corruption area's rules,
-    /// remove on exit, delays 0).
-    fn invasion_world() -> (SimWorld, Entity) {
-        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
-        use nw_world::dungeon_scripts::Detector;
-        use nw_world::effect_areas::StageAreas;
-
+    /// a world with the mobs `spawns`, one player and the status effect `ApplyCurseL4`
+    fn world_with_effect(spawns: Vec<crate::mobs::VitalsSpawn>) -> (SimWorld, Entity) {
         use crate::world::afflictions::tests::effect_row;
         use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
-        /// A sphere around the whole test world, metres.
-        const WIDE_M: f32 = 100_000.0;
-        let mut world = world_with_spawns(Vec::new());
+        let mut world = world_with_spawns(spawns);
         let content = Arc::make_mut(&mut world.content);
         content.status_effects =
             nw_content::status_effects::StatusEffectRules::from_tables(&nw_content::Tables {
@@ -606,6 +868,23 @@ mod tests {
                 }],
                 ..nw_content::Tables::default()
             });
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        (world, entity)
+    }
+
+    /// [`world_with_effect`] whose file holds one `Setup` stage area around the whole test world
+    /// (Observed: the corruption area's rules, remove on exit, delays 0).
+    fn invasion_world() -> (SimWorld, Entity) {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::StageAreas;
+        /// A sphere around the whole test world, metres.
+        const WIDE_M: f32 = 100_000.0;
+        let (mut world, entity) = world_with_effect(Vec::new());
+        let content = Arc::make_mut(&mut world.content);
         content.effect_areas.stages.insert(
             String::new(),
             vec![StageAreas {
@@ -618,14 +897,96 @@ mod tests {
                         place: IDENTITY_AFFINE,
                     },
                     rules: CORRUPTION,
+                    targets: AreaTargets::All,
+                    plays: None,
+                    boxed: false,
                 }],
             }],
         );
-        world
-            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
-            .expect("admit");
-        let entity = world.player_by_number(PLAYER).expect("player");
         (world, entity)
+    }
+
+    /// [`world_with_effect`] with one awake mob, whose slice has an area of `radius` metres for
+    /// everybody and one for its friends
+    fn world_with_carrier(radius: f32) -> (SimWorld, Entity, u64) {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::CreatureSlice;
+
+        use crate::world::tests::{CELL_M, looks_with_body, table, test_spawn};
+        const BODY_S: f32 = 100.0;
+        let spawn = test_spawn(CELL_M / 2.0);
+        let looks = looks_with_body(spawn.vitals_id, BODY_S, BODY_S);
+        let slice = looks.look(spawn.vitals_id, None).expect("a look").asset.id;
+        let mob = crate::mobs::mob_entity(0);
+        let (mut world, entity) = world_with_effect(vec![spawn]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        let content = Arc::make_mut(&mut world.content);
+        content.mob_looks = looks;
+        let area = |targets| EffectArea {
+            effects: vec![CORRUPTION_EFFECT.to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere { radius },
+                place: IDENTITY_AFFINE,
+            },
+            rules: CORRUPTION,
+            targets,
+            plays: None,
+            boxed: false,
+        };
+        content.effect_areas.creatures.insert(
+            CreatureSlice(slice),
+            vec![area(AreaTargets::All), area(AreaTargets::Friends)],
+        );
+        world.mobs.wake(mob);
+        (world, entity, mob)
+    }
+
+    /// the applications that the player `entity` holds after a step `away_m` east of `mob`
+    fn held_beside(world: &mut SimWorld, (entity, mob): (Entity, u64), away_m: f32) -> Option<u8> {
+        let at = world.mobs.get(mob).expect("the mob").position;
+        let beside = Position {
+            x: at.x + away_m,
+            ..at
+        };
+        let limits = world.settings.limits;
+        world.world.get_mut::<Body>(entity).expect("body").motion =
+            crate::world::Motion::new(beside, crate::world::tests::NOW, &limits);
+        world.tick_effect_areas();
+        applications(world, entity)
+    }
+
+    /// the poison around an earth wolf goes with it and ends at its death
+    #[test]
+    fn a_creature_carries_its_area_until_it_dies() {
+        const RADIUS_M: f32 = 1.7;
+        const LETHAL: u32 = 100_000;
+        let (mut world, entity, mob) = world_with_carrier(RADIUS_M);
+        let pair = (entity, mob);
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M + 0.1), None);
+        assert_eq!(
+            held_beside(&mut world, pair, RADIUS_M - 0.1),
+            Some(1),
+            "the area for its friends takes no player"
+        );
+        world.mobs.get_mut(mob).expect("the mob").position.x += 10.0;
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M - 0.1), Some(1));
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M + 0.1), None);
+        assert_eq!(held_beside(&mut world, pair, 0.0), Some(1));
+        world.apply_hit(mob, PLAYER, LETHAL, 0, crate::world::tests::NOW);
+        assert!(world.mobs.get(mob).is_some(), "its body lies there still");
+        assert_eq!(held_beside(&mut world, pair, 0.0), None);
+    }
+
+    /// the cold of the ice guardian's trial fills its hall
+    #[test]
+    fn a_wide_carried_area_reaches_a_far_player() {
+        const RADIUS_M: f32 = 50.0;
+        let (mut world, entity, mob) = world_with_carrier(RADIUS_M);
+        let pair = (entity, mob);
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M - 1.0), Some(1));
+        assert_eq!(held_beside(&mut world, pair, RADIUS_M + 1.0), None);
     }
 
     const SETUP: &str = "Setup";
@@ -711,6 +1072,9 @@ mod tests {
                         place,
                     },
                     rules: CORRUPTION,
+                    targets: AreaTargets::All,
+                    plays: None,
+                    boxed: false,
                 }],
             );
         assert_eq!(
@@ -748,6 +1112,142 @@ mod tests {
         );
         world.tick_effect_areas();
         assert_eq!(applications(&world, entity), None);
+    }
+
+    /// a conduit of the ancient naga: its ground is off, its use turns it on for a time
+    #[test]
+    fn an_area_that_waits_is_on_only_while_it_is_turned_on() {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::AreaPlay;
+        const CONDUIT: &str = "slices/test/conduit.dynamicslice";
+        const LASTS_MS: u64 = 5_000;
+        const RADIUS_M: f32 = 4.0;
+        const HALF_SIZE: f32 = 0.5;
+        let (mut world, entity) = invasion_world();
+        let conduit = |plays| EffectArea {
+            effects: vec![CORRUPTION_EFFECT.to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere { radius: RADIUS_M },
+                place: IDENTITY_AFFINE,
+            },
+            rules: CORRUPTION,
+            targets: AreaTargets::All,
+            plays,
+            boxed: false,
+        };
+        let slices = &mut Arc::make_mut(&mut world.content).effect_areas.slices;
+        slices.insert(CONDUIT.to_owned(), vec![conduit(Some(AreaPlay::WAITS))]);
+        let start_ms = world.server_ms;
+        let held_at = |world: &mut SimWorld, after_ms: u64| {
+            world.server_ms = start_ms + after_ms;
+            world.tick_effect_areas();
+            applications(world, entity)
+        };
+        let Position { x, y, z } = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let beside = [x + RADIUS_M - 1.0, y, z];
+        let place = yaw_place(beside, 0.0, 1.0);
+        let handle = world.open_slice_areas_at(CONDUIT, &place).expect("areas");
+        assert_eq!(held_at(&mut world, 0), None);
+        world.turn_slice_areas(handle, &[(0, 0, true), (0, LASTS_MS, false)]);
+        assert_eq!(held_at(&mut world, 100), Some(1));
+        assert_eq!(held_at(&mut world, LASTS_MS - 1), Some(1));
+        assert_eq!(held_at(&mut world, LASTS_MS), None);
+        world.close_slice_areas(handle);
+        let small = yaw_place(beside, 0.0, HALF_SIZE);
+        let handle = world.open_slice_areas_at(CONDUIT, &small).expect("areas");
+        world.turn_slice_areas(handle, &[(0, 0, true)]);
+        let later_ms = LASTS_MS + 100;
+        assert_eq!(held_at(&mut world, later_ms), None, "half the size");
+    }
+
+    /// a world with a player in a level area, everywhere, that gives `effect`, whose row holds
+    /// `columns`; the level's death's door is on
+    fn world_in_area(effect: &str, columns: &serde_json::Value) -> (SimWorld, Entity) {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+
+        use crate::world::tests::{join, world_with_spawns};
+        const WIDE_M: f32 = 100_000.0;
+        const DOOR: (u64, u64) = (120_000, 1_000);
+        let mut row = serde_json::json!({
+            "status_id": effect, "base_duration": -1.0, "tick_rate": 0.5, "stack_max": 1
+        });
+        let columns = columns.as_object().expect("columns").clone();
+        row.as_object_mut().expect("a row").extend(columns);
+        let mut world = world_with_spawns(Vec::new());
+        let content = Arc::make_mut(&mut world.content);
+        content.deaths_door = nw_content::deaths_door::DeathsDoorRules::new(DOOR, &[], None);
+        content.status_effects =
+            nw_content::status_effects::StatusEffectRules::from_tables(&nw_content::Tables {
+                status_effect_data: vec![nw_content::table::Table {
+                    source_path: String::new(),
+                    unique_id: String::new(),
+                    rows: vec![serde_json::from_value(row).expect("an effect row")],
+                }],
+                ..nw_content::Tables::default()
+            });
+        content.effect_areas.levels.insert(
+            String::new(),
+            vec![EffectArea {
+                effects: vec![effect.to_owned()],
+                removes: Vec::new(),
+                volume: Detector {
+                    shape: Geometry::Sphere { radius: WIDE_M },
+                    place: IDENTITY_AFFINE,
+                },
+                rules: CORRUPTION,
+                targets: AreaTargets::All,
+                plays: None,
+                boxed: false,
+            }],
+        );
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let _ = world.take_messages();
+        (world, entity)
+    }
+
+    /// retail: 12 of 12 pit hits of the whole max health killed at once, never by death's door;
+    /// the recap names no killer and ends with the effect. by the row, neither a cutscene's shield
+    /// nor a dodge stops it
+    #[test]
+    fn a_pit_kills_a_player_at_once() {
+        use nw_messages::ServerMessage;
+
+        use crate::world::tests::{NOW, messages_to};
+        const PIT: &str = "Dungeon_FallToDeath";
+        for skips in [true, false] {
+            let columns = serde_json::json!({
+                "health_modifier_percent": -1.0, "damage_skips_deaths_door": skips,
+                "ignore_invulnerable": true
+            });
+            let (mut world, entity) = world_in_area(PIT, &columns);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.cutscene_shielded = true;
+            player.action_shields = nw_messages::Shields::one(true);
+            world.tick_effect_areas();
+            world.tick_status_effects(NOW);
+            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+            assert_eq!(vitals.is_dead(), skips);
+            assert_eq!(vitals.downed(), !skips, "death's door without the flag");
+            let recap = messages_to(&world.take_messages(), PLAYER)
+                .into_iter()
+                .find_map(|message| match message {
+                    ServerMessage::DeathRecap(recap) => {
+                        Some((recap.killer_name, recap.killing_effect))
+                    }
+                    _ => None,
+                });
+            let named = skips.then(|| (Vec::new(), lowercase_crc32(PIT)));
+            assert_eq!(recap, named);
+        }
     }
 
     #[test]
@@ -797,7 +1297,7 @@ mod tests {
                 area.rules,
                 now_ms,
             );
-            world.run_effect_area(area, LEVEL_AREA_SOURCE, &done, now_ms);
+            world.run_effect_area(area, LEVEL_AREA, &done, now_ms);
         }
     }
 
@@ -853,6 +1353,9 @@ mod tests {
                 removes: vec![GAS_EFFECT.to_owned()],
                 volume: Detector { shape, place },
                 rules,
+                targets: AreaTargets::All,
+                plays: None,
+                boxed: false,
             }
         };
         let make = || {

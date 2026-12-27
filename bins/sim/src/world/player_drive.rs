@@ -43,6 +43,8 @@ use super::{
     Body, HandoffStart, Outgoing, Player, REPLICATION_CHANNEL, SimWorld, Vitals, WorldSettings,
     gear,
 };
+use crate::combat::CombatSettings;
+use crate::mob_ai::MobAi;
 use crate::mobs::VitalsSpawn;
 use crate::player_content::PlayerContent;
 use crate::player_scripts::{PlayerScripts, ScriptSource};
@@ -52,6 +54,7 @@ mod horse;
 mod side_by_side;
 mod sim_line;
 mod trial_floor;
+mod vampire_meal;
 
 const PLAYER: u64 = 1;
 /// Where a mob stands, on x: in a cell of this sim, far from its borders; and the player that
@@ -202,14 +205,7 @@ fn installed() -> &'static Installed {
 /// A world of the installed content with a floor and no player, with a mob at each x of `mobs`,
 /// and with the settings that `set` changes.
 fn installed_world(mobs: &[f32], set: impl FnOnce(&mut WorldSettings)) -> SimWorld {
-    let installed = installed();
-    let config = crate::config::tests::committed();
-    let mut combat = config.combat_settings(
-        Arc::clone(&installed.data),
-        Arc::from([]),
-        Arc::new(crate::mob_ai::test_support::test_ai(&[MOB])),
-        Arc::clone(&installed.scripts),
-    );
+    let mut combat = installed_combat(crate::mob_ai::test_support::test_ai(&[MOB]));
     combat.spawns = mobs
         .iter()
         .map(|x| VitalsSpawn {
@@ -218,11 +214,30 @@ fn installed_world(mobs: &[f32], set: impl FnOnce(&mut WorldSettings)) -> SimWor
             ..test_spawn(*x)
         })
         .collect();
+    installed_world_of(combat, set)
+}
+
+/// The combat settings of the installed content, without spawns, whose mobs think with `ai`.
+fn installed_combat(ai: MobAi) -> CombatSettings {
+    let installed = installed();
+    crate::config::tests::committed().combat_settings(
+        Arc::clone(&installed.data),
+        Arc::from([]),
+        Arc::new(ai),
+        Arc::clone(&installed.scripts),
+    )
+}
+
+/// A world of the installed content with a floor and no player, with `combat` and with the
+/// settings that `set` changes.
+fn installed_world_of(combat: CombatSettings, set: impl FnOnce(&mut WorldSettings)) -> SimWorld {
     let mut settings = settings(MANY, MAX_PLAYERS);
-    settings.limits = config.move_limits().expect("the server's limits");
+    settings.limits = crate::config::tests::committed()
+        .move_limits()
+        .expect("the server's limits");
     set(&mut settings);
     let mut world = world_with_combat(settings, combat);
-    world.content = Arc::clone(&installed.content);
+    world.content = Arc::clone(&installed().content);
     world.ground = Arc::new(Floor::at(FLOOR_M));
     world.set_table(&table(&["sim-a"])).expect("table");
     world
@@ -1545,6 +1560,39 @@ fn a_dead_player_plays_with_no_script_error() {
     drive.kill();
     drive.hold(&[ClientKey::Forward, ClientKey::Attack], REST);
     drive.ends("dead");
+    assert_no_error(&drive.errors);
+}
+
+/// Retail (176 of 176 give ups): the key `give_up` (531) ends a downed player from 3 s after the
+/// fall on, and the dead block names the door's full time.
+#[test]
+fn a_downed_player_gives_up_by_its_key() {
+    const GIVE_UP_PRESS: [u32; 1] = [531];
+    const DELAY_MS: u64 = 1_000;
+    /// 2 s and then 3 s more.
+    const EARLY: usize = 60;
+    const LATE: usize = 90;
+    let (item, _) = &installed().weapons[0];
+    let mut drive = Drive::new(&[item], false);
+    drive.hold(&[], REST);
+    let fell_ms = drive.now_ms;
+    super::attack::tests::put_at_door(&mut drive.world, PLAYER, (fell_ms, DELAY_MS));
+    let ends = |drive: &Drive| {
+        let vitals = drive.world.world.get::<Vitals>(drive.entity);
+        let vitals = vitals.expect("vitals");
+        (vitals.downed(), vitals.deaths_door_ms)
+    };
+    let press = ClientControls::new(InputDevice::Keys).with_recorded(&GIVE_UP_PRESS);
+    drive.hold(&[], EARLY);
+    drive.send(press.clone());
+    drive.hold(&[], TAP);
+    assert_eq!(ends(&drive), (true, None), "too soon");
+    drive.hold(&[], LATE);
+    drive.send(press);
+    drive.hold(&[], TAP);
+    let door_ms = drive.world.content.deaths_door.time_ms;
+    assert_eq!(ends(&drive), (false, Some(door_ms)));
+    drive.ends("give up");
     assert_no_error(&drive.errors);
 }
 

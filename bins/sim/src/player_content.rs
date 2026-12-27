@@ -753,6 +753,8 @@ pub struct MobLook {
     pub vitals_component: u64,
     /// The component of its status effects state, when it shows effects.
     pub effects_component: Option<u64>,
+    /// The component of its stat multipliers state; none in an older table.
+    pub stats_component: Option<u64>,
     /// the component of its look target, when it looks at anybody
     pub look_component: Option<u64>,
     /// Its first `ALCReplicatedState`, moved to each spawn point; `None` when the table
@@ -859,6 +861,7 @@ impl MobLooks {
                     place: prefab.place,
                     vitals_component: prefab.vitals_component,
                     effects_component: prefab.effects_component,
+                    stats_component: prefab.stats_component,
                     look_component: prefab.look_component,
                     alc,
                     vitals,
@@ -908,12 +911,19 @@ impl MobLooks {
     pub fn bodies(&self, creatures: &CreatureAnimations) -> crate::mobs::MobBodies {
         let body = |asset: &[u8; ASSET_ID_LEN]| {
             let creature = creatures.get(asset)?;
+            if creature.passes_players() {
+                // its slice's radius stops nobody. hits stay on the default one
+                return Some(crate::mobs::CreatureBody {
+                    passes_players: true,
+                    ..crate::mobs::DEFAULT_MOB_BODY.into()
+                });
+            }
             Some(crate::mobs::CreatureBody {
                 own: crate::mobs::MobBody {
                     radius_m: creature.collider_radius_m()?,
                     offset_m: creature.collider_offset_m(),
                     half_line_m: creature.collider_half_line_m(),
-                    heights_m: None,
+                    heights_m: creature.collider_heights_m(),
                 },
                 named: creature
                     .named_bodies()
@@ -928,6 +938,7 @@ impl MobLooks {
                         (named.name.clone(), body)
                     })
                     .collect(),
+                passes_players: false,
             })
         };
         let vitals_ids: std::collections::BTreeSet<u32> = self
@@ -1420,6 +1431,8 @@ pub struct PlayerContent {
     pub meta_achievements: MetaAchievementRules,
     /// The live season's pass: reward track, journey, activity card and tracked stats.
     pub seasons: nw_content::seasons::SeasonCatalog,
+    /// The PvP reward track; empty until the content gives it.
+    pub pvp_track: nw_content::pvp_track::PvpTrackCatalog,
     /// The lowercase ids of the items that `javelin.disabled-item-classes` disables.
     pub disabled_items: HashSet<String>,
     /// The artifact objective that equipping each artifact starts.
@@ -2361,6 +2374,7 @@ impl PlayerContent {
             afflictions: nw_content::afflictions::AfflictionRules::of_tables(tables),
             meta_achievements: MetaAchievementRules::from_tables(tables),
             seasons: nw_content::seasons::SeasonCatalog::from_tables(tables),
+            pvp_track: nw_content::pvp_track::PvpTrackCatalog::from_tables(tables),
             disabled_items: disabled_items(
                 tables
                     .master_item_definitions

@@ -1716,6 +1716,7 @@ impl Loop {
                     stamina_raise: hit.block_raise(),
                     ranged: hit.ranged,
                     blockable: !hit.unblockable,
+                    spares_downed: hit.spares_downed,
                     power_level: hit.power_level,
                     hit_stun: hit.hit_stun,
                     stagger: hit.stagger(),
@@ -1869,7 +1870,11 @@ impl Loop {
         if let Some(message) = removal.message() {
             self.send_messages(&connection, &[message]);
         }
-        if let Some(departure) = self.world.leave(&connection) {
+        let departure = match removal {
+            Removal::Kick | Removal::Afk => self.world.leave(&connection),
+            Removal::Maintenance => self.world.leave_at_a_stop(&connection),
+        };
+        if let Some(departure) = departure {
             self.save(&departure);
         }
         self.publish(
@@ -2858,6 +2863,18 @@ impl Loop {
     /// the maintenance rejection as a closed world and ends its reconnect loop (Observed live
     /// 2026-12-11: the popup's OK closed the client), while a lost connection keeps the loop.
     async fn finish(&mut self) {
+        // A store request takes its price when its answer is in, so each is answered before the
+        // last saves.
+        self.run_store_grants();
+        let answered = tokio::time::timeout(SHUTDOWN_SAVE_WAIT, async {
+            while let Some(done) = self.store_grants.join_next().await {
+                self.store_granted(done);
+            }
+        })
+        .await;
+        if answered.is_err() {
+            tracing::error!("store requests not answered at shutdown");
+        }
         let departures = self.world.departures();
         self.flush();
         self.save_round(&departures);
@@ -3536,6 +3553,9 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 unavailable_missions: goal.unavailable_missions.clone(),
             })
             .collect(),
+        // Plain data: it always becomes JSON.
+        pvp_track: serde_json::to_value(&progression.pvp_track).unwrap_or_default(),
+        keep_pvp_track: progression.pvp_track.unread,
     }
 }
 

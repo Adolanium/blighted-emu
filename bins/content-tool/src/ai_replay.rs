@@ -142,12 +142,12 @@ impl World for ReplayWorld {
         })
     }
 
-    fn has_status_effect(&self, _effect: &str) -> bool {
-        false
+    fn effect_stacks(&self, _effect: &str) -> u32 {
+        0
     }
 
-    fn has_status_category(&self, _category: &str) -> bool {
-        false
+    fn category_stacks(&self, _category: &str) -> u32 {
+        0
     }
 
     fn position(&self, of: PositionType) -> Option<[f32; 3]> {

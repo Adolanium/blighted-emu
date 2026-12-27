@@ -13,7 +13,7 @@ use nw_content::container::{
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
 use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
-use nw_formats::mannequin::ValueCompare;
+use nw_formats::mannequin::{DeathActivity, StackTest, ValueCompare, holds_stacks};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 21;
+const SCHEMA_VERSION: u32 = 26;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,11 +306,15 @@ pub enum CageCondition {
     Tag(NameId),
     /// `<IfMannequinMarker>`.
     Marker(NameId),
-    /// `<IfHasStatusEffect StatusEffect>`.
-    StatusEffect(NameId),
+    /// `<IfHasStatusEffect StatusEffect>`, with its stack test ([`holds_stacks`]).
+    StatusEffect(NameId, Option<StackTest>),
+    /// `<IfHasStatusEffect StatusEffectCategory>`: an effect of that category.
+    StatusCategory(NameId),
     /// `<IfFragmentPlaying FragmentName>`: the mob plays that fragment (the stagger lists test
     /// `r_Stagger` with it).
     FragmentPlaying(NameId),
+    /// `<IfDamaged>` that asks nothing of the hit.
+    Damaged,
     /// `<IfDamagedByAngle Min Max>`: the last hit came from between these whole degrees of the
     /// mob's facing (0 ahead, positive to its right).
     DamagedByAngle {
@@ -374,7 +378,8 @@ impl CageCondition {
         self.holds_with(&MobCage {
             has_tag,
             has_marker,
-            has_effect: &|_| false,
+            effect_stacks: &|_| 0,
+            has_category: &|_| false,
             plays_fragment: &|_| false,
             holds_test: &|_| false,
             hit,
@@ -403,8 +408,10 @@ impl CageCondition {
             Self::True => true,
             Self::Tag(tag) => (mob.has_tag)(*tag),
             Self::Marker(marker) => (mob.has_marker)(*marker),
-            Self::StatusEffect(effect) => (mob.has_effect)(*effect),
+            Self::StatusEffect(effect, test) => holds_stacks(*test, (mob.effect_stacks)(*effect)),
+            Self::StatusCategory(category) => (mob.has_category)(*category),
             Self::FragmentPlaying(fragment) => (mob.plays_fragment)(*fragment),
+            Self::Damaged => mob.hit_angle_deg.is_some(),
             Self::DamagedByAngle { min_deg, max_deg } => mob.hit_angle_deg.is_some_and(|angle| {
                 // The whole degrees are a few hundred at most.
                 #[allow(clippy::cast_precision_loss, reason = "whole degrees")]
@@ -472,14 +479,16 @@ pub fn markers_of(
 }
 
 /// What a mob's CAGE conditions read: its Mannequin tags, the markers its playing fragment sets
-/// now and its status effects (by `StatusID`).
+/// now and its status effects (by `StatusID` and category).
 pub struct MobCage<'a> {
     /// Whether it has the tag.
     pub has_tag: &'a dyn Fn(NameId) -> bool,
     /// Whether its fragment sets the marker now.
     pub has_marker: &'a dyn Fn(NameId) -> bool,
-    /// Whether it holds the status effect.
-    pub has_effect: &'a dyn Fn(NameId) -> bool,
+    /// How many stacks of the status effect it holds; 0 without the effect.
+    pub effect_stacks: &'a dyn Fn(NameId) -> u32,
+    /// Whether it holds a status effect of the category.
+    pub has_category: &'a dyn Fn(NameId) -> bool,
     /// Whether it plays the fragment now.
     pub plays_fragment: &'a dyn Fn(NameId) -> bool,
     /// Whether the test of that element name holds for it (a test with no variant of its own,
@@ -734,6 +743,8 @@ pub struct LauncherShot {
     pub row: NameId,
     /// The row's place in the table.
     pub row_index: u16,
+    /// `m_doNotKillOnDeathsDoor`: its hit does not end a downed player
+    pub spares_downed: bool,
     /// What it spawns where it hits.
     pub impact: Option<LauncherImpact>,
 }
@@ -795,6 +806,8 @@ pub struct LauncherHit {
     pub until_s: f32,
     /// Its collision filter meets the structures of a fort too.
     pub structures: bool,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
 }
 
 /// A beam of a creature (`BeamAttackData`).
@@ -840,6 +853,8 @@ pub struct BeamHit {
     pub every_s: f32,
     /// `m_blockStaminaDamage`.
     pub block_stamina: f32,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
 }
 
 /// A procedural clip of a fragment entry (`CAGE-Damage`, `Homing`): when it runs (seconds after
@@ -1024,7 +1039,26 @@ pub struct CageAction {
     /// evaluations while in this action"; retail mobs started these moves at the health share
     /// their conditions name (`Kneeling_Start` 11 times at 0.498 to 0.507 for 0.5, the jesters'
     /// `PhaseChange` at 0.9, 0.7, 0.3 and 0.1).
+    ///
+    /// An action whose own effects shut its tests as it starts is one too, whatever part of the
+    /// body it keeps: the two moves of a called meatbag (`Meatbag_Consume_Intro`,
+    /// `Consume_Death`).
     pub own_move: bool,
+    /// A move of its own that leaves the body free: it cuts the tree's action, and the next one of
+    /// the tree takes its place at once. Observed (retail, 35 `Meatbag_Consume_Intro`): the next
+    /// action came 0.01 to 0.23 s later in 33 of them.
+    pub gives_way: bool,
+    /// It starts on a hit and kills the mob: no other move that a hit starts has a `Death`
+    /// activity (the reactions, which the sim picks by the hit). Observed (retail, 96 plays of
+    /// `ExplosiveReaction`): a bomber with its fuse lit blows up on a hit from behind.
+    pub hit_move: bool,
+    /// Its `Death` activity: it kills the mob. Observed: 64 of 65 retail plays of `Despawn` and
+    /// 186 of 199 of `Minion_Despawn` end with a dead mob, most of the others out of sight.
+    pub death: Option<DeathActivity>,
+    /// The orders of its `AIAssignOrder` activities to those the mob called, as CRC32, each while
+    /// its branch holds. Observed: `Despawn` as a caller resets, leashes or dies; its called mobs
+    /// then play `Minion_Despawn`.
+    pub orders: Vec<(CageCondition, u32)>,
     /// Its `ModifyStatusEffects` activities, in file order.
     pub effects: Vec<EffectActivity>,
     /// Its `ActivateBlock` activities.
@@ -1051,6 +1085,25 @@ pub struct EffectActivity {
     pub on_enter: Vec<(NameId, bool)>,
     /// The changes on its end, in the same form.
     pub on_exit: Vec<(NameId, bool)>,
+    /// How its removals take an effect off.
+    pub removal: EffectRemoval,
+}
+
+/// How a removal takes an effect off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectRemoval {
+    /// `OnlyRemoveOneStack`: one stack comes off.
+    pub one_stack: bool,
+    /// `OnlyRemoveOwnedStatusEffects`: only an effect that the mob put on itself.
+    pub owned_only: bool,
+}
+
+impl EffectRemoval {
+    /// The whole effect comes off, whoever put it on.
+    pub const WHOLE: Self = Self {
+        one_stack: false,
+        owned_only: false,
+    };
 }
 
 /// A `ChangeActionFragment` case of a CAGE action: while its condition holds as the action
@@ -1108,6 +1161,12 @@ impl CageAction {
         self.blocks
             .iter()
             .any(|block| block.on_enter == BlockEffect::Raise && block.condition.holds_with(mob))
+    }
+
+    /// Whether it acts on the mob itself or on those it called while it plays: its status effects,
+    /// its death or its orders.
+    pub fn acts_on_own(&self) -> bool {
+        !self.effects.is_empty() || self.death.is_some() || !self.orders.is_empty()
     }
 
     /// It is the stun of its creature: its `ChangeActionFragment` waits for the stun's end
@@ -1315,6 +1374,8 @@ pub struct ProjectileImpact {
     pub row: NameId,
     /// The `m_radius` of its damage shape, m.
     pub radius_m: f32,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
     /// The component of its ownership state, when it has one.
     pub ownership_component: Option<u64>,
     /// The component of its position state, when it has one.
@@ -1599,10 +1660,13 @@ mod tests {
         const HEAVY_LEVEL: i32 = 3;
         const SET_KEY: KeyId = 9;
         const HALF: f32 = 0.5;
+        const STACKS: u32 = 3;
+        const ROOT: NameId = 10;
         let mob = MobCage {
             has_tag: &|tag| tag == BLOCK_TAG,
             has_marker: &|marker| marker == DISABLE,
-            has_effect: &|effect| effect == RESET_AI,
+            effect_stacks: &|effect| if effect == RESET_AI { STACKS } else { 0 },
+            has_category: &|category| category == ROOT,
             plays_fragment: &|fragment| fragment == STAGGER_FRAGMENT,
             holds_test: &|test| test == HAS_TARGET_TEST,
             hit: HitFacts {
@@ -1652,7 +1716,12 @@ mod tests {
             !CageCondition::FragmentPlaying(BLOCK_TAG).holds_with(&mob),
             "another fragment plays not"
         );
-        assert!(CageCondition::StatusEffect(RESET_AI).holds_with(&mob));
+        let held = |effect, test| CageCondition::StatusEffect(effect, test).holds_with(&mob);
+        assert!(held(RESET_AI, None));
+        assert!(held(RESET_AI, Some((ValueCompare::Equal, 3))));
+        assert!(!held(RESET_AI, Some((ValueCompare::Equal, 2))));
+        assert!(!held(ROOT, None) && CageCondition::StatusCategory(ROOT).holds_with(&mob));
+        assert!(!CageCondition::StatusCategory(RESET_AI).holds_with(&mob));
         assert!(
             !CageCondition::Marker(DISABLE).holds(&|_| true),
             "no marker without a fragment"
@@ -1720,7 +1789,8 @@ mod tests {
             let (fragment, variants) = stagger.starting_fragment(&MobCage {
                 has_tag: &|_| false,
                 has_marker: &|_| false,
-                has_effect: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
                 plays_fragment: &|_| false,
                 holds_test: &|_| false,
                 hit: HitFacts::default(),
@@ -1781,6 +1851,10 @@ mod tests {
             deactivation: None,
             end_offset_s: None,
             own_move: false,
+            gives_way: false,
+            hit_move: false,
+            death: None,
+            orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,

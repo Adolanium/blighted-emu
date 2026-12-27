@@ -199,6 +199,11 @@ mod entry {
     pub(super) const START_TIMER: i64 = 0x608;
     pub(super) const TIMER_RUNS: i64 = 0x618;
     pub(super) const STOP_TIMER: i64 = 0x628;
+    /// Starts an encounter over: (encounter, child). Observed: each boss state counts the players
+    /// in its area every tick ([`COUNT_IN_VOLUME`]) and calls it when a started fight has nobody
+    /// left there (79 calls; `FUN_146200910`, `FUN_145df1de0`). In 73 of them the count takes the
+    /// dead bodies too; six functions count only the living ones.
+    pub(super) const RESET_ENCOUNTER: i64 = 0x660;
     /// Whether the players may use an object: (name, yes). Observed: the module of the dial
     /// puzzle (`FUN_146094740`) calls it with 0 for its three pieces when it is complete, and
     /// that of a pylon encounter with 1 for its switch at the encounter's end.
@@ -231,6 +236,10 @@ mod entry {
     pub(super) const COUNT_IN_VOLUME: i64 = 0x9F8;
     pub(super) const EFFECTS_OF: i64 = 0xA78;
     pub(super) const IS_DAILY: i64 = 0xAE8;
+    /// Counts a team wipe. Observed: it follows a lost fight's [`RESET_ENCOUNTER`], and the run's
+    /// count rises within 0.1 s of the moment when the last body leaves the area. The seasons'
+    /// trials and seven quest trials never call it.
+    pub(super) const FIGHT_LOST: i64 = 0xB28;
     /// The run is won. Observed: each dungeon and raid calls it at the end of its last boss's
     /// state and nowhere else; most solo trials never call it and end in their last state.
     pub(super) const WON: i64 = 0xB18;
@@ -458,6 +467,10 @@ pub enum LevelAction {
         /// The entity that stands there.
         place: Name,
     },
+    /// An encounter starts over. It stays spawned.
+    ResetEncounter(Name),
+    /// The players lost a fight: one more team wipe.
+    FightLost,
     /// The run is won.
     Won,
 }
@@ -959,6 +972,16 @@ fn context_entry(
         entry::TIMER_RUNS => {
             let name = name_of(machine, first)?;
             flag(machine.host.timers.contains_key(&name))
+        }
+        entry::RESET_ENCOUNTER => {
+            let encounter = name_of(machine, first)?;
+            let reset = LevelAction::ResetEncounter(encounter);
+            machine.host.actions.push(reset);
+            nothing
+        }
+        entry::FIGHT_LOST => {
+            machine.host.actions.push(LevelAction::FightLost);
+            nothing
         }
         entry::PARTICIPANT_COUNT => {
             let participants = &machine.host.view.participants;
@@ -1968,6 +1991,23 @@ mod tests {
                 );
                 assert_eq!(found.integer, bits(count));
             }
+        });
+    }
+
+    #[test]
+    fn a_script_starts_its_encounter_over_and_counts_the_lost_fight() {
+        const BOSS: Name = 0x52;
+        with_view(LevelView::default(), |machine| {
+            let (boss, whole) = (name(machine, BOSS), name(machine, WHOLE));
+            call(machine, entry::SPAWN, [boss, NONE, NONE], STILL);
+            call(machine, entry::RESET_ENCOUNTER, [boss, whole, NONE], STILL);
+            call(machine, entry::FIGHT_LOST, [NONE; 3], STILL);
+            assert_eq!(
+                actions(machine),
+                [LevelAction::ResetEncounter(BOSS), LevelAction::FightLost]
+            );
+            let stands = call(machine, entry::IS_SPAWNED, [boss, NONE, NONE], STILL);
+            assert_eq!(stands.integer, bits(1), "it stays in the level");
         });
     }
 

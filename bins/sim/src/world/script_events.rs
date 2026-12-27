@@ -252,13 +252,15 @@ impl SimWorld {
             self.plays_changed(entity, (&batch.playing, started), now_ms);
         }
         for event in &batch.events {
-            // The dead hit nothing.
-            if self
-                .world
-                .get::<Vitals>(entity)
-                .is_none_or(|vitals| vitals.health.is_dead())
+            // The dead hit nothing; one at death's door may still ask for its end.
+            let ends = matches!(event.action, StepAction::GiveUp | StepAction::Die);
+            if !ends
+                && self
+                    .world
+                    .get::<Vitals>(entity)
+                    .is_none_or(|vitals| vitals.health.is_dead())
             {
-                break;
+                continue;
             }
             match &event.action {
                 StepAction::Hit {
@@ -330,6 +332,12 @@ impl SimWorld {
                 StepAction::TellSpells(message) => {
                     self.tell_pylons(entity, *message, now_ms);
                     self.tell_tomb(entity, *message, now_ms);
+                }
+                StepAction::GiveUp => {
+                    self.give_up_deaths_door(entity, number, now_ms);
+                }
+                StepAction::Die => {
+                    self.die_in_water(entity, number, now_ms);
                 }
                 StepAction::SummonMount => self.summon(entity, now_ms),
                 StepAction::LeaveMount(reason) => self.leave_mount(entity, *reason, now_ms),
@@ -430,8 +438,8 @@ impl SimWorld {
             tracing::warn!(attacker = ?connection, row = damage.row, "script hit of an unknown row");
             return Vec::new();
         };
-        // Only `Sacrifice_DeathsDoor` hits its own player: the client asks for that death itself
-        // ([`SimWorld::give_up_deaths_door`]).
+        // Only `Sacrifice_DeathsDoor` hits its own player, and no player can have its ability
+        // (`MusketSacrifice` has no row in the ability tables).
         if damage.hits_self {
             return Vec::new();
         }
@@ -699,6 +707,12 @@ mod tests {
         }
     }
 
+    const ORIGIN: Position = Position {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
     /// The joint of the flail's ally hits (retail script: joint 2085387840) is the root, at the
     /// feet. The joint of a weapon in the hand is not known here.
     #[test]
@@ -790,11 +804,6 @@ mod tests {
         const NUMBER: u64 = 1;
         const OPENED_WITH: u64 = 5;
         const KIND: u8 = 3;
-        const ORIGIN: Position = Position {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        };
         const STATION: &str = "Blacksmith3";
         let mut world = world_with_spawns(Vec::new());
         join(&mut world, NUMBER, 0.0);
@@ -835,6 +844,44 @@ mod tests {
         };
         assert_eq!(land(StepAction::LeaveCrafting), (false, true, false));
         assert_eq!(land(StepAction::LeaveInteraction), (false, false, true));
+    }
+
+    /// a downed player's script may end it: retail names the full time after a give up and none
+    /// after a death in water. an upright player stays alive
+    #[test]
+    fn a_downed_player_dies_when_its_script_asks() {
+        use super::super::attack::tests::put_at_door;
+        use super::super::tests::{NOW, connection, join, world_with_spawns};
+
+        const NUMBER: u64 = 1;
+        const DELAY_MS: u64 = 1_000;
+        const LATER: u64 = NOW + 3_000;
+        for (action, in_water) in [(StepAction::GiveUp, false), (StepAction::Die, true)] {
+            let mut world = world_with_spawns(Vec::new());
+            join(&mut world, NUMBER, 0.0);
+            let entity = world.by_connection[&connection(NUMBER)];
+            let batch = ScriptBatch {
+                entity,
+                at: ORIGIN,
+                yaw: 0.0,
+                frame_s: 0.0,
+                layers: Vec::new(),
+                playing: Vec::new(),
+                started: None,
+                events: vec![StepEvent { step: None, action }],
+            };
+            let died = |world: &SimWorld| {
+                let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+                (vitals.dead_since_ms, vitals.deaths_door_ms)
+            };
+            world.land_script_batch(&batch, NOW);
+            assert_eq!(died(&world), (None, None), "upright");
+            put_at_door(&mut world, NUMBER, (NOW, DELAY_MS));
+            let door_ms = world.content.deaths_door.time_ms;
+            world.land_script_batch(&batch, LATER);
+            let named = if in_water { 0 } else { door_ms };
+            assert_eq!(died(&world), (Some(LATER), Some(named)));
+        }
     }
 
     /// Retail (`WEAPON-CODEX` own and an Outpost Rush, 64 cards of these slices): the slice is an

@@ -57,6 +57,7 @@
 use nw_ai::data::{DelayedEvent, ProjectileEntity, ProjectileImpact, RangedAttackStream};
 use nw_content::player_attacks::{Flight, ShapeKind};
 use nw_content::status_effects::RowKey;
+use nw_formats::mannequin::DeathActivity;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::{Rigid, Vec3, add, length, scale, sub};
 use nw_messages::facet::facet_entity;
@@ -214,6 +215,8 @@ pub(super) struct AreaImpact<'a> {
     pub row: &'a str,
     /// The radius of its damage shape, m.
     pub radius_m: f32,
+    /// [`Strike::spares_downed`]
+    pub spares_downed: bool,
 }
 
 /// The hit of a damage row that no clip of a mob names.
@@ -228,6 +231,8 @@ pub(super) struct RowHit<'a> {
     pub beam_block: Option<f32>,
     /// A block does not stop it, whatever its row says.
     pub unblockable: bool,
+    /// [`Strike::spares_downed`]
+    pub spares_downed: bool,
 }
 
 impl<'a> RowHit<'a> {
@@ -239,6 +244,7 @@ impl<'a> RowHit<'a> {
             base_damage: None,
             beam_block: None,
             unblockable: false,
+            spares_downed: false,
         }
     }
 
@@ -259,6 +265,7 @@ impl<'a> RowHit<'a> {
                 hit: None,
                 base_damage: self.base_damage,
                 beam_block: self.beam_block,
+                spares_downed: self.spares_downed,
             }),
         }
     }
@@ -655,6 +662,7 @@ impl SimWorld {
             table: &table,
             row: &row,
             radius_m: impact.radius_m,
+            spares_downed: impact.spares_downed,
         };
         let place = (shot.aim, Some(yaw_rotation(yaw)));
         self.land_area_impact(shot.mob, place, &area, spared, now_ms)
@@ -677,11 +685,13 @@ impl SimWorld {
             .filter_map(|entity| self.world.get::<Player>(entity).map(|player| player.number))
             .filter(|number| Some(*number) != spared)
             .collect();
+        let row = RowHit {
+            spares_downed: impact.spares_downed,
+            ..RowHit::of(impact.table, impact.row)
+        };
         inside
             .into_iter()
-            .filter_map(|target| {
-                self.mob_area_hit(mob, (target, at), (impact.table, impact.row), now_ms)
-            })
+            .filter_map(|target| self.mob_row_hit(mob, (target, at), row, now_ms))
             .collect()
     }
 
@@ -702,18 +712,6 @@ impl SimWorld {
                 (impact_lasting_ms(impact), now_ms),
             );
         }
-    }
-
-    /// The hit of the damage row `(table, row)` of mob `mob` on player `target`, from an area
-    /// at `at`: a hit of the mob, which the player's block and dodge take as any other.
-    pub(super) fn mob_area_hit(
-        &mut self,
-        mob: u64,
-        target: (u64, Position),
-        row: (&str, &str),
-        now_ms: u64,
-    ) -> Option<AttackOutcome> {
-        self.mob_row_hit(mob, target, RowHit::of(row.0, row.1), now_ms)
     }
 
     /// the hit `row` of mob `mob` on mob `target`, from `at`: the slice
@@ -752,7 +750,8 @@ impl SimWorld {
     }
 
     /// `amount` of the damage row `(table, row)` of mob `mob` off the health of mob `target`, and
-    /// the effects of the row on it; nothing of it lands on an immune one
+    /// the effects of the row on it; nothing of it lands on an immune one, but of a row with
+    /// [`nw_content::combat::AttackRow::ignores_shields`]
     fn mob_hurts_mob(
         &mut self,
         mob: u64,
@@ -761,7 +760,31 @@ impl SimWorld {
         amount: u32,
         now_ms: u64,
     ) -> Option<AttackOutcome> {
-        if self.mobs.invulnerable(target).is_some() {
+        let ignores_shields = self
+            .combat
+            .data
+            .mob_attack(table, row)
+            .is_some_and(|row| row.ignores_shields);
+        let outcome = self.mob_takes_from_mob(mob, target, (amount, ignores_shields), now_ms)?;
+        if matches!(outcome, AttackOutcome::Hit { .. }) {
+            let row = RowKey::of(table, row);
+            self.run_mob_hit_by_mob((target, mob), (row, amount), now_ms);
+            self.player_hit_effects(target, mob, (row, None), amount);
+        }
+        Some(outcome)
+    }
+
+    /// `amount` of mob `mob`, which can be the target itself, off the health of mob `target`:
+    /// no threat, and the kill is the player's that last hurt it. an immune one takes only damage
+    /// that `ignores_shields`
+    pub(super) fn mob_takes_from_mob(
+        &mut self,
+        mob: u64,
+        target: u64,
+        (amount, ignores_shields): (u32, bool),
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        if !ignores_shields && self.mobs.invulnerable(target).is_some() {
             return None;
         }
         let state = self.mobs.get_mut(target)?;
@@ -769,19 +792,52 @@ impl SimWorld {
         let left = state.health.current();
         tracing::debug!(mob = target, attacker = mob, amount, left, "mob hurt");
         match damage {
-            Damage::Killed => {
-                self.mobs.died(target, now_ms);
-                if let Some(killer) = self.last_credited(target) {
-                    self.mob_killed(target, killer, now_ms);
-                }
-                Some(AttackOutcome::Killed { target })
-            }
+            Damage::Killed => Some(self.mob_ended_by_mob(target, now_ms)),
             Damage::AlreadyDead => None,
-            Damage::Hurt => {
-                self.player_hit_effects(target, mob, (RowKey::of(table, row), None), amount);
-                Some(AttackOutcome::Hit { target, amount })
-            }
+            Damage::Hurt => Some(AttackOutcome::Hit { target, amount }),
         }
+    }
+
+    /// mob `target` has no health left and no player took the last of it: the kill is the player's
+    /// that last hurt it
+    fn mob_ended_by_mob(&mut self, target: u64, now_ms: u64) -> AttackOutcome {
+        self.mobs.died(target, now_ms);
+        if let Some(killer) = self.last_credited(target) {
+            self.mob_killed(target, killer, now_ms);
+        }
+        AttackOutcome::Killed { target }
+    }
+
+    /// the mobs whose own move killed them ([`nw_ai::data::CageAction::death`]) die, whatever
+    /// guards their health
+    pub(super) fn mob_own_deaths(&mut self, now_ms: u64) -> Vec<AttackOutcome> {
+        self.mobs
+            .take_own_deaths()
+            .into_iter()
+            .filter_map(|(mob, death)| self.mob_own_death(mob, death, now_ms))
+            .collect()
+    }
+
+    /// the death that a move of mob `mob` gave it: with its credit cleared it is nobody's kill
+    pub(super) fn mob_own_death(
+        &mut self,
+        mob: u64,
+        death: DeathActivity,
+        now_ms: u64,
+    ) -> Option<AttackOutcome> {
+        let state = self.mobs.get_mut(mob)?;
+        if state.health.take(state.health.current()) != Damage::Killed {
+            return None;
+        }
+        tracing::debug!(
+            mob,
+            clears_credit = death.clears_credit,
+            "mob killed by its move"
+        );
+        if death.clears_credit {
+            self.kill_credits.forget(mob);
+        }
+        Some(self.mob_ended_by_mob(mob, now_ms))
     }
 
     /// the hits of mobs on themselves whose windows came
@@ -793,7 +849,8 @@ impl SimWorld {
             .collect()
     }
 
-    /// The hit `row` of mob `mob` on player `target`, who stands at `at`.
+    /// The hit `row` of mob `mob` on player `target`, who stands at `at`: the player's block and
+    /// dodge take it as any other hit of the mob.
     pub(super) fn mob_row_hit(
         &mut self,
         mob: u64,
@@ -920,6 +977,7 @@ pub(super) mod tests {
                 hit: None,
                 base_damage: None,
                 beam_block: None,
+                spares_downed: true,
             }),
         }
     }
@@ -1147,6 +1205,7 @@ pub(super) mod tests {
             stagger_mod: 0.0,
             stun_breakout: 0.0,
             forced: false,
+            ignores_shields: false,
             impact: nw_content::combat::ImpactRow::default(),
         }
     }
@@ -1190,6 +1249,7 @@ pub(super) mod tests {
                 table: data.intern(TEST_MOB_TABLE),
                 row: data.intern(EXPLOSION_ROW),
                 radius_m: EXPLOSION_RADIUS_M,
+                spares_downed: false,
                 ownership_component: Some(1),
                 position_component: Some(2),
                 delayed_events: vec![DelayedEvent {

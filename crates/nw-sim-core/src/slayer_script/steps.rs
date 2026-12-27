@@ -534,6 +534,13 @@ pub enum StepAction {
     LeaveInteraction,
     /// The things its spells placed get the message of this name CRC (`Enable_PylonBurst`).
     TellSpells(u32),
+    /// The downed player gives up and dies now. Observed (`FUN_1423ec4b0`): the first record at
+    /// death's door sets the time from which it may, 3 s on (`FUN_1419250a0`), and only a give up
+    /// clears it, so a player who got up may give up at once at the next fall. Retail: 176 of 176
+    /// deaths with no hit came with this key.
+    GiveUp,
+    /// The downed player is in water of the depth `Shallow` or deeper, and dies now.
+    Die,
     /// The player takes the tool for the thing it gathers in its hands.
     ToolOut,
     /// The player puts the tool in its hands away.

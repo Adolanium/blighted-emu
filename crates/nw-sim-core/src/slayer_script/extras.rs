@@ -47,6 +47,14 @@ const STATUS_EFFECT_STACKS: (i64, u64) = (0x120, 0x1_4402_8af0);
 /// `IcePylon_Manual_Destroy` in `FUN_142154530`) are those the pylon's slice listens to; the flag
 /// is 0 in each call.
 pub(super) const TELL_SPELLS: u64 = 0x1_42c4_1008;
+/// Where the template's ctx entry `0xac0` goes: (ctx), a downed player gives up. The address is an
+/// unused one of ours, as [`TELL_SPELLS`]. The script calls it in a record with the input
+/// `give_up`, from 3 s after the player went down ([`StepAction::GiveUp`]).
+pub(super) const GIVE_UP: u64 = 0x1_42c4_1010;
+/// Where the template's ctx entry `0xac8` goes: (ctx, skips death's door, clears contributors);
+/// the player dies ([`StepAction::Die`]). An unused address of ours too. The arguments are the
+/// fields of the action lists' `Death` (Inferred); the script gives 1 and 0.
+pub(super) const DIE: u64 = 0x1_42c4_1018;
 
 /// The ctx's handler of the mount's bus (`FUN_142acfe30`), which is the interface of the
 /// `MountComponent`: its entry `0x1668` asks it whether the mount dashes.
@@ -464,6 +472,8 @@ pub(super) fn answer(
             .map(|()| tell(machine, StepAction::ToolAway)),
         TELL_SPELLS => named(machine, arguments.integers[1])
             .map(|message| tell(machine, StepAction::TellSpells(message))),
+        GIVE_UP => Ok(tell(machine, StepAction::GiveUp)),
+        DIE => Ok(tell(machine, StepAction::Die)),
         LEAVE_INTERACTION => {
             if machine.host.buses.interaction != Interaction::None {
                 tell(machine, StepAction::LeaveInteraction);
@@ -1084,6 +1094,20 @@ mod local_data_tests {
         let events = take_steps(&mut machine.host);
         let message = lowercase_crc32(MESSAGE);
         assert_eq!(events[0].action, StepAction::TellSpells(message));
+    }
+
+    /// The give up and the death of a downed player go to the server.
+    #[test]
+    fn the_script_ends_a_downed_player() {
+        const CTX_GIVE_UP: i64 = 0xac0;
+        const CTX_DIE: i64 = 0xac8;
+        let (mut machine, objects) = player();
+        call(&mut machine, objects.ctx, CTX_GIVE_UP, &[], &[]);
+        let skips_door = [(1, Value::Bits(1)), (2, Value::Bits(0))];
+        call(&mut machine, objects.ctx, CTX_DIE, &skips_door, &[]);
+        let events = take_steps(&mut machine.host).into_iter();
+        let asked: Vec<_> = events.map(|event| event.action).collect();
+        assert_eq!(asked, [StepAction::GiveUp, StepAction::Die]);
     }
 
     /// The script reads how the ray of the shown spell went as it set it (ctx `0xf40`

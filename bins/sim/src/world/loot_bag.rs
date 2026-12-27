@@ -1277,7 +1277,7 @@ pub(super) fn storage_of(
 
 /// The stored record of entry `index` of bag `bag`: its master row, quantity and own values
 /// (retail: sync reason 17, in no container, counter 0, a new instance id).
-fn stored_record(
+pub(super) fn stored_record(
     bag: [u8; RAW_ID_LEN],
     index: u64,
     (item, quantity, rolled): &(&KitItem, u32, Option<RolledRecord>),
@@ -1324,7 +1324,7 @@ pub(super) fn cursed_records(
 
 /// The master rows of `items` with their quantities and the record values of the own `values`
 /// of each (an item `kits` does not know is left out; a missing entry is `None`).
-fn rolled_items<'a>(
+pub(super) fn rolled_items<'a>(
     kits: &'a StarterKits,
     items: &[(String, u32)],
     values: &[Option<ItemState>],

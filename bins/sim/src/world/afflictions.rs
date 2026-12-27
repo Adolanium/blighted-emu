@@ -1788,7 +1788,7 @@ pub(super) mod tests {
     fn a_gas_area_gives_its_effect_again_and_its_blight_keeps_its_beat() {
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
-        use nw_world::effect_areas::{AreaRules, EffectArea};
+        use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
         /// A sphere around the whole test world, metres.
         const WIDE_M: f32 = 100_000.0;
         const STEP_MS: u64 = 100;
@@ -1806,6 +1806,9 @@ pub(super) mod tests {
                 initial_delay_ms: DELAY_MS,
                 reapply_ms: DELAY_MS,
             },
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
         };
         std::sync::Arc::make_mut(&mut world.content)
             .effect_areas

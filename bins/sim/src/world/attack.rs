@@ -4,8 +4,9 @@
 //! [`SimWorld::attack`] is the one attack of a player: it checks the attack (parent spec section
 //! 9: range and attack rate), rolls the hit, and applies it with [`SimWorld::apply_hit`], which
 //! mob attacks and hits from other sims use too. A player at 0 health is dead: it cannot move or
-//! attack, every mob forgets it, its character is saved at once, and it lives again with full
-//! health where it died when its client asks (M6-B spec section 8).
+//! attack, a mob keeps it as its target only while there is nobody else
+//! ([`crate::mob_ai::TreeMind::set_dead_target`]), its character is saved at once, and it lives again
+//! with full health where it died when its client asks (M6-B spec section 8).
 //!
 //! Hits and deaths send messages (M6-B spec section 7): a hit made sends the attacker a 2071, a
 //! hit applied on a player sends it a 3601, and a death a 4299. A mob's melee hit on a player
@@ -21,8 +22,9 @@
 
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
-use nw_bus::{BusId, ConnectionRef, Hit};
+use nw_bus::{BusId, ConnectionRef, GhostName, Hit, KillerFacts};
 use nw_common::logging::PLAY_TARGET;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,23 +39,25 @@ use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::{CageWorld, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::appearance::PlayerIconData;
 use nw_messages::paperdoll::slot;
 use nw_messages::{
     AdjustFxScriptsMsg, CombatEffectMsg, DamageDealtMsg, DamageItem, DeathRecapMsg, FacetHeader,
-    HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, ServerMessage,
-    SpreadshotProcessedMsg, SpreadshotRequestMsg, facet_entity,
+    HIT_TAG, InputRecord, MeleeDamage, MeleeHitMsg, OnDamageMsg, PlayerLook, ServerMessage,
+    Shields, SpreadshotProcessedMsg, SpreadshotRequestMsg, facet_entity,
 };
 use nw_sim_core::tick::nearest_ms;
 use nw_sim_core::{
     CharacterBody, Damage, Ground, Health, PlayerAttack, TUTORIAL_START, armor_rating, armor_share,
     mob_hit, player_hit, structure_armor_share, weapon_damage_scale,
 };
+use uuid::Uuid;
 
 use super::abilities::{HeldAbility, PLAIN_ABILITY};
 use super::anti_cheat::Suspect;
 use super::encounter::Tutorial;
 use super::encounter_roots::EncounterObjects;
-use super::gear::{ItemReason, unix_ns};
+use super::gear::{ItemReason, killing_descriptor, unix_ns};
 use super::hit_reaction::{Grit, ReactionCount};
 use super::hit_shape::{
     MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, SwingMoment,
@@ -65,13 +69,13 @@ use super::projectile::{AimLine, HALF, Shot, ShotHit, muzzle_of};
 use super::script_step::ScriptTags;
 use super::spell_areas::NO_ARMOR_SHARE;
 use super::stamina::Guard;
-use super::status_effects::Application;
+use super::status_effects::{Application, VitalsTick};
 use super::turrets::{HeldHit, point_on};
 use super::{Body, MESSAGE_CHANNEL, Outgoing, Placement, Player, Position, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal, RemoteHit, RespawnRefusal};
 use crate::mob_ai::GuardHit;
 use crate::mobs::{
-    Capsule, DEFAULT_BLOCK_STAMINA, DEFAULT_HIT_TAG, MobAttackIntent, MoveHit, spawn_index,
+    Capsule, DEFAULT_BLOCK_STAMINA, DEFAULT_HIT_TAG, MobAttackIntent, Mobs, MoveHit, spawn_index,
 };
 use crate::objectives::Event;
 use crate::player_content::PlayerContent;
@@ -88,6 +92,9 @@ pub(super) const PLAYER_KILL_EVENT: &str = "PlayerKill";
 /// margin over the farthest; a point farther away is a client that names a point it was not
 /// offered, and it comes back at the known point nearest its death.
 const RESPAWN_REACH_M: f32 = 2_000.0;
+/// How long a player that left can still be named as a killer (our choice: the harmful effects that
+/// players give last 60 s at most).
+const GONE_KILLER_MS: u64 = 300_000;
 /// The place a hit names for an attacker without one: a beam's, or one that is gone.
 const NO_PLACE: [f32; 3] = [0.0; 3];
 
@@ -128,6 +135,7 @@ fn rent_share(share: f64, scale: f64, category: DamageCategory) -> f64 {
 
 /// Microseconds per millisecond.
 const US_PER_MS: u64 = 1000;
+const MS_PER_SECOND: u64 = 1000;
 /// the armor of a fort structure (`PhysicalArmorRatingOverride` and `ElementalArmorRatingOverride`
 /// of every `SiegeWeapon` row of `VitalsData`)
 const STRUCTURE_ARMOR: f64 = 1_162.0;
@@ -205,10 +213,48 @@ pub(super) struct Vitals {
     pub(super) deaths_door_since_ms: Option<u64>,
     /// How long its last death's door lasted, for its dead block.
     pub(super) deaths_door_ms: Option<u64>,
+    /// Who put it down at death's door, while it is there.
+    downed_by: Option<Killer>,
     /// Its grit ([`super::hit_reaction::Grit`]).
     pub(super) grit: Grit,
     /// Its hits in a row ([`super::hit_reaction::ReactionCount`]).
     pub(super) reaction_count: ReactionCount,
+}
+
+/// Who killed a player, or put it down at death's door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Killer {
+    pub(super) number: u64,
+    /// What the recap shows of a player.
+    player: Option<PlayerKiller>,
+}
+
+/// What a death recap shows of the player who killed, taken at the hit: it can be on another sim,
+/// or gone, when the player that it put down dies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PlayerKiller {
+    name: GhostName,
+    /// `None` for one that was handed on and is not seen.
+    character: Option<Uuid>,
+    icon: PlayerIconData,
+    facts: KillerFacts,
+}
+
+/// The players that left this sim lately: damage over time or a ground of one can still kill.
+#[derive(Debug, Default)]
+pub(super) struct GoneKillers(HashMap<u64, (u64, PlayerKiller)>);
+
+impl GoneKillers {
+    /// Player `number` leaves at `now_ms`.
+    fn note(&mut self, number: u64, killer: PlayerKiller, now_ms: u64) {
+        self.0
+            .retain(|_, (left_ms, _)| now_ms.saturating_sub(*left_ms) < GONE_KILLER_MS);
+        self.0.insert(number, (now_ms, killer));
+    }
+
+    fn of(&self, number: u64) -> Option<PlayerKiller> {
+        self.0.get(&number).map(|(_, killer)| *killer)
+    }
 }
 
 /// A player's life: at death's door it has no health but is not dead yet.
@@ -252,6 +298,7 @@ impl Vitals {
             guard_broken: false,
             deaths_door_since_ms: None,
             deaths_door_ms: None,
+            downed_by: None,
             grit: Grit::FULL,
             reaction_count: ReactionCount::NONE,
         }
@@ -278,11 +325,34 @@ impl Vitals {
         matches!(self.life(), Life::Dead)
     }
 
-    /// Its death's door ends in death at `now_ms`, after `door_ms` there.
-    pub(super) const fn close_deaths_door(&mut self, door_ms: u64, now_ms: u64) {
+    /// whether a hit at `now_ms` does nothing to it: a dead player takes none, a downed one takes
+    /// none in the first `delay_ms` of the door, after it only one that does not spare the downed
+    pub(super) fn passes_hit(&self, spares_downed: bool, delay_ms: u64, now_ms: u64) -> bool {
+        self.is_dead()
+            || self
+                .deaths_door_since_ms
+                .is_some_and(|since| spares_downed || now_ms < since.saturating_add(delay_ms))
+    }
+
+    /// It goes down to death's door at `now_ms` by `killer`.
+    pub(super) const fn open_deaths_door(&mut self, killer: Option<Killer>, now_ms: u64) {
+        self.deaths_door_since_ms = Some(now_ms);
+        self.downed_by = killer;
+    }
+
+    /// Its death's door ends in life: nobody killed it.
+    pub(super) const fn leave_deaths_door(&mut self) {
         self.deaths_door_since_ms = None;
+        self.downed_by = None;
+    }
+
+    /// Its death's door ends in death at `now_ms`, after `door_ms` there. Returns who put it down.
+    pub(super) const fn close_deaths_door(&mut self, door_ms: u64, now_ms: u64) -> Option<Killer> {
+        let downed_by = self.downed_by;
+        self.leave_deaths_door();
         self.deaths_door_ms = Some(door_ms);
         self.dead_since_ms = Some(now_ms);
+        downed_by
     }
 }
 
@@ -624,6 +694,8 @@ pub(super) struct MobHitStyle {
     ranged: bool,
     /// A block stops it ([`AttackRow::blockable`]).
     pub(super) blockable: bool,
+    /// [`Blow::spares_downed`]
+    pub(super) spares_downed: bool,
     /// Its row's damage category: which armor takes it off.
     category: DamageCategory,
     /// Its row's power level: which hit reaction it starts ([`super::hit_reaction`]).
@@ -638,6 +710,36 @@ pub(super) struct MobHitStyle {
     forced: bool,
     /// A beam's hit: it names no place of its attacker ([`super::mob_beams`]).
     beam: bool,
+    /// the effect whose damage over time it is
+    effect: Option<TickEffect>,
+}
+
+/// the effect whose damage over time kills a player
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TickEffect {
+    /// the CRC-32 of its lowercase id, which the death recap names
+    pub(super) crc: u32,
+    /// it kills at once ([`StatusEffectRule::skips_deaths_door`])
+    ///
+    /// [`StatusEffectRule::skips_deaths_door`]: nw_content::status_effects::StatusEffectRule::skips_deaths_door
+    pub(super) skips_deaths_door: bool,
+    /// it hurts one that takes no damage else ([`StatusEffectRule::ignores_shields`])
+    ///
+    /// [`StatusEffectRule::ignores_shields`]: nw_content::status_effects::StatusEffectRule::ignores_shields
+    pub(super) ignores_shields: bool,
+}
+
+/// how damage over time of a mob lands on a player ([`SimWorld::tick_landing`])
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TickLanding {
+    /// its type and its armor
+    pub(super) style: MobHitStyle,
+    /// the share of it that the armor leaves
+    pub(super) dealt: f64,
+    /// the share of that which the effects and gems of the player let through
+    pub(super) through: f64,
+    /// the scale of its 3601 item
+    pub(super) scale: f32,
 }
 
 /// What a block does with a mob's hit on a player ([`SimWorld::defend`]), and how it shakes the
@@ -655,6 +757,8 @@ pub struct Blow {
     pub ranged: bool,
     /// A block stops it at all.
     pub blockable: bool,
+    /// it does nothing to a player at death's door ([`crate::mob_ai::Strike::spares_downed`])
+    pub spares_downed: bool,
     /// Its power level ([`MobHitStyle::power_level`]).
     pub power_level: u32,
     /// Its stun ([`MobHitStyle::hit_stun`]).
@@ -682,6 +786,7 @@ impl MobHitStyle {
         row: None,
         ranged: false,
         blockable: true,
+        spares_downed: false,
         category: DamageCategory::Physical,
         power_level: 0,
         hit_stun: 0,
@@ -689,7 +794,16 @@ impl MobHitStyle {
         breakout: 0.0,
         forced: false,
         beam: false,
+        effect: None,
     };
+
+    /// the last damage of `effect`, over time, that lands as `landing` says
+    pub(super) fn of_tick(landing: Option<TickLanding>, effect: TickEffect) -> Self {
+        Self {
+            effect: Some(effect),
+            ..landing.map_or(Self::PLAIN, |lands| lands.style)
+        }
+    }
 
     /// The hit of a siege area of row `row` (a barrel's `FireBarrelDropper_DoT`): its row's
     /// damage type, affix, category and coefficient (Observed: `invasion-71657c7d8159622a`
@@ -700,6 +814,7 @@ impl MobHitStyle {
             tag: row.damage_type.unwrap_or(DEFAULT_HIT_TAG),
             affixes: hit_affixes(row.affix),
             damage_scale: row.coefficient,
+            row: Some(RowKey::of(&row.table, &row.damage_id)),
             blockable: row.blockable,
             category: row.category,
             ..Self::PLAIN
@@ -734,6 +849,15 @@ impl MobHitStyle {
         parts
     }
 
+    /// The damage over time of type `tag` that armor of `category` takes off.
+    const fn of_typed_tick(tag: u8, category: DamageCategory) -> Self {
+        Self {
+            tag,
+            category,
+            ..Self::PLAIN
+        }
+    }
+
     /// What a block does with the hit.
     pub(super) const fn blow(self) -> Blow {
         Blow {
@@ -742,6 +866,7 @@ impl MobHitStyle {
             stamina_raise: self.block_stamina_raise,
             ranged: self.ranged,
             blockable: self.blockable,
+            spares_downed: self.spares_downed,
             power_level: self.power_level,
             hit_stun: self.hit_stun,
             stagger: self.stagger,
@@ -1317,7 +1442,9 @@ impl SimWorld {
             row: Some(row_key),
             ranged: false,
             beam: false,
+            effect: None,
             blockable: row.blockable,
+            spares_downed: false,
             category: row.category,
             power_level: mods.power_level.unwrap_or(row.power_level),
             hit_stun: row.hit_stun,
@@ -1717,13 +1844,7 @@ impl SimWorld {
                 attacker.clone(),
                 &ServerMessage::DamageDealt(DamageDealtMsg::absorbed(number, target)),
             );
-            self.send_reliable(
-                attacker.clone(),
-                &ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
-                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, target),
-                    attacker: facet_entity(number),
-                }),
-            );
+            self.show_immune(number, target);
             return Ok(AttackOutcome::Hit { target, amount: 0 });
         }
         let rolled_crit = attack.rolls_crit(&mut self.dice);
@@ -1802,9 +1923,14 @@ impl SimWorld {
             * mods.threat_scale())
         .round() as u64;
         let outcome = match &view.owner {
-            None => self
-                .apply_hit(target, number, hit.amount, threat, now_ms)
-                .ok_or_else(|| self.refused_hit(target))?,
+            None => {
+                let style = MobHitStyle {
+                    row: Some(row_key),
+                    ..MobHitStyle::PLAIN
+                };
+                self.apply_hit_with(target, number, hit.amount, threat, now_ms, Some(&style))
+                    .ok_or_else(|| self.refused_hit(target, number))?
+            }
             Some(owner) => AttackOutcome::Remote(self.remote_hit(
                 owner.clone(),
                 (target, number),
@@ -2383,11 +2509,12 @@ impl SimWorld {
         };
         vitals.health.refill();
         vitals.dead_since_ms = None;
-        let number = self
+        let mut player = self
             .world
-            .get::<Player>(entity)
-            .map(|player| player.number)
+            .get_mut::<Player>(entity)
             .ok_or(RespawnRefusal::NotInWorld)?;
+        player.lives_since_ms = Some(self.server_ms);
+        let number = player.number;
         let died_at = self
             .world
             .get::<Body>(entity)
@@ -2864,13 +2991,66 @@ impl SimWorld {
     }
 
     /// Why mob `target` here took no hit ([`SimWorld::apply_hit`] gave none): it takes no hits
-    /// now ([`crate::mobs::Mobs::set_invulnerable`]), else it is dead.
-    fn refused_hit(&self, target: u64) -> AttackRefusal {
-        if self.mobs.invulnerable(target).is_some() {
-            AttackRefusal::Invulnerable
-        } else {
-            AttackRefusal::TargetDead
+    /// now ([`crate::mobs::Mobs::set_invulnerable`]), which player `attacker` sees when it is to
+    /// show, else it is dead.
+    fn refused_hit(&mut self, target: u64, attacker: u64) -> AttackRefusal {
+        let Some(immune) = self.mobs.invulnerable(target) else {
+            return AttackRefusal::TargetDead;
+        };
+        if immune.display_immune {
+            self.show_immune(attacker, target);
         }
+        AttackRefusal::Invulnerable
+    }
+
+    /// player `attacker` of this sim sees that `target` took no hit of it; a mob sees nothing
+    fn show_immune(&mut self, attacker: u64, target: u64) {
+        let Some(connection) = self
+            .player_by_number(attacker)
+            .and_then(|entity| self.world.get::<Player>(entity))
+            .map(|player| player.connection.clone())
+        else {
+            return;
+        };
+        self.send_reliable(
+            connection,
+            &ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
+                header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, attacker),
+                target: facet_entity(target),
+            }),
+        );
+    }
+
+    /// whether the hit of row `row` of `attacker` misses player `target` (`entity`), which takes no
+    /// hits now: a clip of its running fragments (the dodge rolls, Rapier Evasion, Entombed,
+    /// death's door and the rise from it) or a cutscene ([`Player::shields`]). a row with
+    /// [`AttackRow::ignores_shields`] lands. one with `ShowImmuneOnHit` (the dodges, Evasion, the
+    /// rise) shows it to the attacker ([`SimWorld::show_immune`])
+    pub(super) fn shield_takes_hit(
+        &mut self,
+        entity: Entity,
+        (target, attacker): (u64, u64),
+        row: Option<RowKey>,
+        now_ms: u64,
+    ) -> bool {
+        let shields = self
+            .world
+            .get::<Player>(entity)
+            .map_or(Shields::NONE, Player::shields);
+        if !shields.any() || row.is_some_and(|row| self.combat.data.ignores_shields(row)) {
+            return false;
+        }
+        tracing::debug!(attacker, target, "hit on a player missed: invulnerable");
+        if shields.shown > 0 {
+            self.show_immune(attacker, target);
+        }
+        self.run_passives(
+            (entity, attacker),
+            &[Trigger::HitTakenWhileInvulnerable],
+            (row, 0),
+            now_ms,
+        );
+        true
     }
 
     /// What an attack sees of the mob `target`: here, or a ghost of its owner.
@@ -2929,6 +3109,7 @@ impl SimWorld {
                     .map_or(0, |blow| Hit::signed_milli_of(blow.stamina_raise)),
                 ranged: mob_blow.is_some_and(|blow| blow.ranged),
                 unblockable: mob_blow.is_some_and(|blow| !blow.blockable),
+                spares_downed: mob_blow.is_some_and(|blow| blow.spares_downed),
                 power_level: mob_blow.map_or(0, |blow| blow.power_level),
                 hit_stun: mob_blow.map_or(0, |blow| blow.hit_stun),
                 stagger_milli: Hit::milli_of(mob_blow.map_or(player_stagger, |blow| blow.stagger)),
@@ -2981,7 +3162,11 @@ impl SimWorld {
         style: Option<&MobHitStyle>,
         now_ms: u64,
     ) -> Option<AttackOutcome> {
-        let kept: f64 = if self.player_by_number(target).is_some() {
+        let kept: f64 = if let Some(entity) = self.player_by_number(target) {
+            let row = style.and_then(|style| style.row);
+            if self.shield_takes_hit(entity, (target, source), row, now_ms) {
+                return None;
+            }
             let armor = self.worn_armor_shares(target, source);
             style
                 .unwrap_or(&MobHitStyle::PLAIN)
@@ -3031,7 +3216,7 @@ impl SimWorld {
     /// [`SimWorld::apply_hit`] of a mob hit of `style`: a player's 3601 carries its damage type
     /// (else [`DEFAULT_HIT_TAG`]) and one item per affix part, each with the share its own armor
     /// let through ([`SimWorld::landed_parts`]).
-    fn apply_hit_with(
+    pub(super) fn apply_hit_with(
         &mut self,
         target: u64,
         attacker: u64,
@@ -3042,10 +3227,13 @@ impl SimWorld {
     ) -> Option<AttackOutcome> {
         if spawn_index(target).is_some() {
             let [x, y, z] = self.attacker_position(attacker);
-            if !self
-                .mobs
-                .hurt(target, attacker, Position { x, y, z }, threat, now_ms)
-            {
+            let from = Position { x, y, z };
+            let hurt = if style.is_some_and(|style| self.ignores_shields(style)) {
+                Mobs::hurt_through_shield
+            } else {
+                Mobs::hurt
+            };
+            if !hurt(&mut self.mobs, target, attacker, from, threat, now_ms) {
                 return None;
             }
             // A scripted boss's rules, then the mob's health floor ([`super::health_floors`]).
@@ -3078,11 +3266,18 @@ impl SimWorld {
         }
         let entity = self.player_by_number(target)?;
         let player = self.world.get::<Player>(entity)?;
-        if player.frozen || self.takes_no_damage(entity) {
+        let vitals = self.world.get::<Vitals>(entity)?;
+        let style = style.unwrap_or(&MobHitStyle::PLAIN);
+        if vitals.passes_hit(
+            style.spares_downed,
+            self.content.deaths_door.delay_ms,
+            now_ms,
+        ) || player.frozen
+            || self.takes_no_damage(entity, self.ignores_shields(style))
+        {
             return None;
         }
         let connection = player.connection.clone();
-        let style = style.unwrap_or(&MobHitStyle::PLAIN);
         let attacker_at = if style.beam {
             NO_PLACE
         } else {
@@ -3094,16 +3289,14 @@ impl SimWorld {
         let row = style.row;
         let amount = self.survived_hit((entity, attacker), (row, amount), now_ms);
         self.player_hit_taken(entity);
-        let goes_down = self.goes_down(entity, attacker);
-        let door = &self.content.deaths_door;
-        let delay_ms = door.delay_ms;
+        let skips_door = style.effect.is_some_and(|effect| effect.skips_deaths_door);
+        let goes_down = !skips_door && self.goes_down(entity, attacker);
         let mut vitals = self.world.get_mut::<Vitals>(entity)?;
         let max_health = amount_of(vitals.health.max());
         let finishes = vitals.downed();
         let damage = match vitals.deaths_door_since_ms {
-            // A downed player takes no hit in the door's delay; after it a hit kills it.
-            Some(since) if now_ms < since.saturating_add(delay_ms) => return None,
             Some(since) => {
+                // retail names the finisher, not the one who put the player down (8 of 8)
                 vitals.close_deaths_door(now_ms.saturating_sub(since), now_ms);
                 Damage::Killed
             }
@@ -3113,8 +3306,12 @@ impl SimWorld {
             return None;
         }
         let downs = damage == Damage::Killed && !finishes && goes_down;
+        let killer = (damage == Damage::Killed)
+            .then(|| self.killer_of(target, attacker))
+            .flatten();
+        let mut vitals = self.world.get_mut::<Vitals>(entity)?;
         if downs {
-            vitals.deaths_door_since_ms = Some(now_ms);
+            vitals.open_deaths_door(killer, now_ms);
             tracing::debug!(player = target, attacker, "player at death's door");
         } else if damage == Damage::Killed {
             vitals.dead_since_ms = Some(now_ms);
@@ -3162,8 +3359,81 @@ impl SimWorld {
         if damage == Damage::Hurt || downs {
             return Some(AttackOutcome::Hit { target, amount });
         }
-        self.player_died(entity, target, attacker, connection);
+        let effect = style.effect.map(|effect| effect.crc);
+        self.player_died((entity, target), (killer, effect), connection);
         Some(AttackOutcome::Killed { target })
+    }
+
+    /// whether the hit or the tick of `style` lands on one that takes no damage else
+    fn ignores_shields(&self, style: &MobHitStyle) -> bool {
+        match style.effect {
+            Some(tick) => tick.ignores_shields,
+            None => style
+                .row
+                .is_some_and(|row| self.combat.data.ignores_shields(row)),
+        }
+    }
+
+    /// Who `attacker` is as the killer of player `target`: a mob, a player (of this sim, seen from
+    /// another one or handed on to it) or a thing of the level; `None` for `target` itself (a fall,
+    /// an effect of its own, a GM's kill).
+    fn killer_of(&mut self, target: u64, attacker: u64) -> Option<Killer> {
+        (attacker != target).then(|| Killer {
+            number: attacker,
+            player: self.player_killer(attacker),
+        })
+    }
+
+    /// Player `entity` leaves this sim: a recap can still name it as the killer.
+    pub(super) fn note_gone_killer(&mut self, entity: Entity) {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return;
+        };
+        let killer = self.killer_here(player);
+        self.gone_killers
+            .note(player.number, killer, self.last_now_ms);
+    }
+
+    /// What a recap shows of `player` of this sim.
+    fn killer_here(&self, player: &Player) -> PlayerKiller {
+        PlayerKiller {
+            name: GhostName::of(&player.name),
+            character: Some(player.character),
+            icon: player
+                .look
+                .as_ref()
+                .map_or_else(PlayerIconData::default, PlayerIconData::of),
+            facts: player.killer_facts(),
+        }
+    }
+
+    /// What a recap shows of player `number`: of this sim, seen from another one or gone from here
+    /// ([`GoneKillers`]); nothing but that it is a player when it was handed on and is not known;
+    /// `None` when it is no player.
+    fn player_killer(&mut self, number: u64) -> Option<PlayerKiller> {
+        if spawn_index(number).is_some() {
+            return None;
+        }
+        if let Some(entity) = self.player_by_number(number) {
+            let player = self.world.get::<Player>(entity)?;
+            return Some(self.killer_here(player));
+        }
+        let seen = self.ghost(number).and_then(|(_, ghost)| {
+            let player = ghost.player.as_ref()?;
+            let look = player.look.map(PlayerLook::of_choices);
+            Some(PlayerKiller {
+                name: player.name,
+                character: Some(player.character),
+                icon: look
+                    .as_ref()
+                    .map_or_else(PlayerIconData::default, PlayerIconData::of),
+                facts: player.killer,
+            })
+        });
+        seen.or_else(|| self.gone_killers.of(number)).or_else(|| {
+            self.player_elsewhere(number)
+                .map(|_| PlayerKiller::default())
+        })
     }
 
     /// Whether player `entity` killed by `attacker` goes down to death's door first: the sim's
@@ -3189,17 +3459,18 @@ impl SimWorld {
         duel || self.content.deaths_door.takes(mode, gap)
     }
 
-    /// Player `entity` (`target`) died to `attacker`: its mobs forget it, its quests count the
+    /// Player `target` (`entity`) died by `killer`, of the damage of `effect` when it was one over
+    /// time (its CRC-32): its mobs hear of it, its quests count the
     /// death, its worn items wear, its weapon goes away, its departure is saved and its client
     /// gets its death recap.
     pub(super) fn player_died(
         &mut self,
-        entity: Entity,
-        target: u64,
-        attacker: u64,
+        (entity, target): (Entity, u64),
+        (killer, effect): (Option<Killer>, Option<u32>),
         connection: ConnectionRef,
     ) {
-        self.mobs.forget(target);
+        let attacker = killer.map_or(target, |killer| killer.number);
+        self.mobs.player_died(target);
         if let Some(player) = self.world.get::<Player>(entity) {
             let at = player.tracked.position();
             tracing::info!(
@@ -3218,15 +3489,14 @@ impl SimWorld {
         self.quest_event(target, crate::objectives::Event::Died, now_ms);
         // A death wears the worn items (durability loss, [`super::repair`]); a player killer
         // makes it a PvP death.
-        let by_player =
-            spawn_index(attacker).is_none() && self.player_by_number(attacker).is_some();
+        let by_player = killer.is_some_and(|killer| killer.player.is_some());
         self.wear_at_death(entity, by_player);
         // A player's kill of a player counts for the killer's quests as game event
         // `PlayerKill` (Inferred: the only use of that id in the game data is the event of
         // `C10A_Q6_KillPlayers`, "Kill Players in the Citadel", no row of `GameEventData` has
         // it, and no retail capture of that quest exists).
         if by_player {
-            self.quest_event(
+            self.quest_event_anywhere(
                 attacker,
                 crate::objectives::Event::GameEvent(PLAYER_KILL_EVENT),
                 now_ms,
@@ -3243,11 +3513,78 @@ impl SimWorld {
         if let Some(departure) = self.departure(entity) {
             self.deaths.push(departure);
         }
-        self.send_reliable(
-            connection,
-            &ServerMessage::DeathRecap(DeathRecapMsg::of(target)),
-        );
+        let recap = self.death_recap((entity, target), (killer, effect));
+        self.send_reliable(connection, &ServerMessage::DeathRecap(recap));
         self.arena_death(target, attacker);
+    }
+
+    /// The death recap of player `target` (`entity`), who died by `killer`, of the damage of
+    /// `effect`. Observed (retail, 299 recaps): a mob gives its text tag only; no killer gives no
+    /// name; a player (8 recaps) gives its name, character, icon, company, `PvP_XP` rank and the
+    /// weapon in its hand, and its client then asks for the player (4150 and 6676, both answered
+    /// here). The time it lived is in whole seconds; its best time is never less. Not known here:
+    /// the best time of the lives before, so this life's goes out.
+    fn death_recap(
+        &self,
+        (entity, target): (Entity, u64),
+        (killer, effect): (Option<Killer>, Option<u32>),
+    ) -> DeathRecapMsg {
+        let since = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.lives_since_ms);
+        let lived_ms = since.map_or(0, |since| self.server_ms.saturating_sub(since));
+        // Days in seconds: f32 holds them.
+        let lived_s = (lived_ms / MS_PER_SECOND) as f32;
+        let recap = DeathRecapMsg {
+            seconds_since_revive: lived_s,
+            best_survival_seconds: lived_s,
+            killing_effect: effect.unwrap_or_default(),
+            ..DeathRecapMsg::of(target)
+        };
+        let Some(killer) = killer else {
+            return recap;
+        };
+        let Some(player) = killer.player else {
+            return DeathRecapMsg {
+                killer_name: self.mob_name(killer.number),
+                ..recap
+            };
+        };
+        let company = player.facts.company.and_then(|id| self.company_look(id));
+        let (guild_name, guild_crest) = company
+            .map_or((recap.guild_name, recap.guild_crest), |look| {
+                (look.name, look.crest)
+            });
+        DeathRecapMsg {
+            killer_name: player.name.as_str().into(),
+            // the client shows the player's screen only with a character
+            by_player: player.character.is_some(),
+            killer_character: player
+                .character
+                .map(|character| character.hyphenated().to_string().into_bytes())
+                .unwrap_or_default(),
+            guild_name,
+            guild_crest,
+            icon: player.icon,
+            killer_pvp_rank: u32::from(player.facts.pvp_rank),
+            // Inferred: the one in the hand when the hit or the tick came. The retail recaps of a
+            // player do not tell it apart from the one that gave the effect.
+            weapon: player
+                .facts
+                .weapon
+                .map_or(recap.weapon, |weapon| killing_descriptor(&weapon)),
+            ..recap
+        }
+    }
+
+    /// The text tag of mob `number` in a death recap; empty for anything without one.
+    fn mob_name(&self, number: u64) -> Vec<u8> {
+        let name = self.mobs.vitals_of(number).and_then(|vitals| {
+            let category = self.mobs.category_of(number);
+            self.content.kill_types.name_of(vitals, category)
+        });
+        name.unwrap_or_default().into()
     }
 
     /// Where `attacker` stands: a mob or a player, here or as a ghost; the origin when it is
@@ -3597,6 +3934,41 @@ impl SimWorld {
         (share_of(through, dealt), parts)
     }
 
+    /// how the damage over time `tick` of a mob's effect lands on player `number` (`entity`);
+    /// `None` for one without a damage type and for one of no mob. Observed (retail 3601): the
+    /// armor takes its share when a hit gave the effect (scorpion, slinger, naga; 6,237 of 6,339
+    /// typed ticks lost a share), none when no hit did (`AI_Poison_55` of an earth wolf, the
+    /// sandworm's storm). the player's resistances count for both (0.85, 1.15 and 6.0 on ticks
+    /// without armor), and a tick without a type takes neither (2,155 of 2,260 whole, 105 at 0.9 by
+    /// something else: Unknown)
+    pub(super) fn tick_landing(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        tick: &VitalsTick,
+    ) -> Option<TickLanding> {
+        let tag = tick
+            .damage_type
+            .filter(|_| spawn_index(tick.source).is_some())?;
+        let style = MobHitStyle::of_typed_tick(tag, tick.armor.unwrap_or(DamageCategory::True));
+        let worn = self.worn_armor_shares(number, tick.source);
+        let armor = self.rent_armor_shares(Some(entity), worn);
+        let (through, parts) = self.landed_parts(entity, number, tick.source, &style);
+        Some(TickLanding {
+            style,
+            dealt: 1.0 - armor.against(style.category),
+            through,
+            scale: parts.first()?.kept as f32,
+        })
+    }
+
+    /// the hit of mob `mob` without a row's factor and before armor: what the effects it gives take
+    /// their share of. `None` for one that is no mob here
+    pub(super) fn mob_plain_hit(&self, mob: u64) -> Option<f64> {
+        let state = self.mobs.get(mob)?;
+        Some(f64::from(mob_hit(&state.attack, NO_ARMOR_SHARE).amount))
+    }
+
     /// the share that the ward gems player `entity` wears take off a hit of damage type `tag`
     /// (elements on retail hits; slash, thrust and strike Inferred: same table and columns).
     /// a perk with `OnlyInOpenWorld` takes nothing off in an instance
@@ -3735,7 +4107,13 @@ impl SimWorld {
         defender: Option<Entity>,
     ) -> MobHitStyle {
         let data = &self.combat.data;
-        let plain = MobHitStyle::PLAIN;
+        let plain = MobHitStyle {
+            spares_downed: intent
+                .strike
+                .as_ref()
+                .is_none_or(|strike| strike.spares_downed),
+            ..MobHitStyle::PLAIN
+        };
         // The mob's empower buffs raise what a block takes (`StaminaDamageModifier`).
         // A multiple near 1.
         let empower = self.mob_effects.get(&intent.mob).map_or(1.0, |effects| {
@@ -3779,6 +4157,7 @@ impl SimWorld {
                 row: Some(RowKey::of(&row.table, &row.damage_id)),
                 ranged: row.ranged,
                 blockable: row.blockable,
+                spares_downed: plain.spares_downed,
                 category: row.category,
                 power_level: row.power_level,
                 hit_stun: row.hit_stun,
@@ -3788,6 +4167,7 @@ impl SimWorld {
                 breakout: row.stun_breakout as f32,
                 forced: row.forced,
                 beam: strike.beam_block.is_some(),
+                effect: None,
             };
         }
         let mob = intent.mob;
@@ -3819,6 +4199,7 @@ impl SimWorld {
             row: Some(RowKey::of(&row.table, &row.damage_id)),
             ranged: row.ranged,
             blockable: row.blockable,
+            spares_downed: plain.spares_downed,
             category: row.category,
             power_level: row.power_level,
             hit_stun: row.hit_stun,
@@ -3828,6 +4209,7 @@ impl SimWorld {
             breakout: row.stun_breakout as f32,
             forced: row.forced,
             beam: false,
+            effect: None,
         }
     }
 
@@ -3978,36 +4360,7 @@ impl SimWorld {
         if !vitals.spawned {
             return None;
         }
-        // The `Invulnerability` clips of its running fragments: the dodge rolls, Rapier
-        // Evasion, Entombed, death's door and the rise from it ([`Player::action_shields`]).
-        // A clip with `ShowImmuneOnHit` (the dodges, Evasion, the rise) shows the player its
-        // Immune text, naming the attacker (Observed, 1,267 retail ledgers: 1924 on the own
-        // damage receiver with another player at 16 in 382 calls, a mob in 306; never on
-        // another player's).
-        let shields = self
-            .world
-            .get::<Player>(entity)
-            .map(|player| (player.action_shields, player.connection.clone()));
-        if let Some((shields, connection)) = shields.filter(|(shields, _)| shields.any()) {
-            tracing::debug!(attacker, target, "hit on a player missed: invulnerable");
-            if shields.shown > 0 {
-                self.send_reliable(
-                    connection,
-                    &ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
-                        header: FacetHeader::of(
-                            nw_messages::facet::component::DAMAGE_RECEIVER,
-                            target,
-                        ),
-                        attacker: facet_entity(attacker),
-                    }),
-                );
-            }
-            self.run_passives(
-                (entity, attacker),
-                &[Trigger::HitTakenWhileInvulnerable],
-                (row, 0),
-                now_ms,
-            );
+        if self.shield_takes_hit(entity, (target, attacker), row, now_ms) {
             return None;
         }
         let tutorial = self.is_tutorial();
@@ -4144,14 +4497,22 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         let entity = self.player_by_number(target)?;
+        if self.passes_mob_hit(entity, blow.spares_downed, now_ms) {
+            return None;
+        }
         // the mob's sim does not know the player's level, but this one has the mob's ghost
         let blow = Blow {
             stamina: blow.stamina * self.level_block_scale(self.mob_level(attacker), entity),
             ..blow
         };
         let (amount, guard) =
-            self.defend(entity, (target, attacker), (amount, None), blow, now_ms)?;
-        let outcome = self.apply_hit(target, attacker, amount, 0, now_ms);
+            self.defend(entity, (target, attacker), (amount, blow.row), blow, now_ms)?;
+        let style = MobHitStyle {
+            row: blow.row,
+            spares_downed: blow.spares_downed,
+            ..MobHitStyle::PLAIN
+        };
+        let outcome = self.apply_hit_with(target, attacker, amount, 0, now_ms, Some(&style));
         self.shake(entity, attacker, (blow, guard), outcome.as_ref(), now_ms);
         if outcome.is_some() {
             self.run_passives(
@@ -4488,6 +4849,15 @@ impl SimWorld {
         );
     }
 
+    /// whether a mob's hit does nothing to player `entity` for its life ([`Vitals::passes_hit`]):
+    /// it fires no passive and takes no block then
+    fn passes_mob_hit(&self, entity: Entity, spares_downed: bool, now_ms: u64) -> bool {
+        let delay_ms = self.content.deaths_door.delay_ms;
+        self.world
+            .get::<Vitals>(entity)
+            .is_some_and(|vitals| vitals.passes_hit(spares_downed, delay_ms, now_ms))
+    }
+
     /// Lands a mob's hit of `amount` in `style` on the player `target`: on a player of this sim
     /// it takes the block and dodge ([`SimWorld::defend`]) and its row's status effects; a hit
     /// on a player ghost goes to its sim.
@@ -4500,6 +4870,9 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<AttackOutcome> {
         if let Some(entity) = self.player_by_number(target) {
+            if self.passes_mob_hit(entity, style.spares_downed, now_ms) {
+                return None;
+            }
             // the player's passives that a hit taken fires lower it, in one sum with the buff
             // that `amount` holds already. Observed (retail 3601): 90 hits fit only the sum
             // 1 + 0.25 - 0.2, 11 only the product
@@ -4535,7 +4908,7 @@ impl SimWorld {
         }
         let (owner, ghost) = self.ghost(target)?;
         let owner = owner.clone();
-        ghost.mob.is_none().then(|| {
+        (ghost.mob.is_none() && ghost.life() != Life::Dead).then(|| {
             AttackOutcome::Remote(self.remote_hit(
                 owner,
                 (target, mob),
@@ -4571,7 +4944,9 @@ pub(super) mod tests {
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
     use nw_content::starter::EquipSlot;
+    use nw_content::status_effects::{EffectSourceRow, StatusEffectRules, StatusEffectSource};
     use nw_messages::client_input::INPUT_FRAME_S;
+    use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
     use nw_messages::{
         BodyCodec, CombatEffectMsg, DamageDealtMsg, DeathRecapMsg, FacetHeader, RAW_ID_LEN,
         ServerMessage, SpreadHit,
@@ -5066,6 +5441,7 @@ pub(super) mod tests {
             block_raise_milli: 0,
             ranged: false,
             unblockable: false,
+            spares_downed: false,
             power_level: 0,
             hit_stun: 0,
             stagger_milli: Hit::milli_of(stagger),
@@ -5344,8 +5720,8 @@ pub(super) mod tests {
             vec![
                 ServerMessage::DamageDealt(DamageDealtMsg::absorbed(1, mob)),
                 ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
-                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, mob,),
-                    attacker: nw_messages::facet_entity(1),
+                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, 1),
+                    target: nw_messages::facet_entity(mob),
                 }),
             ]
         );
@@ -6111,6 +6487,7 @@ pub(super) mod tests {
                 slice_life_ms: None,
                 pulses: Vec::new(),
                 structures: false,
+                spares_downed: false,
                 rain: None,
                 touch: None,
                 thrown: None,
@@ -6265,37 +6642,143 @@ pub(super) mod tests {
         assert!((with - plain - back).abs() < 1e-3, "{plain} then {with}");
     }
 
-    /// Retail (1,267 ledgers): 1924 on the own damage receiver naming the attacker, 382 times
-    /// for a player's hit and 306 for a mob's, never on another player's. A hit in a clip that
-    /// shows it (`ShowImmuneOnHit`: the dodge) sends the immune player its Immune text and
-    /// the attacker nothing; a clip without it (death's door) sends none. Ours sent none.
+    /// the invulnerable clip of a running action of player `number`
+    fn shield_player(world: &mut SimWorld, number: u64, shields: Shields) {
+        let entity = world.player_by_number(number).expect("player");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.action_shields = shields;
+    }
+
+    /// the immune text that player `attacker` gets for `target`
+    fn immune_text(attacker: u64, target: u64) -> ServerMessage {
+        ServerMessage::CombatEffect(CombatEffectMsg::DisplayImmuneText {
+            header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, attacker),
+            target: nw_messages::facet_entity(target),
+        })
+    }
+
+    /// retail (739 of 1924): the text goes to the attacker, under the header of its 2071, and names
+    /// the player that dodged. a clip without `ShowImmuneOnHit` (death's door) shows none
     #[test]
-    fn a_hit_in_a_shown_invulnerable_clip_shows_the_player_its_immune_text() {
-        let immune_texts = |shields: nw_messages::Shields| {
+    fn a_hit_in_a_dodge_shows_the_attacker_its_immune_text() {
+        const DODGER: u64 = 2;
+        let texts = |shields: Shields| {
             let mut world = fight();
-            let entity = world.player_by_number(1).expect("player");
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .expect("player")
-                .action_shields = shields;
+            join(&mut world, DODGER, MOB_X + 3.0);
+            flag(&mut world, 1);
+            flag(&mut world, DODGER);
+            shield_player(&mut world, DODGER, shields);
             world.take_messages();
             assert_eq!(
-                world.defend(entity, (1, mob()), (SWORD_HIT, None), blow(0.0, false), NOW),
-                None
+                world.attack(&connection(1), DODGER, LIGHT, NOW),
+                Ok(AttackOutcome::Missed)
             );
-            messages_to(&world.take_messages(), 1)
+            let sent = world.take_messages();
+            [1, DODGER].map(|number| messages_to(&sent, number))
         };
         assert_eq!(
-            immune_texts(nw_messages::Shields::one(true)),
-            [ServerMessage::CombatEffect(
-                CombatEffectMsg::DisplayImmuneText {
-                    header: FacetHeader::of(nw_messages::facet::component::DAMAGE_RECEIVER, 1),
-                    attacker: nw_messages::facet_entity(mob()),
-                }
-            )]
+            texts(Shields::one(true)),
+            [vec![immune_text(1, DODGER)], Vec::new()]
         );
-        assert!(immune_texts(nw_messages::Shields::one(false)).is_empty());
+        assert_eq!(texts(Shields::one(false)), [Vec::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn a_mob_s_hit_in_a_dodge_shows_no_text() {
+        let mut world = fight();
+        shield_player(&mut world, 1, Shields::one(true));
+        world.take_messages();
+        let entity = world.player_by_number(1).expect("player");
+        assert_eq!(
+            world.defend(entity, (1, mob()), (SWORD_HIT, None), blow(0.0, false), NOW),
+            None
+        );
+        assert!(world.take_messages().is_empty());
+    }
+
+    /// [`fight`] with [`BREATH_ROW`] of the test mob's table, which ignores shields
+    fn breath_fight() -> SimWorld {
+        let mut source = crate::combat::test_support::test_source();
+        source.attacks.push(AttackRow {
+            damage_id: BREATH_ROW.to_owned(),
+            table: test_strike().table,
+            ignores_shields: true,
+            ..source.attacks[0].clone()
+        });
+        let mut world = fight();
+        world.combat = committed().combat_settings(
+            Arc::new(test_data_of(source)),
+            Arc::from([]),
+            crate::combat::tests::test_mob_ai(),
+            crate::combat::test_support::test_scripts(),
+        );
+        world
+    }
+
+    /// a row with `IgnoreInvulnerable`
+    const BREATH_ROW: &str = "Test_Breath";
+
+    /// retail (3601): of 58,638 direct hits 14 came in a dodge, of a broodmother, a seraph, a torso
+    /// boss and others whose rows have `IgnoreInvulnerable`
+    #[test]
+    fn a_hit_that_ignores_shields_lands_in_a_dodge() {
+        let mut world = breath_fight();
+        shield_player(&mut world, 1, Shields::one(true));
+        let entity = world.player_by_number(1).expect("player");
+        let table = test_strike().table;
+        let mut lands = |row: &str| {
+            let row = Some(RowKey::of(&table, row));
+            world.defend(entity, (1, mob()), (SWORD_HIT, row), blow(0.0, false), NOW)
+        };
+        assert_eq!(lands(&test_strike().row), None);
+        assert_eq!(lands(BREATH_ROW), Some((SWORD_HIT, None)));
+    }
+
+    /// Isabella's `Kill_Self` has `IgnoreInvulnerable`
+    #[test]
+    fn a_hit_that_ignores_shields_lands_on_an_immune_mob() {
+        let mut world = breath_fight();
+        let full = mob_health(&mut world);
+        let immune = crate::mobs::Invulnerable {
+            display_immune: true,
+        };
+        world.mobs.set_invulnerable(mob(), Some(immune));
+        let table = test_strike().table;
+        assert!(
+            world
+                .mob_self_hit(mob(), (&table, BREATH_ROW), NOW)
+                .is_some()
+        );
+        assert!(mob_health(&mut world).current() < full.current());
+    }
+
+    /// retail: 297 of the 739 texts name a mob, each without a 2071
+    #[test]
+    fn a_hit_on_an_immune_mob_shows_the_text_when_the_mob_is_to_show_it() {
+        let mut world = fight();
+        let immune = crate::mobs::Invulnerable {
+            display_immune: true,
+        };
+        world.mobs.set_invulnerable(mob(), Some(immune));
+        world.take_messages();
+        let refused = world.attack(&connection(1), mob(), LIGHT, NOW);
+        assert_eq!(refused, Err(AttackRefusal::Invulnerable));
+        assert_eq!(
+            messages_to(&world.take_messages(), 1),
+            [immune_text(1, mob())]
+        );
+    }
+
+    #[test]
+    fn a_siege_area_misses_a_player_in_a_dodge() {
+        const HEALTH: f64 = 100.0;
+        let mut world = fight();
+        let style = MobHitStyle::of_area(&crate::combat::test_support::test_source().attacks[0]);
+        shield_player(&mut world, 1, Shields::one(true));
+        let hit = |world: &mut SimWorld| world.area_hit(1, mob(), HEALTH, Some(&style), NOW);
+        assert_eq!(hit(&mut world), None);
+        shield_player(&mut world, 1, Shields::NONE);
+        assert!(hit(&mut world).is_some());
     }
 
     /// `AbilityData.OnContributedKill` (`Foc_Bonus_250_1`): another player's kill of a mob
@@ -6449,7 +6932,7 @@ pub(super) mod tests {
                 })
                 .to_vec(),
             damage_types: Vec::new(),
-            hit_effects: Vec::new(),
+            ..StatusEffectSource::default()
         });
         world.content = Arc::new(content);
         let rows: [nw_content::generated::AbilityData; 2] = [
@@ -6532,7 +7015,7 @@ pub(super) mod tests {
                     },
                 ],
                 damage_types: Vec::new(),
-                hit_effects: Vec::new(),
+                ..StatusEffectSource::default()
             });
             let row: nw_content::generated::AbilityData =
                 serde_json::from_value(serde_json::json!({
@@ -6641,7 +7124,7 @@ pub(super) mod tests {
                     })
                     .to_vec(),
                 damage_types: Vec::new(),
-                hit_effects: Vec::new(),
+                ..StatusEffectSource::default()
             });
             world.content = Arc::new(content);
             holding(
@@ -6939,6 +7422,7 @@ pub(super) mod tests {
             stamina_raise: 0.0,
             ranged,
             blockable: true,
+            spares_downed: false,
             power_level: 0,
             hit_stun: 0,
             stagger: 0.0,
@@ -7284,6 +7768,132 @@ pub(super) mod tests {
         );
     }
 
+    /// A tick of `health` on player 1 from the mob, of type [`FIRE`], that `armor` takes off.
+    fn fire_tick(health: f64, armor: Option<DamageCategory>) -> VitalsTick {
+        VitalsTick {
+            effect: 0,
+            source: mob(),
+            health: -health,
+            stamina: 0.0,
+            damage_type: Some(FIRE),
+            armor,
+            cast: None,
+        }
+    }
+
+    /// retail 3601: 75 poisons went on after their mob died or left, with the same armor share
+    #[test]
+    fn a_tick_lands_the_same_after_its_mob_left() {
+        const RAW: f64 = 100.0;
+        let (mut world, entity) = armored_fight();
+        let giver = world
+            .mobs
+            .spawn_gm(test_spawn(MOB_X), None, None)
+            .expect("a GM mob");
+        let tick = VitalsTick {
+            source: giver,
+            ..fire_tick(RAW, Some(DamageCategory::Elemental))
+        };
+        let here = tick_lands(&mut world, entity, tick);
+        assert!(here.1 < 1.0, "armor counts: {here:?}");
+        assert!(world.mobs.remove_gm(giver));
+        assert_eq!(tick_lands(&mut world, entity, tick), here);
+    }
+
+    /// the tick that takes the last health loses its armor share too
+    #[test]
+    fn armor_counts_on_the_tick_that_kills() {
+        const RAW: f64 = 100.0;
+        let tick = fire_tick(RAW, Some(DamageCategory::Elemental));
+        let (mut world, entity) = armored_fight();
+        let (through, share) = tick_lands(&mut world, entity, tick);
+        assert!(f64::from(through) < RAW);
+        for (spare, stands) in [(1, true), (0, false)] {
+            let (mut world, entity) = armored_fight();
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            let health = vitals.health.current();
+            vitals.health.take(health - through - spare);
+            assert_eq!(tick_lands(&mut world, entity, tick), (through, share));
+            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+            assert_eq!(vitals.health.current() > 0, stands, "{spare} to spare");
+        }
+    }
+
+    /// `tick` runs on player 1: the health it took, and the scale of its number.
+    fn tick_lands(world: &mut SimWorld, entity: Entity, tick: VitalsTick) -> (u32, f64) {
+        let health = |world: &SimWorld| {
+            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+            vitals.health.current()
+        };
+        let before = health(world);
+        world.take_messages();
+        world.player_vitals_tick(entity, 1, tick, NOW);
+        let scale = messages_to(&world.take_messages(), 1)
+            .into_iter()
+            .find_map(|message| match message {
+                ServerMessage::OnDamage(damage) => Some(f64::from(damage.items[0].scale)),
+                _ => None,
+            })
+            .expect("a number");
+        (before - health(world), scale)
+    }
+
+    /// retail 3601: armor takes its share of a tick that a hit gave, by its category, and none of
+    /// one without a hit or without a type
+    #[test]
+    fn armor_takes_its_share_of_a_tick_that_a_hit_gave() {
+        const RAW: f64 = 100.0;
+        let (mut world, entity) = armored_fight();
+        let mut kept = |category| 1.0 - world.worn_armor_share(1, mob(), category);
+        let [physical, elemental] =
+            [DamageCategory::Physical, DamageCategory::Elemental].map(&mut kept);
+        assert!(physical < elemental && elemental < 1.0);
+        let typeless = VitalsTick {
+            damage_type: None,
+            ..fire_tick(RAW, Some(DamageCategory::Physical))
+        };
+        for (tick, expected) in [
+            (fire_tick(RAW, Some(DamageCategory::Physical)), physical),
+            (fire_tick(RAW, Some(DamageCategory::Elemental)), elemental),
+            (fire_tick(RAW, None), 1.0),
+            (typeless, 1.0),
+        ] {
+            let (lost, scale) = tick_lands(&mut world, entity, tick);
+            assert_eq!(lost, (RAW * expected).round() as u32, "{tick:?}");
+            assert!((scale - expected).abs() < 1e-6, "{scale} of {tick:?}");
+        }
+    }
+
+    /// retail 3601: ticks without armor have the scales 0.85 and 1.15 of the player's effects. The
+    /// tick that kills takes the share one time, as each other does
+    #[test]
+    fn a_resistance_counts_one_time_on_a_tick_also_on_the_last() {
+        const HALF: &str = "Test_Half_Fire";
+        const RAW: f64 = 100.0;
+        let mut world = fight();
+        let entity = world.by_connection[&connection(1)];
+        let rules = StatusEffectRules::build(StatusEffectSource {
+            effects: vec![EffectSourceRow {
+                status_id: HALF.to_owned(),
+                absorption: vec![("Fire".to_owned(), 0.5)],
+                ..EffectSourceRow::default()
+            }],
+            damage_types: vec![("Fire".to_owned(), FIRE, DamageCategory::Elemental)],
+            ..StatusEffectSource::default()
+        });
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        assert!(player.status_effects.add_by_id(&rules, HALF, 1.0, 1, NOW));
+        Arc::make_mut(&mut world.content).status_effects = rules;
+        assert_eq!(
+            tick_lands(&mut world, entity, fire_tick(RAW, None)),
+            (50, 0.5)
+        );
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        let left = vitals.health.current();
+        vitals.health.take(left - 40);
+        assert_eq!(tick_lands(&mut world, entity, fire_tick(RAW, None)).0, 40);
+    }
+
     #[test]
     fn a_paced_swing_lands_after_its_hit_delay() {
         const DELAY_MS: u64 = 456;
@@ -7368,7 +7978,70 @@ pub(super) mod tests {
             hit: None,
             base_damage: None,
             beam_block: None,
+            spares_downed: true,
         }
+    }
+
+    /// puts player `number` at death's door since `since_ms`, with a delay of `delay_ms`
+    pub(in crate::world) fn put_at_door(
+        world: &mut SimWorld,
+        number: u64,
+        (since_ms, delay_ms): (u64, u64),
+    ) {
+        const DOOR_MS: u64 = 120_000;
+        Arc::make_mut(&mut world.content).deaths_door =
+            nw_content::deaths_door::DeathsDoorRules::new((DOOR_MS, delay_ms), &[], None);
+        let entity = world.player_by_number(number).expect("player");
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        vitals.health = Health::at(0, vitals.health.max());
+        vitals.deaths_door_since_ms = Some(since_ms);
+    }
+
+    /// retail: ordinary moves reached a downed player 72 times past the delay and ended none, his
+    /// attacker's finisher ended 27
+    #[test]
+    fn only_a_finisher_ends_a_downed_player() {
+        const DELAY_MS: u64 = 1_000;
+        let hits = |spares_downed: bool, after_ms: u64| {
+            let mut world = fight();
+            put_at_door(&mut world, 1, (NOW, DELAY_MS));
+            let swing = MobAttackIntent {
+                mob: mob(),
+                target: 1,
+                target_at: Position {
+                    x: MOB_X + 2.0,
+                    y: 10.0,
+                    z: 50.0,
+                },
+                mob_move: None,
+                strike: Some(crate::mob_ai::Strike {
+                    spares_downed,
+                    ..test_strike()
+                }),
+            };
+            world.mob_hits(vec![(swing, None)], NOW + after_ms)
+        };
+        assert!(hits(true, DELAY_MS).is_empty());
+        assert!(hits(false, DELAY_MS - 1).is_empty(), "in the delay");
+        assert_eq!(hits(false, DELAY_MS), [AttackOutcome::Killed { target: 1 }]);
+    }
+
+    /// a hit from another sim says whether it ends a downed player
+    #[test]
+    fn a_finisher_of_another_sim_ends_a_downed_player() {
+        let hit = |spares_downed: bool| {
+            let mut world = border();
+            put_at_door(&mut world, 1, (NOW, 0));
+            let blow = Blow {
+                spares_downed,
+                ..blow(0.0, false)
+            };
+            let sent = world.remote_hit(sim_b(), (1, mob()), (1, 0), RemoteBlow::Mob(blow));
+            assert_eq!(sent.hit.spares_downed, spares_downed);
+            world.remote_mob_hit(1, mob(), 1, blow, NOW)
+        };
+        assert_eq!(hit(true), None);
+        assert_eq!(hit(false), Some(AttackOutcome::Killed { target: 1 }));
     }
 
     #[test]
@@ -7867,6 +8540,7 @@ pub(super) mod tests {
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
                 forced: false,
+                ignores_shields: false,
                 impact: nw_content::combat::ImpactRow::default(),
             });
         }
@@ -9158,6 +9832,136 @@ pub(super) mod tests {
         assert!(matches!(messages[0], ServerMessage::OnDamage(_)));
     }
 
+    /// Retail (8 recaps of a player's kill): its character, icon, company, PvP rank and the weapon
+    /// in its hand at the hit, also when it has another one at the death.
+    #[test]
+    fn the_recap_of_a_player_s_kill_shows_the_killer() {
+        use crate::world::company_looks::tests::{join_company, listing};
+        use crate::world::game_event_log::PVP_XP;
+        use nw_content::deaths_door::DeathsDoorRules;
+        use nw_content::progression::{Progression, ProgressionSource};
+        use nw_messages::LOOK_CHOICES;
+        const KILLER: u64 = 2;
+        const COMPANY: Uuid = Uuid::from_u128(0xc0_ffee);
+        const COMPANY_NAME: &str = "Test Company";
+        const RANK_XP: i64 = 100;
+        const RANK: u16 = 2;
+        const DOOR_MS: u64 = 120_000;
+        const LOOK: PlayerLook = PlayerLook::of_choices([3; LOOK_CHOICES]);
+        let mut world = fight();
+        join(&mut world, KILLER, MOB_X + 3.0);
+        let pvp = ProgressionSource {
+            id: PVP_XP.to_owned(),
+            max_level: 0,
+            auto_rank_up: false,
+            ranks: vec![(0, RANK_XP)],
+        };
+        let progression = Progression::default().with_progressions([pvp]);
+        let content = Arc::make_mut(&mut world.content);
+        content.progression = progression.clone();
+        content.deaths_door = DeathsDoorRules::new((DOOR_MS, 0), &[], None);
+        let killer = world.player_by_number(KILLER).expect("killer");
+        join_company(&mut world, killer, COMPANY);
+        let mut player = world.world.get_mut::<Player>(killer).expect("killer");
+        let gear = gear::tests::gear_with_staff();
+        let weapon = killing_descriptor(&gear.killing_weapon().expect("a weapon"));
+        player.gear = Some(gear);
+        player.look = Some(LOOK);
+        let pvp = progression.categorical(PVP_XP).expect("the PvP points");
+        player.masteries.set_pvp_rank(pvp, RANK);
+        let (name, character) = (player.name.clone(), player.character);
+
+        assert_eq!(world.take_company_reads(), [COMPANY], "before any hit");
+        world.companies_read(&[listing(COMPANY, COMPANY_NAME)]);
+        world.apply_hit(1, KILLER, LETHAL, 0, NOW);
+        let dead = world.player_by_number(1).expect("player");
+        assert!(world.world.get::<Vitals>(dead).expect("vitals").downed());
+        let mut player = world.world.get_mut::<Player>(killer).expect("killer");
+        player.gear = None;
+        world.take_messages();
+        assert!(world.give_up_deaths_door(dead, 1, NOW + 1));
+
+        let look = world.company_look(*COMPANY.as_bytes()).expect("read");
+        let recap = DeathRecapMsg {
+            killer_name: name.into_bytes(),
+            killer_character: character.hyphenated().to_string().into_bytes(),
+            guild_name: COMPANY_NAME.into(),
+            guild_crest: look.crest,
+            icon: PlayerIconData::of(&LOOK),
+            by_player: true,
+            killer_pvp_rank: u32::from(RANK),
+            weapon,
+            ..DeathRecapMsg::of(1)
+        };
+        let messages = messages_to(&world.take_messages(), 1);
+        assert_eq!(messages.last(), Some(&ServerMessage::DeathRecap(recap)));
+    }
+
+    /// A player whose body is gone still is the killer when its damage over time kills: the recap
+    /// has its name, its character and its weapon. After a while it is forgotten.
+    #[test]
+    fn the_damage_over_time_of_a_player_who_left_is_its_kill() {
+        const KILLER: u64 = 2;
+        for (since_ms, known) in [(0, true), (GONE_KILLER_MS, false)] {
+            let mut world = fight();
+            for (number, x) in [(KILLER, 3.0), (3, 4.0)] {
+                join(&mut world, number, MOB_X + x);
+            }
+            let killer = world.player_by_number(KILLER).expect("killer");
+            let mut player = world.world.get_mut::<Player>(killer).expect("killer");
+            let gear = gear::tests::gear_with_staff();
+            let weapon = killing_descriptor(&gear.killing_weapon().expect("a weapon"));
+            player.gear = Some(gear);
+            let (name, character) = (player.name.clone(), player.character);
+            world.despawn_player(killer);
+            world.last_now_ms += since_ms;
+            // the next one that leaves takes the old ones out
+            let next = world.player_by_number(3).expect("the next one");
+            world.despawn_player(next);
+            world.take_messages();
+
+            let entity = world.player_by_number(1).expect("player");
+            let tick = VitalsTick {
+                source: KILLER,
+                ..fire_tick(f64::from(LETHAL), None)
+            };
+            world.player_vitals_tick(entity, 1, tick, NOW);
+            let messages = messages_to(&world.take_messages(), 1);
+            let Some(ServerMessage::DeathRecap(recap)) = messages.last() else {
+                panic!("no recap: {messages:?}");
+            };
+            assert_eq!(recap.by_player, known);
+            if known {
+                assert_eq!(recap.killer_name, name.as_bytes());
+                assert_eq!(recap.killer_character, character.to_string().as_bytes());
+                assert_eq!(recap.weapon, weapon);
+            }
+        }
+    }
+
+    /// Retail: whole seconds since the last respawn; a revive at death's door does not start them
+    /// again (56 of 56).
+    #[test]
+    fn the_recap_counts_the_life_from_the_respawn_not_from_a_revive() {
+        const LIVED_S: u16 = 90;
+        const PART_MS: u64 = 700;
+        let mut world = dead_fight();
+        let respawned_ms = NOW + MIN_RESPAWN_MS;
+        world.set_server_time(respawned_ms, SERVER_TIME);
+        world
+            .request_respawn(&connection(1), None, respawned_ms)
+            .expect("respawn");
+        let entity = world.player_by_number(1).expect("player");
+        let lived_ms = u64::from(LIVED_S) * MS_PER_SECOND + PART_MS;
+        world.set_server_time(respawned_ms + lived_ms, SERVER_TIME + lived_ms);
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        vitals.open_deaths_door(None, respawned_ms + PART_MS);
+        vitals.rise();
+        let recap = world.death_recap((entity, 1), (None, None));
+        assert_eq!(recap.seconds_since_revive, f32::from(LIVED_S));
+        assert!(recap.best_survival_seconds >= recap.seconds_since_revive);
+    }
+
     /// A fight whose player died at `NOW`.
     fn dead_fight() -> SimWorld {
         let mut world = fight();
@@ -10091,7 +10895,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_dead_player_is_forgotten_by_mobs() {
+    fn a_mob_keeps_its_dead_target_until_the_player_lives_again() {
         let mut world = fight();
         world
             .attack(&connection(1), mob(), LIGHT, NOW)
@@ -10100,8 +10904,53 @@ pub(super) mod tests {
         assert_eq!(world.mobs.target(mob()), Some(1), "its attacker");
         world.apply_hit(1, mob(), LETHAL, 0, NOW + TICK_MS);
         tick(&mut world, NOW + 2 * TICK_MS);
+        assert_eq!(world.mobs.target(mob()), Some(1), "there is nobody else");
+        assert_eq!(
+            world.apply_hit(1, mob(), LETHAL, 0, NOW + 2 * TICK_MS),
+            None
+        );
+        let back = NOW + TICK_MS + MIN_RESPAWN_MS;
+        world
+            .request_respawn(&connection(1), None, back)
+            .expect("respawn");
         assert_eq!(world.mobs.target(mob()), None);
-        assert_eq!(world.mobs.state(mob()), Some(MobState::Idle));
+    }
+
+    #[test]
+    fn a_mob_lets_a_dead_player_go_who_never_comes_back() {
+        const FAR_M: f32 = CELL_M / 4.0;
+        let died_ms = NOW + TICK_MS;
+        let fallen = || {
+            let mut world = fight();
+            world
+                .attack(&connection(1), mob(), LIGHT, NOW)
+                .expect("hit");
+            tick(&mut world, died_ms);
+            world.apply_hit(1, mob(), LETHAL, 0, died_ms);
+            tick(&mut world, died_ms + TICK_MS);
+            assert_eq!(world.mobs.target(mob()), Some(1), "there is nobody else");
+            world
+        };
+
+        let mut moved = fallen();
+        let entity = moved.player_by_number(1).expect("player");
+        let far = Position {
+            x: MOB_X + FAR_M,
+            y: 10.0,
+            z: 50.0,
+        };
+        moved.place_player(entity, far, None, Placement::Stand, died_ms + TICK_MS);
+        tick(&mut moved, died_ms + 2 * TICK_MS);
+        assert_eq!(moved.mobs.target(mob()), None, "moved away");
+
+        let mut left = fallen();
+        left.leave(&connection(1));
+        for step in 0..3 {
+            let now_ms = died_ms + 2 * TICK_MS + crate::world::LINGER_MS + step * TICK_MS;
+            tick(&mut left, now_ms);
+        }
+        assert!(left.player_by_number(1).is_none());
+        assert_eq!(left.mobs.target(mob()), None, "its client is gone");
     }
 
     #[test]
@@ -10133,6 +10982,7 @@ pub(super) mod tests {
             mob: Some(MobGhost {
                 health,
                 max_health: MOB_HEALTH,
+                health_multiplier: PLAIN_STAT_MULTIPLIER,
                 returning,
                 vitals_id: 0,
                 category_id: 0,
@@ -10391,18 +11241,58 @@ pub(super) mod tests {
         assert_eq!(health_of(&mut world, 1).current(), offer.health);
     }
 
+    /// a dead player stays a ghost, so the mob next door keeps it as a mob here does. it gets no
+    /// hit, and the mob lets go once it is gone or lives again
     #[test]
-    fn a_dead_player_is_no_ghost() {
-        let mut world = world_with_spawns(Vec::new());
-        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
-        join(&mut world, 1, BORDER_X - 50.0);
-        assert_eq!(tick(&mut world, NOW).ghosts[0].1.len(), 1);
-        world.apply_hit(1, mob(), LETHAL, 0, NOW);
-        let ghosts = tick(&mut world, NOW + TICK_MS).ghosts;
-        assert!(
-            ghosts.iter().all(|(_, entities)| entities.is_empty()),
-            "{ghosts:?}"
-        );
+    fn a_mob_next_door_keeps_a_dead_ghost_until_it_is_gone_or_lives_again() {
+        /// Many ticks of a mob.
+        const STEPS: u64 = 60;
+        let mut here = world_with_spawns(Vec::new());
+        here.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        join(&mut here, 1, BORDER_X - 1.0);
+        let ghosts_at = |world: &mut SimWorld, now_ms| tick(world, now_ms).ghosts[0].1.clone();
+        let alive = ghosts_at(&mut here, NOW);
+        here.apply_hit(1, mob(), LETHAL, 0, NOW);
+        let dead = ghosts_at(&mut here, NOW + TICK_MS);
+        let life = |ghosts: &[Ghost]| ghosts[0].player.as_ref().map(|player| player.health > 0);
+        assert_eq!((life(&alive), life(&dead)), (Some(true), Some(false)));
+
+        let next_door = || {
+            let mut world = world_with_spawns(vec![test_spawn(BORDER_X - 3.0)]);
+            world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+            world
+        };
+        let owner = sim_b();
+        let step = |world: &mut SimWorld, ghosts: &[Ghost], from: u64| {
+            let mut hits = 0;
+            for now_ms in (from..).step_by(TICK_MS as usize).take(STEPS as usize) {
+                world.set_ghosts(&owner, ghosts.to_vec(), now_ms);
+                hits += tick(world, now_ms).mob_hits.len();
+            }
+            hits
+        };
+        let after = |steps: u64| NOW + steps * STEPS * TICK_MS;
+        let fallen = || {
+            let mut world = next_door();
+            assert!(step(&mut world, &alive, after(0)) > 0, "it fights");
+            assert_eq!(step(&mut world, &dead, after(1)), 0, "no hit on the dead");
+            assert_eq!(world.mobs.target(mob()), Some(1), "nobody else is there");
+            world
+        };
+        let mut world = fallen();
+        step(&mut world, &[], after(2));
+        assert_eq!(world.mobs.target(mob()), None, "gone");
+
+        let mut world = fallen();
+        let far = Ghost {
+            position: Point {
+                x: BORDER_X - 60.0,
+                ..alive[0].position
+            },
+            ..alive[0].clone()
+        };
+        step(&mut world, &[far], after(2));
+        assert_eq!(world.mobs.target(mob()), None, "alive again, far away");
     }
 
     #[test]

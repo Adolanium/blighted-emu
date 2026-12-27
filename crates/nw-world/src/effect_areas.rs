@@ -38,30 +38,57 @@
 //!   delays 0, a 30 m by 25 m `CylinderShapeComponent` beside a `DetectionVolumeComponent` with no
 //!   query shape) that every corrupted breach's setup stage spawns, and the Myrkgard portal's
 //!   own `Darkness_Hazard_Corruption_Minor_L4` entity (`enc_darkness_major_portal_sm_01`:
-//!   `ApplyCurseL4` in a `PolygonPrismShapeComponent` of 17 corners, 13 m high). Only the areas of
-//!   entities that are active as their slice spawns (`IsRuntimeActive`) are kept
-//!   ([`SliceArea::active`]). **Observed** (`Playthrough_Part_18`, the portal at 9766.9,
-//!   9616.5): other players held `ApplyCurseL4` from 1175.7 s, 9 s after the portal's manager
-//!   showed its run; the own player from 1270.6 s, as it came near, to 1427.3 s, 10.2 s after the
-//!   manager's success (1417.1 s).
+//!   `ApplyCurseL4` in a `PolygonPrismShapeComponent` of 17 corners, 13 m high). **Observed**
+//!   (`Playthrough_Part_18`, the portal at 9766.9, 9616.5): other players held `ApplyCurseL4` from
+//!   1175.7 s, 9 s after the portal's manager showed its run; the own player from 1270.6 s, as it
+//!   came near, to 1427.3 s, 10.2 s after the manager's success (1417.1 s).
+//!
+//! - The areas of a level script's own slice ([`EffectAreas::scripts`]) are there while that script
+//!   runs, and it turns them on and off by the name of their entity. **Observed** (compiled
+//!   scripts): `DungeonShatterMtn00` switches its 13 corrupted portals, which are off at the start.
+//!   `TrialBrimstoneSandworm` turns the four lethal plates off as its intro ends
+//!   (`FUN_1461d49d0`) and on for the wrong use of a plate (`FUN_1461d55b0`); retail players stood
+//!   on them for up to 200 s and lived. So they are off until the script turns them on.
+//! - A slice that a spawner spawns has its areas at the spawner's place with its scale, and its
+//!   root's own place does not count. **Observed** (retail): 78 starts of `ApplyCurseL1` and 21 of
+//!   `Env_FireBrazier_DoT` lie in areas that spawners of the levels' slices bring at the start; the
+//!   icy water of the Great Cleave took the player in its volume at the spawner's scale, 0.467.
+//! - A gate's change of state can turn an area of its slice on ([`AreaTurn`]): a conduit of the
+//!   ancient naga leaves `Healthy` and its ground gives `AI_Naga_AncientGuardian_Vuln` for a time.
+//! - An area gives its effects only while its entity and its detection entity are on. **Observed**
+//!   (retail, 8 recordings): 120 of the 128 `Env_SulfurPool_DoT_Weak` areas of the open world are
+//!   off as they load, and players stood in one for 191 samples without the effect; in those that
+//!   are on, all 116 samples have it. A pit (`Dungeon_FallToDeath`) kills whom it holds: in no
+//!   recording did a player live on in one.
 //!
 //! **Inferred**: a detection volume stands where its entity stands in the placed slice, as the
-//! encounter detectors do (without the entity's scale); a detection volume with no query shape
-//! detects with its entity's engine shape component (the darkness hazards hold no other shape);
-//! a polygon prism stands on its entity, its corners in the entity's plane and its height up (the
-//! engine's `PolygonPrismShape`); a slice a stage spawns stands at its spawn location's place in
-//! the placed slice, as the encounter mobs do; an area of a slice that a placed slice spawns in
-//! another way is not read (every other static area found lies in a chunk slice itself).
+//! encounter detectors do (without the entity's scale); a polygon prism stands on its entity, its
+//! corners in the entity's plane and its height up (the engine's `PolygonPrismShape`); a slice a
+//! stage spawns stands at its spawn location's place in the placed slice, as the encounter mobs
+//! do.
+//!
+//! - A creature carries the areas of its own slice while it lives ([`EffectAreas::creatures`]).
+//!   **Observed** (retail): players who stood in the 7.5 m high capsule of a cursed totem held
+//!   `Totem_Player_Defense_Debuff` in 504 of 509 samples, in the ball of a withered, dryad or
+//!   scorpion nest its effect in 217 of 217. Those balls do not grow with their entity (the dryad
+//!   nest: 2 of 165 samples between its 4.5 m and 3.42 times that). An earth wolf gives
+//!   `AI_Poison_55` within 1.7 m. The effect ends 0.02 to 0.52 s after the death of its carrier (46
+//!   of 52), whose body lies on for seconds.
+//! - Retail tells the client nothing of the marks among them, yet they work: the spell of
+//!   `AI_Ice_Torso_Boss_Targeting` came out 157 times in four fights on the bridges that give it,
+//!   and the broodmother's `AI_Hercyne_Broodmother_GunkWatcherAbility` took the gunk off a player
+//!   as the cleansing water came.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nw_content::layout::{ContentLayout, EFFECT_AREAS, write_atomic};
+use nw_content::player_abilities::PulsePath;
 use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_crc32};
-use nw_formats::rigid::Vec3;
+use nw_formats::rigid::{Rigid, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::collision::{Geometry, invert, transform_point};
+use crate::collision::{Affine, Geometry, compose};
 use crate::collision_index::{Bounds, shape_bounds};
 use crate::dungeon_scripts::Detector;
 use crate::level_script::{AREA_STATUS_EFFECT_TYPE, FIELD_DEPTH, SHAPE_HEIGHT_NAME, find};
@@ -121,6 +148,66 @@ pub struct AreaRules {
     pub reapply_ms: u64,
 }
 
+/// Whom of the characters in its volume an area takes (`m_detectedTargetType`, client enum
+/// `DetectedTargetTypes`: `All` 0, `Friendlies` 1, `Enemies` 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AreaTargets {
+    /// everyone
+    #[default]
+    All,
+    /// its owner and the owner's friends
+    Friends,
+    /// the owner's enemies
+    Foes,
+}
+
+impl AreaTargets {
+    /// `Friendlies`
+    const FRIENDS: u32 = 1;
+    /// `Enemies`
+    const FOES: u32 = 2;
+
+    /// the targets of the value `kind`
+    const fn of(kind: u32) -> Self {
+        match kind {
+            Self::FRIENDS => Self::Friends,
+            Self::FOES => Self::Foes,
+            _ => Self::All,
+        }
+    }
+}
+
+/// When an area of a slice that something casts or spawns is on, and where it goes: the slice's own
+/// events and timelines turn it on and move it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AreaPlay {
+    /// it comes on so long after its slice, ms
+    pub from_ms: u64,
+    /// it goes off so long after its slice came; `None`: with the slice
+    pub until_ms: Option<u64>,
+    /// the way of its entity in the slice from the time it comes on; `None` for one that stands
+    pub path: Option<PulsePath>,
+}
+
+impl AreaPlay {
+    /// that of one that its slice does not turn on by itself: a script or a gate's state does
+    pub const WAITS: Self = Self {
+        from_ms: u64::MAX,
+        until_ms: None,
+        path: None,
+    };
+
+    /// where its entity is `since_ms` after its slice came; `None` while it is off
+    pub fn place_at(&self, since_ms: u64) -> Option<Rigid> {
+        let on = since_ms >= self.from_ms && self.until_ms.is_none_or(|until| since_ms < until);
+        on.then(|| match &self.path {
+            Some(path) => path.pose_at(since_ms - self.from_ms),
+            None => Some(Rigid::IDENTITY),
+        })
+        .flatten()
+    }
+}
+
 /// One status effect area.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectArea {
@@ -130,24 +217,31 @@ pub struct EffectArea {
     /// order; see [`SliceArea::removes`].
     #[serde(default)]
     pub removes: Vec<String>,
-    /// Its volume: in the world for a level area, in the slice's own space for a spell's.
+    /// Its volume: in the world for a level area, in the slice's own space for one of a slice, and
+    /// in the space of its entity for one that goes a way ([`AreaPlay::path`]).
     pub volume: Detector,
+    /// The box around its volume along the world's axes counts, not the volume itself: a slice
+    /// that stands turned has another box, so it is made where the area stands.
+    #[serde(default)]
+    pub boxed: bool,
     /// When it gives them.
     pub rules: AreaRules,
+    /// Whom it takes.
+    #[serde(default)]
+    pub targets: AreaTargets,
+    /// When it is on and where it goes; `None` for one that is on and stands all the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plays: Option<AreaPlay>,
 }
 
 impl EffectArea {
-    /// Whether point `point` (in the volume's space) is inside it: a closed mesh (a polygon
-    /// prism, [`prism_mesh`]) by [`mesh_contains`], any other shape as a detector.
+    /// Whether point `point` (in the volume's space, which is the world's for a boxed one) is
+    /// inside it: a boxed one by its box, any other as a detector.
     pub fn contains(&self, point: [f32; 3]) -> bool {
-        match &self.volume.shape {
-            Geometry::Mesh { points, triangles } => {
-                invert(&self.volume.place).is_some_and(|inverse| {
-                    mesh_contains(points, triangles, transform_point(&inverse, point))
-                })
-            }
-            _ => self.volume.contains(point),
+        if self.boxed {
+            return self.bounds().holds(point);
         }
+        self.volume.contains(point)
     }
 
     /// The box around its volume (in the volume's space): a point outside it is not inside.
@@ -158,13 +252,19 @@ impl EffectArea {
         shape_bounds(&self.volume.shape, &self.volume.place)
     }
 
+    /// The box around its volume placed by `place` (the world from the volume's space).
+    #[must_use]
+    pub fn bounds_at(&self, place: &Affine) -> Bounds {
+        shape_bounds(&self.volume.shape, &compose(place, &self.volume.place))
+    }
+
     /// The area placed by `place` (the world from the area's slice space).
     #[must_use]
-    pub fn placed(&self, place: &crate::collision::Affine) -> Self {
+    pub fn placed(&self, place: &Affine) -> Self {
         Self {
             volume: Detector {
                 shape: self.volume.shape.clone(),
-                place: crate::collision::compose(place, &self.volume.place),
+                place: compose(place, &self.volume.place),
             },
             ..self.clone()
         }
@@ -191,6 +291,48 @@ pub struct StageAreas {
     pub areas: Vec<EffectArea>,
 }
 
+/// an area of a level script's own slice, in the world
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptArea {
+    /// the name of its entity, by which the script turns it on and off
+    pub name: String,
+    /// the area; one that is off at the start [`AreaPlay::WAITS`]
+    pub area: EffectArea,
+}
+
+/// what a change of state of a gate does to an area of its slice
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AreaTurn {
+    /// the gatherable state the gate leaves
+    pub from: u8,
+    /// the one it takes
+    pub to: u8,
+    /// the area, by its place in [`EffectAreas::slices`]
+    pub area: usize,
+    /// so long after the change, ms
+    pub at_ms: u64,
+    /// it goes on; otherwise off
+    pub on: bool,
+}
+
+/// what a named trigger of a gate's slice does to an area of the slice
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerTurn {
+    /// the name of the trigger (`m_triggerName`)
+    pub trigger: String,
+    /// the area, by its place in [`EffectAreas::slices`]
+    pub area: usize,
+    /// so long after the trigger, ms
+    pub at_ms: u64,
+    /// it goes on; otherwise off
+    pub on: bool,
+}
+
+/// the asset of a creature's slice
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CreatureSlice(#[serde(with = "hex::serde")] pub [u8; UUID_SIZE]);
+
 /// The effect areas of the levels and of the spell slices.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EffectAreas {
@@ -204,10 +346,22 @@ pub struct EffectAreas {
     /// The areas the encounter stages of each level folder's placed slices spawn, in the world.
     #[serde(default)]
     pub stages: BTreeMap<String, Vec<StageAreas>>,
-    /// The areas of each encounter slice and of each slice an encounter's stage spawns, by pak
-    /// path, in the slice's own space (module text).
+    /// The areas of each encounter slice, of each slice an encounter's stage spawns and of each
+    /// gate's slice, by pak path, in the slice's own space (module text).
     #[serde(default)]
     pub slices: BTreeMap<String, Vec<EffectArea>>,
+    /// what the changes of state of a gate do to the areas of its slice, by the slice's pak path
+    #[serde(default)]
+    pub turns: BTreeMap<String, Vec<AreaTurn>>,
+    /// what the named triggers of a gate's slice do to its areas, by the slice's pak path
+    #[serde(default)]
+    pub trigger_turns: BTreeMap<String, Vec<TriggerTurn>>,
+    /// the areas of each level script's slice, by its lower-case pak path
+    #[serde(default)]
+    pub scripts: BTreeMap<String, Vec<ScriptArea>>,
+    /// the areas that a creature carries, by its slice, in the slice's own space
+    #[serde(default)]
+    pub creatures: BTreeMap<CreatureSlice, Vec<EffectArea>>,
 }
 
 impl EffectAreas {
@@ -249,9 +403,38 @@ impl EffectAreas {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The areas of encounter slice or stage spawn slice `path`, in its own space.
+    /// The areas of the level script slice `path` (any case).
+    pub fn of_script(&self, path: &str) -> &[ScriptArea] {
+        self.scripts
+            .get(&path.to_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// What the changes of state of a gate do to the areas of its slice `path`.
+    pub fn turns_of(&self, path: &str) -> &[AreaTurn] {
+        self.turns.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// what trigger `trigger` of the gate slice `path` does to the slice's areas: the area by its
+    /// place, how long after the trigger, ms, and whether it goes on
+    pub fn trigger_turns_of(&self, path: &str, trigger: &str) -> Vec<(usize, u64, bool)> {
+        let turns = self.trigger_turns.get(path).into_iter().flatten();
+        turns
+            .filter(|turn| turn.trigger == trigger)
+            .map(|turn| (turn.area, turn.at_ms, turn.on))
+            .collect()
+    }
+
+    /// The areas of encounter slice, stage spawn slice or gate slice `path`, in its own space.
     pub fn of_slice(&self, path: &str) -> &[EffectArea] {
         self.slices.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// the areas that a creature with the slice `asset` carries
+    pub fn of_creature(&self, asset: [u8; UUID_SIZE]) -> &[EffectArea] {
+        self.creatures
+            .get(&CreatureSlice(asset))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The areas that the stages named `stage` (any case) of the placed slices of every level
@@ -276,8 +459,10 @@ impl EffectAreas {
             .values()
             .chain(self.spells.values())
             .chain(self.slices.values())
+            .chain(self.creatures.values())
             .map(Vec::len)
             .sum::<usize>()
+            + self.scripts.values().map(Vec::len).sum::<usize>()
             + staged
     }
 
@@ -290,6 +475,8 @@ impl EffectAreas {
 /// A `PersistentAreaStatusEffect` component of a slice, before its volume is placed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SliceArea {
+    /// the entity that holds the component: the area gives its effects while this one is on
+    pub entity: u64,
     /// The entity of its detection volume (`m_detectionEntity`).
     pub detection_entity: u64,
     /// Its effects.
@@ -304,12 +491,8 @@ pub struct SliceArea {
     pub removes: Vec<String>,
     /// Its rules.
     pub rules: AreaRules,
-    /// Its entity is active as the slice spawns (`IsRuntimeActive`; true when the entity names
-    /// none).
-    pub active: bool,
-    /// The closed mesh of its detection entity's polygon prism ([`prism_mesh`]), when that entity
-    /// has one.
-    pub prism: Option<Geometry>,
+    /// Whom it takes.
+    pub targets: AreaTargets,
 }
 
 /// The names of the fields read, as their name CRCs.
@@ -325,7 +508,7 @@ struct Names {
     remove_on_exit: u32,
     initial_delay: u32,
     reapply_delay: u32,
-    runtime_active: u32,
+    target_type: u32,
 }
 
 impl Names {
@@ -342,7 +525,7 @@ impl Names {
             remove_on_exit: lowercase_crc32("m_removeOnExit"),
             initial_delay: lowercase_crc32("m_initialDelaySeconds"),
             reapply_delay: lowercase_crc32("m_reapplicationDelaySeconds"),
-            runtime_active: lowercase_crc32("IsRuntimeActive"),
+            target_type: lowercase_crc32("m_detectedTargetType"),
         }
     }
 }
@@ -474,12 +657,6 @@ pub fn prism_outline(component: &Element) -> Result<Option<PrismOutline>, Object
     Ok(Some(PrismOutline { corners, height }))
 }
 
-/// The corners and the height of `component`, a [`POLYGON_PRISM_TYPE`] component, as its closed
-/// mesh; `None` when it has fewer than three corners or no height.
-fn component_prism(component: &Element) -> Result<Option<Geometry>, EffectAreasError> {
-    Ok(prism_outline(component)?.and_then(|outline| prism_mesh(&outline.corners, outline.height)))
-}
-
 /// The area of `component` of entity `owner`; `None` when it neither gives nor removes an
 /// effect.
 fn slice_area(
@@ -499,6 +676,7 @@ fn slice_area(
         .transpose()?
         .unwrap_or(owner);
     Ok(Some(SliceArea {
+        entity: owner,
         detection_entity,
         effects,
         removes,
@@ -508,8 +686,9 @@ fn slice_area(
             initial_delay_ms: delay_ms(component, names.initial_delay)?,
             reapply_ms: delay_ms(component, names.reapply_delay)?,
         },
-        active: true,
-        prism: None,
+        targets: AreaTargets::of(
+            find(component, names.target_type, FIELD_DEPTH).map_or(Ok(0), Element::as_u32)?,
+        ),
     }))
 }
 
@@ -530,7 +709,6 @@ pub fn slice_areas(root: &Element) -> Result<Vec<SliceArea>, EffectAreasError> {
         return Ok(Vec::new());
     };
     let mut areas = Vec::new();
-    let mut prisms: HashMap<u64, Geometry> = HashMap::new();
     for entity in &entities.children {
         let Some(owner) = entity
             .child(names.id)
@@ -540,27 +718,15 @@ pub fn slice_areas(root: &Element) -> Result<Vec<SliceArea>, EffectAreasError> {
         else {
             continue;
         };
-        let active = entity
-            .child(names.runtime_active)
-            .map_or(Ok(true), Element::as_bool)?;
         let components = entity
             .child(names.components)
             .map(|list| list.children.as_slice())
             .unwrap_or_default();
         for component in components {
-            if component.type_id == AREA_STATUS_EFFECT_TYPE
-                && let Some(area) = slice_area(component, owner, &names)?
-            {
-                areas.push(SliceArea { active, ..area });
-            } else if component.type_id == POLYGON_PRISM_TYPE
-                && let Some(prism) = component_prism(component)?
-            {
-                prisms.insert(owner, prism);
+            if component.type_id == AREA_STATUS_EFFECT_TYPE {
+                areas.extend(slice_area(component, owner, &names)?);
             }
         }
-    }
-    for area in &mut areas {
-        area.prism = prisms.get(&area.detection_entity).cloned();
     }
     Ok(areas)
 }
@@ -637,6 +803,7 @@ mod tests {
         assert_eq!(
             areas,
             vec![SliceArea {
+                entity: OWNER,
                 detection_entity: DETECTOR,
                 effects: vec!["AI_Fulgoris_Gas".to_owned()],
                 removes: Vec::new(),
@@ -645,8 +812,7 @@ mod tests {
                     initial_delay_ms: 500,
                     reapply_ms: 500,
                 },
-                active: true,
-                prism: None,
+                targets: AreaTargets::All,
             }]
         );
     }
@@ -686,6 +852,9 @@ mod tests {
                 remove_on_exit: true,
                 ..AreaRules::default()
             },
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
         };
         let areas = EffectAreas {
             source: String::new(),
@@ -702,6 +871,36 @@ mod tests {
                 }],
             )]),
             slices: BTreeMap::from([(HAZARD.to_owned(), vec![area.clone()])]),
+            turns: BTreeMap::from([(
+                HAZARD.to_owned(),
+                vec![AreaTurn {
+                    from: 4,
+                    to: 8,
+                    area: 0,
+                    at_ms: 400,
+                    on: true,
+                }],
+            )]),
+            scripts: BTreeMap::from([(
+                "slices/dungeon/script.dynamicslice".to_owned(),
+                vec![ScriptArea {
+                    name: "Portal01".to_owned(),
+                    area: EffectArea {
+                        plays: Some(AreaPlay::WAITS),
+                        ..area.clone()
+                    },
+                }],
+            )]),
+            trigger_turns: BTreeMap::from([(
+                HAZARD.to_owned(),
+                vec![TriggerTurn {
+                    trigger: "Rise_1".to_owned(),
+                    area: 0,
+                    at_ms: 2_865,
+                    on: true,
+                }],
+            )]),
+            creatures: BTreeMap::from([(CreatureSlice(TOTEM), vec![area.clone()])]),
         };
         assert_eq!(
             areas.of_level("newworld_vitaeeterna"),
@@ -716,7 +915,17 @@ mod tests {
         assert_eq!(areas.of_stage("Stage_1").count(), 0);
         assert_eq!(areas.of_slice(HAZARD), std::slice::from_ref(&area));
         assert!(areas.of_slice("slices/other.dynamicslice").is_empty());
-        assert_eq!(areas.len(), 4);
+        assert_eq!(
+            areas.of_script("Slices/Dungeon/Script.dynamicslice").len(),
+            1
+        );
+        assert_eq!(areas.turns_of(HAZARD).len(), 1);
+        assert!(areas.turns_of("slices/other.dynamicslice").is_empty());
+        assert_eq!(areas.trigger_turns_of(HAZARD, "Rise_1"), [(0, 2_865, true)]);
+        assert!(areas.trigger_turns_of(HAZARD, "Rise_2").is_empty());
+        assert_eq!(areas.of_creature(TOTEM), std::slice::from_ref(&area));
+        assert!(areas.of_creature([0; UUID_SIZE]).is_empty());
+        assert_eq!(areas.len(), 6);
         assert!(area.contains([1.0, 1.0, 1.0]) && !area.contains([2.0, 1.0, 0.0]));
         let text = serde_json::to_string(&areas).expect("json");
         assert_eq!(
@@ -739,6 +948,9 @@ mod tests {
                 place,
             },
             rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
         };
         assert_eq!(area.centre(), [10.0, 20.0, 30.0]);
         let old: EffectAreas =
@@ -749,6 +961,11 @@ mod tests {
         assert_eq!(area.placed(&turn).centre(), [15.0, 20.0, 30.0]);
     }
 
+    /// the slice of a cursed totem
+    const TOTEM: [u8; UUID_SIZE] = [
+        0xa3, 0x6c, 0x89, 0xba, 0x51, 0x58, 0x54, 0xaa, 0x88, 0x2f, 0xf2, 0x1e, 0xfa, 0x1e, 0xaf,
+        0x29,
+    ];
     /// A darkness hazard's slice path.
     const HAZARD: &str =
         "slices/darkness/events/general/hazards/darkness_hazard_corruption_minor_l4.dynamicslice";
@@ -775,6 +992,9 @@ mod tests {
                 place: IDENTITY_AFFINE,
             },
             rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
         };
         assert!(area.contains([2.0, 8.0, 1.0]), "in the upright arm");
         assert!(area.contains([8.0, 2.0, 12.0]), "in the flat arm");
@@ -811,6 +1031,9 @@ mod tests {
                 place: IDENTITY_AFFINE,
             },
             rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
         };
         let bounds = area.bounds();
         for inside in [
@@ -835,17 +1058,96 @@ mod tests {
         assert!(!moved.bounds().holds([2.0, 8.0, 1.0]));
     }
 
-    /// A polygon prism component's corners (`AZ::Vector2`, big-endian) and height; an area's
-    /// entity that is not active as the slice spawns marks its area.
+    /// a boxed area of a slice that stands turned: the box around it where it stands
     #[test]
-    fn a_slice_area_takes_its_detection_entitys_prism_and_its_activity() {
-        const OWNER: u64 = 0x2b1f_a2d1_bc77;
+    fn a_boxed_area_has_its_box_where_it_stands() {
+        const RADIUS_M: f32 = 5.0;
+        const HALF_TURN: f32 = std::f32::consts::FRAC_PI_8;
+        let area = |boxed: bool| EffectArea {
+            effects: vec!["ApplyCurseL1".to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Cylinder {
+                    from: [0.0, 0.0, -1.0],
+                    to: [0.0, 0.0, 1.0],
+                    radius: RADIUS_M,
+                },
+                place: IDENTITY_AFFINE,
+            },
+            rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
+            boxed,
+        };
+        let turned =
+            crate::collision::place_of([0.0, 0.0, HALF_TURN.sin(), HALF_TURN.cos()], 1.0, [0.0; 3]);
+        let corner = [RADIUS_M - 0.1, RADIUS_M - 0.1, 0.0];
+        assert!(area(true).contains(corner) && !area(false).contains(corner));
+        let past = [RADIUS_M + 1.0, 0.0, 0.0];
+        assert!(!area(true).contains(past) && area(true).placed(&turned).contains(past));
+        assert!(area(true).bounds_at(&turned).holds(past));
+        assert!(!area(false).placed(&turned).contains(past));
+    }
+
+    #[test]
+    fn a_slice_area_names_whom_it_takes() {
+        let of_kind = |kind: u32| {
+            let mut slice = gas_slice(1, 1, "AI_Fulgoris_Gas", &[]);
+            let entity = &mut slice.children[0].children[0].children[0].children[0];
+            let data = &mut entity.children[1].children[0].children[0];
+            data.children
+                .push(value("m_detectedTargetType", &kind.to_be_bytes()));
+            slice_areas(&slice).expect("areas")[0].targets
+        };
+        assert_eq!(of_kind(0), AreaTargets::All);
+        assert_eq!(of_kind(1), AreaTargets::Friends);
+        assert_eq!(of_kind(2), AreaTargets::Foes);
+    }
+
+    #[test]
+    fn an_area_that_waits_is_off_until_something_turns_it_on() {
+        const DAY_MS: u64 = 86_400_000;
+        assert_eq!(AreaPlay::WAITS.place_at(0), None);
+        assert_eq!(AreaPlay::WAITS.place_at(DAY_MS), None);
+    }
+
+    #[test]
+    fn an_area_is_on_between_its_times_and_goes_its_way() {
+        const FROM_MS: u64 = 1_000;
+        const UNTIL_MS: u64 = 3_000;
+        let still = AreaPlay {
+            from_ms: FROM_MS,
+            until_ms: Some(UNTIL_MS),
+            path: None,
+        };
+        assert_eq!(still.place_at(FROM_MS - 1), None);
+        assert_eq!(still.place_at(FROM_MS), Some(Rigid::IDENTITY));
+        assert_eq!(still.place_at(UNTIL_MS), None);
+        let ahead = |along: f32| Rigid::translation([0.0, along, 0.0]);
+        let moves = AreaPlay {
+            until_ms: None,
+            path: Some(PulsePath {
+                step_ms: FROM_MS,
+                poses: vec![ahead(0.0), ahead(8.0)],
+                lap_from: None,
+            }),
+            ..still
+        };
+        let along = |at_ms: u64| moves.place_at(at_ms).expect("on").translation[1];
+        assert!((along(FROM_MS + 500) - 4.0).abs() < 1e-3, "half way");
+        assert!((along(60_000) - 8.0).abs() < 1e-3, "it stays at the end");
+        assert_eq!(AreaPlay::default().place_at(60_000), Some(Rigid::IDENTITY));
+    }
+
+    /// A polygon prism component's corners (`AZ::Vector2`, big-endian) and height.
+    #[test]
+    fn a_prism_component_reads_as_its_closed_mesh() {
         let corner = |x: f32, y: f32| {
             let mut element = value("element", &[x.to_be_bytes(), y.to_be_bytes()].concat());
             element.type_id = VECTOR2_TYPE;
             element
         };
-        let mut prism = node(
+        let prism = node(
             "element",
             vec![node(
                 "Configuration",
@@ -867,16 +1169,10 @@ mod tests {
                 )],
             )],
         );
-        prism.type_id = POLYGON_PRISM_TYPE;
-        let mut slice = gas_slice(OWNER, OWNER, "ApplyCurseL4", &[]);
-        let entity = &mut slice.children[0].children[0].children[0].children[0];
-        entity.children.push(value("IsRuntimeActive", &[0]));
-        entity.children[1].children.push(prism);
-        let areas = slice_areas(&slice).expect("areas");
-        assert_eq!(areas.len(), 1);
-        assert!(!areas[0].active);
-        let Some(Geometry::Mesh { points, .. }) = &areas[0].prism else {
-            panic!("a prism");
+        let outline = prism_outline(&prism).expect("reads").expect("a prism");
+        let Some(Geometry::Mesh { points, .. }) = prism_mesh(&outline.corners, outline.height)
+        else {
+            panic!("a mesh");
         };
         assert_eq!(points.len(), 6);
         assert_eq!(points[4], [4.0, 0.0, 13.0]);

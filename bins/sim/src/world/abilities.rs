@@ -2059,6 +2059,7 @@ mod tests {
             slice_life_ms: None,
             pulses: Vec::new(),
             structures: false,
+            spares_downed: false,
             rain: None,
             touch: None,
             thrown: None,
@@ -3620,6 +3621,7 @@ mod tests {
                 radius_m: BLAST_M,
                 damage_row: DAMAGE_ROW.to_owned(),
                 on_impact: true,
+                spares_downed: false,
             }],
             ..bolt(None)
         };
@@ -3653,6 +3655,7 @@ mod tests {
                     radius_m: BLAST_M,
                     damage_row: DAMAGE_ROW.to_owned(),
                     on_impact: false,
+                    spares_downed: false,
                 }],
                 ..spell()
             })),

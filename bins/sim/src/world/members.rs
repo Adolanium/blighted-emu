@@ -19,6 +19,7 @@ use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
 use nw_messages::items::FullList;
 use nw_messages::list_delta::ReplicatedList;
 use nw_messages::position::Rotation;
+use nw_messages::stat_multipliers::StatMultiplierTableState;
 use nw_messages::temporary_affiliation::Affiliation;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, Anchor, AssetId, BOSS_PHASE_TYPE_INDEX, BundleGroup,
@@ -80,6 +81,11 @@ pub(super) struct MobCard {
     pub(super) alc: Option<MobFrame>,
     /// Its health changed since the last bundle step (or it is new).
     pub(super) health_changed: bool,
+    /// Its max health with effects, in ten-thousandths of the plain one, and the version of the
+    /// map that holds it, once it was not the plain one.
+    pub(super) health_multiplier: Option<(u64, u32)>,
+    /// That one changed since the last bundle step.
+    pub(super) health_multiplier_changed: bool,
     /// That change is its first damage: the health it showed before was its maximum.
     pub(super) first_damage: bool,
     /// Its boss phase, for a boss mob that left phase 0.
@@ -165,6 +171,8 @@ pub(super) const fn card_of(
         owner,
         alc: None,
         health_changed: true,
+        health_multiplier: None,
+        health_multiplier_changed: false,
         first_damage: false,
         boss_phase: None,
         boss_phase_changed: false,
@@ -534,12 +542,16 @@ pub(super) fn mob_group(
             put_summon_affiliations(&mut group.members, affiliations);
         }
         Some(first_vitals(
-            VitalsState::creature(
-                mob.health,
-                mob.max_health,
-                mob.vitals_id,
-                mob.category_id,
-                mob.level,
+            with_most_health(
+                VitalsState::creature(
+                    mob.health,
+                    mob.max_health,
+                    mob.vitals_id,
+                    mob.category_id,
+                    mob.level,
+                ),
+                &mob,
+                look,
             ),
             VitalsData::creature_first(mob.health, card.server_ms),
             card.row,
@@ -547,11 +559,16 @@ pub(super) fn mob_group(
     } else {
         // Retail sends the health once after each change (a vitals delta after each hit), with
         // its change flags at the first damage.
-        card.health_changed.then(|| {
-            if card.first_damage {
+        (card.health_changed || card.health_multiplier_changed).then(|| {
+            let change = if card.first_damage {
                 VitalsState::creature_first_damage(mob.health)
             } else {
                 VitalsState::creature_health(mob.health)
+            };
+            if card.health_multiplier_changed {
+                with_most_health(change, &mob, look)
+            } else {
+                change
             }
         })
     };
@@ -593,6 +610,20 @@ pub(super) fn mob_group(
                 remote: Some(EffectMap::full(*version, entries.clone())),
                 ..StatusEffectsState::default()
             }),
+        });
+    }
+    // What its effects make of its max health goes with the card and after each change
+    // (Observed: the eaten bag, 12,500 with the health 11,664.1 and `maxHealth` 12,223, then
+    // 10,000 with 9,778).
+    if let (Some((version, multiplier)), Some(component)) =
+        (card.health_multiplier, look.stats_component)
+        && (carded || card.health_multiplier_changed)
+    {
+        group.members.push(BundleMember {
+            component,
+            state: MemberState::StatMultiplierTable(StatMultiplierTableState::remote_max_health(
+                version, multiplier,
+            )),
         });
     }
     // A skinned corpse's gatherable controller is depleted, on the prefab's controller component
@@ -655,6 +686,17 @@ pub(super) fn mob_group(
     // The position stays the last member.
     group.members.extend(position);
     Ok((!group.members.is_empty()).then_some(group))
+}
+
+/// The vitals state `vitals` of `mob` with its max health. The client multiplies `healthMax` by
+/// the stat multipliers (Inferred); without their component in `look` it gets the whole one.
+fn with_most_health(vitals: VitalsState, mob: &MobGhost, look: &MobLook) -> VitalsState {
+    let most = mob.most_health();
+    if look.stats_component.is_some() {
+        vitals.with_effects_max(most)
+    } else {
+        vitals.with_health_max(most)
+    }
 }
 
 /// The vitals state `vitals` of a mob's group with its invulnerability: a card of an
@@ -720,7 +762,7 @@ pub(super) fn log_mob_health(viewer: u64, card: &MobCard, carded: bool, group: &
         player = viewer,
         mob = card.entity,
         health = card.state.health,
-        max_health = card.state.max_health,
+        max_health = card.state.most_health(),
         carded,
         first_damage = card.first_damage,
         blocking = card.blocking,
@@ -1228,6 +1270,7 @@ fn group_bytes(group: &BundleGroup) -> Result<usize, MessageError> {
 #[cfg(test)]
 mod tests {
     use nw_content::combat::CardStamina;
+    use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
     use nw_messages::vitals::NO_CATEGORY_ID;
     use nw_messages::{
         ENCUMBERED_QUANTIZATION, EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT,
@@ -1904,6 +1947,7 @@ mod tests {
             place: PrefabPlace::Position(POSITION_COMPONENT),
             vitals_component: 1,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
@@ -1917,6 +1961,7 @@ mod tests {
         let state = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
@@ -2003,6 +2048,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 1,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
@@ -2017,6 +2063,7 @@ mod tests {
             let state = MobGhost {
                 health: 100,
                 max_health: 100,
+                health_multiplier: PLAIN_STAT_MULTIPLIER,
                 returning: false,
                 vitals_id: 1,
                 category_id,
@@ -2064,6 +2111,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 10,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
@@ -2077,6 +2125,7 @@ mod tests {
         let state = MobGhost {
             health: 370,
             max_health: 370,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
@@ -2131,6 +2180,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
@@ -2144,6 +2194,7 @@ mod tests {
         let state = MobGhost {
             health: 245,
             max_health: 353,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
@@ -2183,6 +2234,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             effects_component: Some(EFFECTS_COMPONENT),
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
@@ -2196,6 +2248,7 @@ mod tests {
         let state = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
@@ -2227,6 +2280,100 @@ mod tests {
         assert!(carries(&card(false), true), "a card carries them");
     }
 
+    /// The eaten bag of retail: 9,331.3 of 9,778 becomes 11,664.1 of 12,222.5. An older prefab
+    /// table has no component for the multipliers.
+    #[test]
+    fn a_mob_shows_the_max_health_that_its_effects_give() {
+        const PLAIN: u32 = 9_778;
+        const EATEN: u32 = 11_664;
+        const QUARTER_MORE: u32 = 12_500;
+        const VERSION: u64 = 1;
+        const VITALS_COMPONENT: u64 = 9;
+        const STATS_COMPONENT: u64 = 7;
+        let look = |stats_component| MobLook {
+            asset: AssetId {
+                id: [0x3c; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
+            vitals_component: VITALS_COMPONENT,
+            effects_component: None,
+            stats_component,
+            look_component: None,
+            alc: None,
+            vitals: None,
+            first: Vec::new(),
+            death: Vec::new(),
+            drawn: Vec::new(),
+            object: false,
+            body_s: None,
+            skinned_body_s: None,
+        };
+        let card = |changed: bool| MobCard {
+            health_changed: changed,
+            health_multiplier: Some((VERSION, QUARTER_MORE)),
+            health_multiplier_changed: changed,
+            ..card_of(
+                ENTITY,
+                at(),
+                MobGhost {
+                    health: EATEN,
+                    max_health: PLAIN,
+                    health_multiplier: QUARTER_MORE,
+                    returning: false,
+                    vitals_id: 1,
+                    category_id: 2,
+                    level: 66,
+                    asset: None,
+                    target: None,
+                },
+                None,
+            )
+        };
+        // the health, `healthMax`, `maxHealth` and the multiplier table
+        let sent = |changed: bool, carded: bool, stats: Option<u64>| {
+            let members = mob_group(
+                FIRST_REMOTE_INTEREST,
+                &card(changed),
+                Some(&look(stats)),
+                carded,
+            )
+            .expect("encode")
+            .expect("group")
+            .members;
+            let slot = members.iter().find_map(|member| match &member.state {
+                MemberState::Vitals(vitals) => vitals.slot_0,
+                _ => None,
+            });
+            let table = members.iter().find_map(|member| match &member.state {
+                MemberState::StatMultiplierTable(table) => Some((member.component, table.clone())),
+                _ => None,
+            });
+            (
+                slot.map(|slot| (slot.health_amount, slot.health_max, slot.max_health)),
+                table,
+            )
+        };
+        let table = Some((
+            STATS_COMPONENT,
+            StatMultiplierTableState::remote_max_health(VERSION, QUARTER_MORE),
+        ));
+        let health = Some(11_664.0);
+        assert_eq!(
+            sent(true, false, Some(STATS_COMPONENT)),
+            (Some((health, None, Some(12_223))), table.clone())
+        );
+        assert_eq!(
+            sent(false, true, Some(STATS_COMPONENT)),
+            (Some((health, Some(9_778.0), Some(12_223))), table)
+        );
+        assert_eq!(sent(false, false, Some(STATS_COMPONENT)), (None, None));
+        assert_eq!(
+            sent(true, false, None),
+            (Some((health, Some(12_223.0), Some(12_223))), None)
+        );
+    }
+
     /// Retail `99g_msq_sm_destroyenemy`: Isabella's vitals carry `invulnerability` and
     /// `displayImmuneWhenInvulnerable` at each change (119.447 s on, 134.278 s off).
     #[test]
@@ -2240,6 +2387,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
@@ -2253,6 +2401,7 @@ mod tests {
         let state = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
@@ -2317,6 +2466,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: None,
             vitals: None,
@@ -2330,6 +2480,7 @@ mod tests {
         let state = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
@@ -2389,6 +2540,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             effects_component: None,
+            stats_component: None,
             look_component: Some(LOOK_COMPONENT),
             alc: None,
             vitals: None,
@@ -2415,6 +2567,7 @@ mod tests {
                 MobGhost {
                     health: MOB_HEALTH,
                     max_health: MOB_HEALTH,
+                    health_multiplier: PLAIN_STAT_MULTIPLIER,
                     returning: false,
                     vitals_id: 1,
                     category_id: 2,
@@ -2472,6 +2625,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             // A recorded first position somewhere else: the group moves it to the mob.
             alc: InputPosition::from_metres(1.0, 2.0, 3.0).map(AlcState::at_position),
@@ -2486,6 +2640,7 @@ mod tests {
         let state = |health| MobGhost {
             health,
             max_health: HEALTH,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
@@ -2705,6 +2860,7 @@ mod tests {
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
             effects_component: None,
+            stats_component: None,
             look_component: None,
             alc: Some(recorded),
             vitals: None,
@@ -2718,6 +2874,7 @@ mod tests {
         let ghost = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,

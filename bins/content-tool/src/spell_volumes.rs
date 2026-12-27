@@ -27,6 +27,7 @@ use nw_formats::rnr::Affine;
 use nw_world::camps::VITALS;
 use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::Detector;
+use nw_world::effect_areas::{AreaPlay, AreaTurn, SliceArea, TriggerTurn};
 use nw_world::level_script::timeline_asset_layers;
 use nw_world::level_script::{
     ScriptEntity, SliceScript, TimelineLayer, Transform, VolumeDamage, slice_script,
@@ -34,7 +35,8 @@ use nw_world::level_script::{
 use nw_world::timeline_moves::{MoveClip, moved_place, timeline_moves};
 
 use crate::collision::detector_volume;
-use crate::dungeon_scripts::affine_of;
+use crate::dungeon_scripts::{affine_of, shape_of_area};
+use crate::gatherable_states::state_changes;
 use crate::melee_shapes::MS_PER_SECOND;
 use crate::slice_events::{
     ACTIVATE, DEACTIVATE, EventSlice, Happening, TRIGGER, Timed, timeline_path,
@@ -138,6 +140,16 @@ pub struct SlicePulses {
     takes_players: bool,
     /// the volume that ends it as a player steps in
     touch: Option<TouchVolume>,
+    /// what its volumes that leave a downed player be hit with
+    sparing: Vec<SparingRow>,
+}
+
+/// the hit of a volume that does not end a player at death's door
+#[derive(Debug, Clone, PartialEq)]
+struct SparingRow {
+    row: String,
+    /// it hits with the damage row of its spell
+    source_row: bool,
 }
 
 /// a volume of a slice that ends it as a player steps in
@@ -181,6 +193,16 @@ impl SlicePulses {
     /// its volumes in a cast of the spell `row`
     pub(crate) fn for_spell(&self, row: &SpellData) -> Vec<PulseVolume> {
         volumes_for(&self.volumes, row)
+    }
+
+    /// whether the hit of `own_row`, the damage row of its spell, leaves a downed player be.
+    ///
+    /// Observed (build 25810808): 65 spells have a volume with their own row and the flag; one
+    /// (`AI_Naga_AngryEarth_MassiveAOE`) has a second one without it, which hits the forts
+    pub(crate) fn spares_downed(&self, own_row: &str) -> bool {
+        self.sparing
+            .iter()
+            .any(|own| own.source_row || own.row.eq_ignore_ascii_case(own_row))
     }
 
     /// whether the damage row of its spell hits nobody by itself: its volumes hit one time, and
@@ -229,7 +251,98 @@ pub(crate) fn slice_pulses(root: &Element, assets: &TimelineAssets) -> SlicePuls
             matches!(hits, PulseTargets::Players | PulseTargets::Foes) && touches(entity).is_none()
         }),
         touch: script.entities.iter().find_map(touches),
+        sparing: script.entities.iter().flat_map(sparing_rows).collect(),
     }
+}
+
+/// when each of `areas`, the effect areas of the slice `root` (its `script`), is on and where it
+/// goes: from the time that both its entity and its detection entity are on until one goes off;
+/// `None` for one that nothing in the slice turns on.
+///
+/// Observed (build 25810808): the gas of Fulgoris is off as its slice comes and a delayed event
+/// turns it on; 33 more areas of spells that take players are off as their slice comes
+pub(crate) fn area_plays(
+    root: &Element,
+    script: &SliceScript,
+    assets: &TimelineAssets,
+    areas: &[SliceArea],
+) -> Vec<Option<AreaPlay>> {
+    let slice = EventSlice::new(root, script, &assets.layers);
+    let played = Played::of(&slice, script, assets);
+    let play = |area: &SliceArea| played.area_play(area.entity, area.detection_entity);
+    areas.iter().map(play).collect()
+}
+
+/// what the changes of state and the named triggers of the gate slice `root` (its `script`) do to
+/// `areas`, its effect areas that detect themselves; [`AreaTurn::area`] and [`TriggerTurn::area`]
+/// are the place in `areas`
+pub(crate) fn area_turns(
+    root: &Element,
+    script: &SliceScript,
+    assets: &TimelineAssets,
+    areas: &[SliceArea],
+) -> (Vec<AreaTurn>, Vec<TriggerTurn>) {
+    let slice = EventSlice::new(root, script, &assets.layers);
+    let mut turns = Vec::new();
+    for (from, to, happens) in state_changes(&slice) {
+        let turned = turned_in(happens, areas).into_iter();
+        turns.extend(turned.map(|(area, at_ms, on)| AreaTurn {
+            from,
+            to,
+            area,
+            at_ms,
+            on,
+        }));
+    }
+    let mut trigger_turns = Vec::new();
+    for (trigger, happens) in slice.named_triggers() {
+        let turned = turned_in(happens, areas).into_iter();
+        trigger_turns.extend(turned.map(|(area, at_ms, on)| TriggerTurn {
+            trigger: trigger.clone(),
+            area,
+            at_ms,
+            on,
+        }));
+    }
+    (turns, trigger_turns)
+}
+
+/// the `areas` that detect themselves and go on or off in `happens`: the place of each, when, ms,
+/// and whether it goes on
+fn turned_in(happens: Vec<Timed>, areas: &[SliceArea]) -> Vec<(usize, u64, bool)> {
+    let mut turned = Vec::new();
+    for (what, at_s) in happens {
+        let Happening::Reached {
+            entity,
+            kind: kind @ (ACTIVATE | DEACTIVATE),
+        } = what
+        else {
+            continue;
+        };
+        let own = areas.iter().enumerate();
+        let own = own.filter(|(_, area)| [area.entity, area.detection_entity] == [entity; 2]);
+        turned.extend(own.map(|(area, _)| (area, whole_ms(at_s), kind == ACTIVATE)));
+    }
+    turned
+}
+
+/// what the volumes of `entity` that leave a downed player be hit with
+fn sparing_rows(entity: &ScriptEntity) -> impl Iterator<Item = SparingRow> + '_ {
+    let bursts = entity.bursts.iter().map(|burst| &burst.damage);
+    let pulse = entity.pulse.iter().map(|pulse| &pulse.damage);
+    let hits = bursts
+        .chain(pulse)
+        .map(|hit| (hit.spares_downed, &hit.row, hit.source_row));
+    let explosions = entity
+        .explosions
+        .iter()
+        .map(|hit| (hit.spares_downed, &hit.row, false));
+    hits.chain(explosions)
+        .filter(|(spares_downed, ..)| *spares_downed)
+        .map(|(_, row, source_row)| SparingRow {
+            row: row.clone(),
+            source_row,
+        })
 }
 
 /// what the detection volume of `entity` in `slice`, which plays as `played`, sets off as a player
@@ -252,7 +365,7 @@ fn touch_of(
         .collect();
     let gone_s = removal_s(played.script, &happens)?;
     let (from_ms, until_ms) = played.on_ms(entity.id)?;
-    let (shape, local) = shape_of(entity);
+    let (shape, local) = shape_of(played.script, entity);
     let after = Played {
         script: played.script,
         happens,
@@ -365,11 +478,28 @@ impl<'a> Played<'a> {
             .then(|| (whole_ms(on_s), until_s.map(whole_ms)))
     }
 
+    /// how the area of `entity` that detects with `detection_entity` plays ([`area_plays`])
+    fn area_play(&self, entity: u64, detection_entity: u64) -> Option<AreaPlay> {
+        let (from_ms, until_ms) = self.on_ms(entity)?;
+        let (seen_ms, unseen_ms) = self.on_ms(detection_entity)?;
+        let from_ms = from_ms.max(seen_ms);
+        let until_ms = until_ms.into_iter().chain(unseen_ms).min();
+        if until_ms.is_some_and(|until_ms| until_ms <= from_ms) {
+            return None;
+        }
+        let path = self.path(detection_entity, &Rigid::IDENTITY, (from_ms, until_ms));
+        Some(AreaPlay {
+            from_ms,
+            until_ms,
+            path: Some(path).filter(|path| path.step_ms > 0),
+        })
+    }
+
     /// the volume of `entity`; `None` for one with no beat, or that nothing of the slice turns on
     fn volume(&self, entity: &ScriptEntity) -> Option<SliceVolume> {
         let pulse = entity.pulse.as_ref()?;
         let on_ms = self.on_ms(entity.id)?;
-        let (shape, local) = shape_of(entity);
+        let (shape, local) = shape_of(self.script, entity);
         let place = (entity.id, &local);
         let volume = PulseVolume {
             every_ms: Some(whole_ms(pulse.rate_s)),
@@ -403,7 +533,7 @@ impl<'a> Played<'a> {
             let own = burst.shape.as_ref();
             let own = own.and_then(|shape| solid_of(&detector_volume(shape, [0.0; 3], &HERE)?));
             let (shape, local) = own.map_or_else(
-                || shape_of(entity),
+                || shape_of(self.script, entity),
                 |(solid, place)| (PulseShape::Solid(solid), place),
             );
             let times = times(burst.on_trigger_only).into_iter();
@@ -449,6 +579,7 @@ impl<'a> Played<'a> {
             hits: PulseTargets::Players,
             needs_sight: false,
             unblockable: false,
+            spares_downed: damage.spares_downed,
             shape,
             path: self.path(id, local, (from_ms, until_ms)),
         }
@@ -589,31 +720,44 @@ const HERE: Affine = [
     [0.0, 0.0, 1.0, 0.0],
 ];
 
-/// the shape of the volume of `entity`, and where it is in it: that of its detection volume, else
-/// its engine shape's
-fn shape_of(entity: &ScriptEntity) -> (PulseShape, Rigid) {
-    let own = entity
-        .detection_shape
-        .as_ref()
-        .and_then(|(shape, offset)| detector_volume(shape, *offset, &HERE))
-        .or_else(|| {
-            entity
-                .shape
-                .clone()
-                .map(|shape| Detector { shape, place: HERE })
-        })
-        .and_then(|detector| solid_of(&detector));
-    if let Some((solid, place)) = own {
-        return (PulseShape::Solid(solid), place);
-    }
-    let shape = match &entity.prism {
-        Some(prism) => PulseShape::Prism {
-            corners: prism.corners.clone(),
-            height_m: prism.height,
-        },
-        None => PulseShape::OfItsSpell,
+/// the shape of the volume of `entity`, and where it is in it, by the rules of the effect areas
+/// ([`shape_of_area`]).
+///
+/// Observed (client): a volume with a beat takes the targets that its detection volume tells it of
+/// (`FUN_1467e4c10` as one enters, `FUN_1467e76a0` as one leaves) and has no shape of its own.
+/// Observed (build 25810808): of 210 of them 1 has the exact flag and 5, all upright balls, ignore
+/// the height; each shape entity that one names is the entity itself. Only the kinds of shape
+/// with a proof take the box around them ([`PulseShape::Boxed`])
+fn shape_of(script: &SliceScript, entity: &ScriptEntity) -> (PulseShape, Rigid) {
+    let spells = (PulseShape::OfItsSpell, Rigid::IDENTITY);
+    let Some((detector, boxed)) = shape_of_area(script, entity, |_| HERE) else {
+        return spells;
     };
-    (shape, Rigid::IDENTITY)
+    let named = entity
+        .detection_shape_entity
+        .and_then(|id| script.entity(id));
+    let prism = named
+        .and_then(|named| named.prism.as_ref())
+        .or(entity.prism.as_ref());
+    let solid = solid_of(&detector).map(|(solid, place)| (PulseShape::Solid(solid), place));
+    let Some((shape, place)) = solid.or_else(|| {
+        let shape = PulseShape::Prism {
+            corners: prism?.corners.clone(),
+            height_m: prism?.height,
+        };
+        Some((shape, Rigid::IDENTITY))
+    }) else {
+        return spells;
+    };
+    let boxes = matches!(
+        shape,
+        PulseShape::Prism { .. } | PulseShape::Solid(ShapeKind::Cylinder { .. })
+    );
+    if boxed && boxes {
+        (PulseShape::Boxed(Box::new(shape)), place)
+    } else {
+        (shape, place)
+    }
 }
 
 /// the turn from up to the unit vector `axis`
@@ -675,7 +819,7 @@ fn solid_of(detector: &Detector) -> Option<(ShapeKind, Rigid)> {
 }
 
 /// the turn and the place of `place`, without its scale
-fn rigid_of(place: &Affine) -> Rigid {
+pub(crate) fn rigid_of(place: &Affine) -> Rigid {
     let mut rows = [[0.0; 3]; 3];
     for column in 0..3 {
         let long = (0..3)
@@ -698,6 +842,7 @@ fn rigid_of(place: &Affine) -> Rigid {
 
 #[cfg(test)]
 mod tests {
+    use nw_world::effect_areas::PrismOutline;
     use nw_world::level_script::{
         CLIP_END_NAME, CLIP_START_NAME, DamageBurst, DamagePulse, HitStops, TIMELINE_CLIPS_NAME,
         TIMELINE_LAYERS_NAME,
@@ -868,8 +1013,76 @@ mod tests {
             panic!("it stands: {:?}", volume.path);
         };
         assert!(length(sub(pose.translation, [0.0, 3.0, 0.0])) < SAME_M);
-        let (shape, _) = shape_of(&ScriptEntity::default());
+        let (shape, _) = shape_of(&script, &ScriptEntity::default());
         assert_eq!(shape, PulseShape::OfItsSpell);
+    }
+
+    /// `undead_gravedigger_siphon` names its own prism and has no exact flag, `LavaSpawn_Hit`
+    /// ignores the height
+    #[test]
+    fn a_volume_takes_its_targets_by_the_rules_of_the_areas() {
+        const HEIGHT_M: f32 = 3.0;
+        const FAR_UP_M: f32 = 100.0;
+        let corners = vec![[-0.5, 0.0], [0.5, 0.0], [0.0, 1.0]];
+        let wedge = ScriptEntity {
+            id: VOLUME,
+            detects: true,
+            detection_shape_entity: Some(VOLUME),
+            prism: Some(PrismOutline {
+                corners: corners.clone(),
+                height: HEIGHT_M,
+            }),
+            ..ScriptEntity::default()
+        };
+        let shape = |entity: ScriptEntity| {
+            let script = SliceScript {
+                entities: vec![entity],
+            };
+            shape_of(&script, &script.entities[0]).0
+        };
+        let prism = PulseShape::Prism {
+            corners,
+            height_m: HEIGHT_M,
+        };
+        let exact = ScriptEntity {
+            detects_exact_shape: true,
+            ..wedge.clone()
+        };
+        assert_eq!(shape(exact), prism);
+        assert_eq!(shape(wedge), PulseShape::Boxed(Box::new(prism)));
+        let ball = ScriptEntity {
+            detects: true,
+            shape: Some(Geometry::Sphere { radius: RADIUS_M }),
+            ..ScriptEntity::default()
+        };
+        let any_height = ScriptEntity {
+            detects_any_height: true,
+            ..ball.clone()
+        };
+        let own = PulseShape::Solid(ShapeKind::Sphere { radius_m: RADIUS_M });
+        assert_eq!(shape(ball), own, "a ball stays one");
+        let of = |shape: Geometry| ScriptEntity {
+            detects: true,
+            shape: Some(shape),
+            ..ScriptEntity::default()
+        };
+        let (from, to, radius) = ([0.0; 3], [0.0, 0.0, HEIGHT_M], RADIUS_M);
+        let pillar = shape(of(Geometry::Cylinder { from, to, radius }));
+        assert!(matches!(pillar, PulseShape::Boxed(_)));
+        // no recording shows the box around a beam
+        let beam = shape(of(Geometry::Capsule { from, to, radius }));
+        assert!(matches!(beam, PulseShape::Solid(ShapeKind::Capsule { .. })));
+        let half_extents = [HEIGHT_M, RADIUS_M, RADIUS_M];
+        let wall = shape(of(Geometry::Box { half_extents }));
+        assert!(matches!(wall, PulseShape::Solid(ShapeKind::Box { .. })));
+        let PulseShape::Solid(ShapeKind::Cylinder {
+            radius_m,
+            half_height_m,
+        }) = shape(any_height)
+        else {
+            panic!("no upright column");
+        };
+        assert!((radius_m - RADIUS_M).abs() < SAME_M && half_height_m > FAR_UP_M);
     }
 
     /// `naga_angryearth_massiveaoe`: its volume hits one time, as its timeline turns it on
@@ -946,6 +1159,7 @@ mod tests {
             life_ms: None,
             takes_players,
             touch: None,
+            sparing: Vec::new(),
         };
         let rows = |own: Option<&str>| {
             let volumes = slice(false).for_spell(&row(own)).into_iter();
@@ -1022,6 +1236,24 @@ mod tests {
     }
 
     #[test]
+    fn a_spells_own_row_spares_the_downed_as_its_volume_does() {
+        let slice = |spares_downed: bool, source_row: bool| {
+            let mut entity = volume();
+            let pulse = entity.pulse.as_mut().expect("a pulse");
+            pulse.damage.spares_downed = spares_downed;
+            pulse.damage.source_row = source_row;
+            SlicePulses {
+                sparing: sparing_rows(&entity).collect(),
+                ..SlicePulses::default()
+            }
+        };
+        assert!(slice(true, false).spares_downed("row"));
+        assert!(!slice(true, false).spares_downed("Other"));
+        assert!(slice(true, true).spares_downed("Other"));
+        assert!(!slice(false, true).spares_downed("Row"));
+    }
+
+    #[test]
     fn a_volume_moves_with_the_entity_above_it() {
         let script = script();
         let moves = ahead();
@@ -1046,6 +1278,33 @@ mod tests {
             let own = ahead_m(&laps.path, into_ms);
             assert!((own - wanted).abs() < 1e-3, "{into_ms}: {own} {wanted}");
         }
+    }
+
+    #[test]
+    fn an_area_plays_while_both_of_its_entities_are_on() {
+        const AREA: u64 = 51;
+        const SEER: u64 = 52;
+        const NEVER: u64 = 53;
+        let script = SliceScript::default();
+        let event = |entity: u64, kind: u32, at_s: f32| (Happening::Reached { entity, kind }, at_s);
+        let played = Played {
+            script: &script,
+            happens: vec![
+                event(AREA, ACTIVATE, 0.0),
+                event(SEER, ACTIVATE, 1.5),
+                event(SEER, DEACTIVATE, 4.0),
+            ],
+            movers: Vec::new(),
+            removed_s: Some(6.0),
+            vitals: false,
+        };
+        let play = |entity: u64, detection_entity: u64| played.area_play(entity, detection_entity);
+        let on = play(AREA, SEER).expect("on");
+        assert_eq!((on.from_ms, on.until_ms), (1_500, Some(4_000)));
+        assert_eq!(on.path, None, "it stands");
+        let whole = play(AREA, AREA).expect("on");
+        assert_eq!((whole.from_ms, whole.until_ms), (0, Some(6_000)));
+        assert_eq!(play(AREA, NEVER), None);
     }
 
     #[test]

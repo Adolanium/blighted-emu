@@ -7,7 +7,7 @@
 //! row names the base type it varies. A type's mods are its own times the category mods of its
 //! creature type (`VitalsModifierData`, for example `Solo+`: health 2, damage 1.2).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
@@ -17,6 +17,7 @@ use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::{AffixStatData, DamageData, SpellData, VitalsBaseData};
+use crate::mutations::CHAIN_CASTING;
 use crate::passive_abilities::RANGED_CELL;
 use crate::perk_effects::GearScoreScale;
 use crate::player_abilities::{PlayerAbilities, SpellRow, hits_in_own_volume};
@@ -921,6 +922,9 @@ pub struct AttackRow {
     pub stun_breakout: f64,
     /// `ForceAttackToHit`: its hit is forced.
     pub forced: bool,
+    /// `IgnoreInvulnerable` (727 rows): its hit lands on a target that takes no hits. retail: 14
+    /// of 58,638 direct hits came in a dodge, each of a creature with such rows
+    pub ignores_shields: bool,
     /// How its hit moves its target ([`ImpactRow`]).
     pub impact: ImpactRow,
     /// `ThreatMultiplier`: multiplies the threat of its hit; 1 for an empty cell.
@@ -1293,12 +1297,70 @@ pub struct SpellPlace {
     /// `EndOnCasterDeath`. Observed (retail): 200 of 201 areas with it went within 0.3 s of the
     /// death of their caster, 36 of 742 without it
     pub ends_with_caster: bool,
+    /// it is for the one friend it aims at, not for its caster nor for others near
+    /// ([`ONE_FRIEND_SPELLS`])
+    pub one_friend: bool,
+    /// it goes from target to target
+    pub chain: Option<SpellChain>,
+    /// `UseStatusEffectDuration` with a `Duration` of -1: it stands as long as the effect that casts
+    /// it. Observed (retail): 237 `Dungeon_BrimstoneSands00_SunTurretAlert` stood 0.05 to 1 s, 30
+    /// `AI_Broodmother_MushroomInfection_Spread` 3 to 28 s
+    pub lasts_as_effect: bool,
 }
 
+/// how a spell goes from target to target (`CastingTypes` `Chain`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpellChain {
+    /// `MaxChainNum`: how many targets it takes at most
+    pub most: usize,
+    /// `ChainDelayDuration`, ms: from one target to the next
+    pub step_ms: u64,
+    /// `IgnoreSelf`: it does not take its caster
+    pub spares_caster: bool,
+    /// it takes the target of its move and no other: a chain of one for [`ALL_TARGETS`].
+    /// Observed (retail, `Legion_Signifer_HeroOfLegion`, 8 of 8 with a known holder): a mob got
+    /// it, once 6.2 m away with a player at 1.0 m. Its move stands under `FindAllyForHol`
+    pub at_target: bool,
+}
+
+impl SpellChain {
+    fn of(row: &SpellData) -> Option<Self> {
+        (row.casting_types.as_deref() == Some(CHAIN_CASTING)).then(|| {
+            let step_ms = row.chain_delay_duration.unwrap_or_default().max(0.0) * MS_PER_SECOND;
+            let most = row
+                .max_chain_num
+                .and_then(|most| usize::try_from(most).ok())
+                .unwrap_or_default();
+            Self {
+                most,
+                // some seconds
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                step_ms: step_ms.round() as u64,
+                spares_caster: row.ignore_self == Some(true),
+                at_target: most == 1 && row.target_types.as_deref() == Some(ALL_TARGETS),
+            }
+        })
+    }
+}
+
+/// the `TargetTypes` of a spell for friends and enemies
+const ALL_TARGETS: &str = "All";
 /// the `CastingTypes` of an area that opens where it is cast
 const AREA_CASTS: [&str; 5] = ["AoE", "Aoe", "Burnout", "Meteor", PROJECTILE_CAST];
+/// the `Duration` of a spell without an end of its own
+const ENDLESS_MS: i64 = -1;
 /// the `CastingTypes` of a projectile
 const PROJECTILE_CAST: &str = "Projectile";
+/// the spells of a vampire on its meatbag (`Friend`, `IgnoreSelf`; `Direct`, or a `Chain` of one).
+/// Observed (retail): each of 37 calls (radius 5 m) called one meatbag, but one
+/// `Undead_Brute_Consume` killed two friends in the same frame: that is an area. The seeds of
+/// `elephant_h` (radius 1 m) had one creature in reach each time, so one or all is Unknown: areas
+const ONE_FRIEND_SPELLS: [&str; 4] = [
+    "AI_Upyr_Call_Meatbag",
+    "AI_Upyr_Consume_Meatbag",
+    "AI_Upyr_Consume_Meatbag_Beam",
+    "AI_Upyr_Consume_Meatbag_Pushback",
+];
 
 impl SpellPlace {
     fn of(row: &SpellData) -> Self {
@@ -1325,6 +1387,10 @@ impl SpellPlace {
             offset_m,
             on_target: row.use_direct_target_as_attach_owner == Some(true),
             ends_with_caster: row.end_on_caster_death == Some(true),
+            one_friend: ONE_FRIEND_SPELLS.contains(&row.spell_id.as_str()),
+            chain: SpellChain::of(row),
+            lasts_as_effect: row.use_status_effect_duration == Some(true)
+                && row.duration == Some(ENDLESS_MS),
         }
     }
 }
@@ -1760,6 +1826,7 @@ impl CombatSource {
                     creature: CreatureHit::of_row(row),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
                     forced: row.force_attack_to_hit.unwrap_or(false),
+                    ignores_shields: row.ignore_invulnerable == Some(true),
                     impact: ImpactRow::of_row(index, row),
                     threat_multiplier: row.threat_multiplier.unwrap_or(PLAIN_MOD),
                     taunt: TauntRow::of(row),
@@ -1899,6 +1966,8 @@ pub struct CombatData {
     table_attacks: HashMap<(String, String), AttackRow>,
     /// The heart rune charge of every attack row, by its row key (a hit names its row so).
     rune_charges: HashMap<RowKey, RuneChargeRow>,
+    /// the attack rows with [`AttackRow::ignores_shields`]
+    ignores_shields: HashSet<RowKey>,
     /// The impact of every attack row, by its row key.
     impacts: HashMap<RowKey, ImpactRow>,
     /// The ability each item grants while worn (its stats row's `EquipAbility`), by lower-case
@@ -1993,6 +2062,12 @@ impl CombatData {
             .attacks
             .iter()
             .map(|row| (RowKey::of(&row.table, &row.damage_id), row.rune_charge))
+            .collect();
+        let ignores_shields = source
+            .attacks
+            .iter()
+            .filter(|row| row.ignores_shields)
+            .map(|row| RowKey::of(&row.table, &row.damage_id))
             .collect();
         let impacts = source
             .attacks
@@ -2198,6 +2273,7 @@ impl CombatData {
             item_pvp_damage,
             table_attacks,
             rune_charges,
+            ignores_shields,
             impacts,
             item_equip_abilities,
             spell_names: source
@@ -2430,6 +2506,11 @@ impl CombatData {
     /// The heart rune charge of the attack row of key `row` (all 0 for a row it does not know).
     pub fn rune_charge(&self, row: RowKey) -> RuneChargeRow {
         self.rune_charges.get(&row).copied().unwrap_or_default()
+    }
+
+    /// whether a hit of the attack row of key `row` lands on a target that takes no hits
+    pub fn ignores_shields(&self, row: RowKey) -> bool {
+        self.ignores_shields.contains(&row)
     }
 
     /// The impact of the attack row of key `row`; `None` for a row it does not know.
@@ -3224,6 +3305,59 @@ mod tests {
         assert!(!fission.on_caster && fission.on_target);
     }
 
+    #[test]
+    fn only_the_spells_of_a_vampire_on_its_meatbag_take_one_friend() {
+        let of = |id: &str| {
+            let cells = serde_json::json!({
+                "spell_id": id, "casting_types": "Direct", "target_types": "Friend",
+                "ignore_self": true,
+            });
+            SpellPlace::of(&serde_json::from_value(cells).expect("row")).one_friend
+        };
+        assert!(ONE_FRIEND_SPELLS.into_iter().all(of));
+        assert!(!of("Undead_Brute_Consume"), "retail: two at once");
+    }
+
+    /// Build 25810808: the lightning of the undead shaman, and the alert of a sun turret.
+    #[test]
+    fn a_chain_has_its_most_targets_and_its_step() {
+        let of =
+            |cells: serde_json::Value| SpellPlace::of(&serde_json::from_value(cells).expect("row"));
+        let lightning = of(serde_json::json!({
+            "spell_id": "Undead_Shaman_Chain_Lightning", "casting_types": "Chain",
+            "max_chain_num": 3, "chain_delay_duration": 0.3, "ignore_self": true,
+            "use_status_effect_duration": true,
+        }));
+        let rule = SpellChain {
+            most: 3,
+            step_ms: 300,
+            spares_caster: true,
+            at_target: false,
+        };
+        assert_eq!(lightning.chain, Some(rule));
+        assert!(!lightning.lasts_as_effect && !lightning.on_caster);
+        let alert = of(serde_json::json!({
+            "spell_id": "Dungeon_BrimstoneSands00_SunTurretAlert", "casting_types": "Aoe",
+            "duration": -1, "use_status_effect_duration": true,
+        }));
+        assert!(alert.lasts_as_effect && alert.chain.is_none());
+    }
+
+    /// Build 25810808: the buff of a signifer, its mate the meatbag beam, and a ball lightning.
+    #[test]
+    fn a_chain_of_one_for_all_takes_the_target_of_its_move() {
+        let at_target = |targets: &str, most: u32| {
+            let cells = serde_json::json!({
+                "spell_id": "Legion_Signifer_HeroOfLegion", "casting_types": "Chain",
+                "target_types": targets, "max_chain_num": most,
+            });
+            let place = SpellPlace::of(&serde_json::from_value(cells).expect("row"));
+            place.chain.expect("chain").at_target
+        };
+        assert!(at_target(ALL_TARGETS, 1));
+        assert!(!at_target(ALL_TARGETS, 5) && !at_target("Friend", 1) && !at_target("Enemy", 1));
+    }
+
     fn mob_bomb() -> MobSpell {
         let row: crate::generated::SpellData = serde_json::from_value(serde_json::json!({
             "spell_id": MOB_SPELL,
@@ -3270,6 +3404,7 @@ mod tests {
             radius_m: 5.0,
             damage_row: "Explosion".to_owned(),
             on_impact: false,
+            spares_downed: false,
         };
         let pulse = PulseVolume {
             every_ms: Some(350),
@@ -3281,6 +3416,7 @@ mod tests {
             hits: PulseTargets::Players,
             needs_sight: false,
             unblockable: false,
+            spares_downed: false,
             shape: PulseShape::Prism {
                 corners: vec![[-0.25, 0.5], [0.25, 0.5], [0.0, 3.0]],
                 height_m: 3.25,
@@ -3469,6 +3605,7 @@ mod tests {
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
                     forced: false,
+                    ignores_shields: false,
                     impact: ImpactRow::default(),
                 })
                 .to_vec(),
@@ -3635,6 +3772,21 @@ mod tests {
             CombatData::build(source, &rows()),
             Err(CombatDataError::DuplicateAttackRow { .. })
         ));
+    }
+
+    /// build 25810808: `Boss_Breath` and 726 other rows have `IgnoreInvulnerable`
+    #[test]
+    fn a_row_says_that_its_hit_ignores_shields() {
+        const BREATH: &str = "Boss_Breath";
+        let mut source = source();
+        source.attacks.push(AttackRow {
+            damage_id: BREATH.to_owned(),
+            ignores_shields: true,
+            ..source.attacks[0].clone()
+        });
+        let data = CombatData::build(source, &rows()).expect("data");
+        assert!(data.ignores_shields(RowKey::of(PLAYER_TABLE, BREATH)));
+        assert!(!data.ignores_shields(RowKey::of(PLAYER_TABLE, LIGHT)));
     }
 
     #[test]

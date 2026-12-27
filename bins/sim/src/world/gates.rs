@@ -45,7 +45,11 @@
 //!
 //! While a gate stands, its slice's solids stand in every player's ground, those of its state
 //! ([`crate::asset_solids`]; level-collision note section 5.2): the bridges the players cross,
-//! the blockers and doors that stop them.
+//! the blockers and doors that stop them. So do its slice's effect areas ([`super::effect_areas`]):
+//! an ice vent's cold, a brazier's cleansing; and a change of its state can turn one on
+//! ([`nw_world::effect_areas::AreaTurn`]), and so can a named trigger of the slice that a fight
+//! sends ([`SimWorld::trigger_gate`]: the lava of Isabella's arena rises). The areas of the level script's own slice are there as
+//! long as the level's gates are, on or off as the script last switched each by its name.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -77,10 +81,11 @@ use nw_world::records::VitalsSpawn;
 use super::attack::amount_of;
 use super::crafting::{Station, dynamic_ref};
 use super::dungeon_script::DungeonRun;
+use super::effect_areas::yaw_place;
 use super::encounter_roots::object_hits::OBJECT_BODY;
 use super::encounter_roots::{card, place_member};
 use super::gathering::GATHER_REACH_M;
-use super::level_scripts::{NEED_THROWN_ITEMS, Roster, ScriptEvent, ScriptRun};
+use super::level_scripts::{AreaFights, NEED_THROWN_ITEMS, Roster, ScriptEvent, ScriptRun};
 use super::{INTERACTION_ACCEPTED, Player, SimWorld, gather_answer};
 use crate::asset_solids::{ShownSolids, SliceSolids};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -246,6 +251,21 @@ struct LiveGate {
     health: Option<GateHealth>,
     /// The players may use it.
     usable: bool,
+    /// how many times it came into the world
+    came: u32,
+    /// the open effect areas of its slice
+    areas: Option<GateAreas>,
+}
+
+/// the open effect areas of a gate's slice
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GateAreas {
+    /// their handle ([`SimWorld::open_slice_areas_at`])
+    handle: u64,
+    /// the state of the gate that they know
+    state: u8,
+    /// [`LiveGate::came`] of the gate that they are of
+    came: u32,
 }
 
 /// The gatherable state member of component `component`.
@@ -378,6 +398,8 @@ impl LiveGate {
             mob: None,
             health: None,
             usable: true,
+            came: 0,
+            areas: None,
             def,
         }
     }
@@ -424,6 +446,7 @@ impl LiveGate {
             entity: self.def.entity,
             position: self.def.position,
             yaw_deg: self.def.yaw_deg,
+            scale: self.def.scale,
             script: self.def.script,
             ..slice.def.clone()
         };
@@ -456,6 +479,7 @@ impl LiveGate {
     /// state stopped at its end and the others at 0.
     fn spawn(&mut self, state: Option<u8>) -> Vec<BundleMember> {
         self.present = true;
+        self.came += 1;
         self.usable = true;
         self.due.clear();
         self.loops.clear();
@@ -561,6 +585,16 @@ impl LiveGate {
                 },
             }));
         self.run_timelines(now_ms)
+    }
+
+    /// the trigger `name` of its slice comes at `now_ms`: the states of the timelines that start now
+    fn trigger(&mut self, name: &str, now_ms: u64) -> Vec<BundleMember> {
+        let own = self.def.triggers.iter().filter(|own| own.name == name);
+        let plays: Vec<(u64, f32)> = own
+            .flat_map(|own| &own.plays)
+            .map(|play| (play.component, play.delay_s))
+            .collect();
+        self.play(self.parts.len(), &plays, now_ms)
     }
 
     /// The states of the timelines that start or stop by `now_ms`.
@@ -888,6 +922,45 @@ pub(super) struct LevelGates {
     broke: Vec<usize>,
     /// The solids of the standing gates.
     solids: ShownSolids,
+    /// the open effect areas of the level script's own slice
+    script_areas: Option<ScriptAreas>,
+    /// the fights of a level that goes without its script
+    fights: Option<AreaFights>,
+}
+
+/// the open effect areas of a level script's own slice
+#[derive(Clone)]
+struct ScriptAreas {
+    /// their handle ([`SimWorld::open_areas`])
+    handle: u64,
+    /// the name of each one's entity, and what the script last switched it to
+    switched: Vec<(Name, Option<bool>)>,
+}
+
+impl ScriptAreas {
+    /// the areas that `switches` turns now, each with whether it goes on
+    fn follow(&mut self, switches: &BTreeMap<Name, bool>) -> Vec<(usize, u64, bool)> {
+        let mut turns = Vec::new();
+        for (area, (name, last)) in self.switched.iter_mut().enumerate() {
+            let now = switches.get(name).copied();
+            if let Some(on) = now.filter(|_| now != *last) {
+                *last = now;
+                turns.push((area, 0, on));
+            }
+        }
+        turns
+    }
+
+    /// the areas that the script turned on: they go off when no script runs any more
+    fn let_go(&mut self) -> Vec<(usize, u64, bool)> {
+        let mut turns = Vec::new();
+        for (area, (_, last)) in self.switched.iter_mut().enumerate() {
+            if last.take() == Some(true) {
+                turns.push((area, 0, false));
+            }
+        }
+        turns
+    }
 }
 
 impl LevelGates {
@@ -925,6 +998,8 @@ impl LevelGates {
                 .map(|slice| LiveGate::of(slice.clone(), uses))
                 .collect(),
             solids: ShownSolids::default(),
+            script_areas: None,
+            fights: None,
         };
         let spawns = match &made.rules {
             GateRules::Scripts(_) => Vec::new(),
@@ -1316,6 +1391,7 @@ impl LevelGates {
                         }
                         if live.def.creature.is_some() {
                             live.present = true;
+                            live.came += 1;
                             changes.push(GateChange::Creature { gate });
                             continue;
                         }
@@ -1470,6 +1546,15 @@ impl SimWorld {
             .and_then(|scripts| ScriptRun::new(scripts, level, salt));
         let rules = scripts.map_or(GateRules::Open, |run| GateRules::Scripts(Box::new(run)));
         self.spawn_gates(level, rules, salt);
+        if let Some(gates) = self.dungeon_gates.as_mut().filter(|_| waits) {
+            gates.fights = Some(AreaFights::default());
+        }
+    }
+
+    /// Whether the level goes without its script, and its fights are lost as the script says.
+    pub(super) fn has_area_fights(&self) -> bool {
+        let gates = self.dungeon_gates.as_ref();
+        gates.is_some_and(|gates| gates.fights.is_some())
     }
 
     /// Whether a script of the game drives the level.
@@ -1490,9 +1575,111 @@ impl SimWorld {
         let gatherables = &self.content.gatherables;
         let (gates, spawns) =
             LevelGates::new(level, rules, &|name| part_use(gatherables, name), namespace);
-        self.dungeon_gates = Some(self.with_health(gates, level));
+        let mut gates = self.with_health(gates, level);
+        gates.script_areas = self.open_script_areas(&level.script_slice);
+        self.dungeon_gates = Some(gates);
         self.apply_gate_changes(spawns);
         self.sync_gate_solids();
+        self.sync_gate_areas();
+    }
+
+    /// opens the effect areas of the level script slice `slice`; `None` when it has none
+    fn open_script_areas(&mut self, slice: &str) -> Option<ScriptAreas> {
+        let content = Arc::clone(&self.content);
+        let own = content.effect_areas.of_script(slice);
+        (!own.is_empty()).then(|| ScriptAreas {
+            handle: self.open_areas(own.iter().map(|own| own.area.clone()).collect()),
+            switched: own
+                .iter()
+                .map(|own| (lowercase_crc32(&own.name), None))
+                .collect(),
+        })
+    }
+
+    /// the effect areas of the gates that stand, each as the gate's state turns it, and those of the
+    /// level script's own slice, as the script switched them
+    fn sync_gate_areas(&mut self) {
+        let Some(mut gates) = self.dungeon_gates.take() else {
+            return;
+        };
+        let content = Arc::clone(&self.content);
+        for live in &mut gates.gates {
+            let stands = live.present && !live.broken();
+            let state = live.state();
+            // one that went and came back in one tick is another one
+            if let Some(old) = live.areas.filter(|old| !stands || old.came != live.came) {
+                self.close_slice_areas(old.handle);
+                live.areas = None;
+            }
+            if !stands {
+                continue;
+            }
+            let def = &live.def;
+            let turns = |from: u8| -> Vec<(usize, u64, bool)> {
+                let turns = content.effect_areas.turns_of(&def.slice).iter();
+                turns
+                    .filter(|turn| (turn.from, turn.to) == (from, state))
+                    .map(|turn| (turn.area, turn.at_ms, turn.on))
+                    .collect()
+            };
+            if let Some(open) = &mut live.areas {
+                if open.state != state {
+                    self.turn_slice_areas(open.handle, &turns(open.state));
+                    open.state = state;
+                }
+                continue;
+            }
+            let place = yaw_place(def.position, def.yaw_deg, def.scale.unwrap_or(1.0));
+            let Some(handle) = self.open_slice_areas_at(&def.slice, &place) else {
+                continue;
+            };
+            // a script can bring it in another state than its slice loads in: that change is over
+            let mut over = def
+                .parts
+                .first()
+                .map_or_else(Vec::new, |part| turns(part.first));
+            over.sort_by_key(|(_, at_ms, _)| *at_ms);
+            for (_, at_ms, _) in &mut over {
+                *at_ms = 0;
+            }
+            self.turn_slice_areas(handle, &over);
+            live.areas = Some(GateAreas {
+                handle,
+                state,
+                came: live.came,
+            });
+        }
+        if let Some(areas) = &mut gates.script_areas {
+            let turns = match &gates.rules {
+                GateRules::Scripts(run) => areas.follow(run.switches()),
+                _ => areas.let_go(),
+            };
+            self.turn_slice_areas(areas.handle, &turns);
+        }
+        self.dungeon_gates = Some(gates);
+    }
+
+    /// the standing gates `name` get the trigger `trigger` of their slice at `now_ms`: it starts
+    /// timelines and turns areas on and off
+    pub(super) fn trigger_gate(&mut self, name: &str, trigger: &str, now_ms: u64) {
+        let Some(mut gates) = self.dungeon_gates.take() else {
+            return;
+        };
+        let content = Arc::clone(&self.content);
+        let name = lowercase_crc32(name);
+        let mut changes = Vec::new();
+        let named = gates.gates.iter_mut().enumerate();
+        for (gate, live) in named.filter(|(_, live)| live.present && live.name == name) {
+            change(&mut changes, gate, live.trigger(trigger, now_ms));
+            if let Some(open) = live.areas {
+                let turns = content
+                    .effect_areas
+                    .trigger_turns_of(&live.def.slice, trigger);
+                self.turn_slice_areas(open.handle, &turns);
+            }
+        }
+        self.dungeon_gates = Some(gates);
+        self.apply_gate_changes(changes);
     }
 
     /// `gates` with the health of those that take hits and the volumes attacks meet, on `level`.
@@ -1562,6 +1749,11 @@ impl SimWorld {
             }
             for number in gates.numbers() {
                 self.stations.remove_camp(number);
+            }
+            let of_gates = gates.gates.iter().filter_map(|live| live.areas);
+            let of_script = gates.script_areas.iter().map(|areas| areas.handle);
+            for handle in of_gates.map(|open| open.handle).chain(of_script) {
+                self.close_slice_areas(handle);
             }
             if let Some(shown) = gates.solids.index() {
                 let mut query = self.world.query::<&mut Player>();
@@ -1667,11 +1859,18 @@ impl SimWorld {
                 }
             });
         }
+        if let Some(fights) = &mut gates.fights {
+            let sight = self.level_sight(run, &people, &[]);
+            let actions = fights.step(&sight, now_ms);
+            self.act_on_run(&actions, &roster);
+            run.follow_script(&actions, false);
+        }
         gates.roster = roster;
         self.dungeon_gates = Some(gates);
         self.apply_gate_changes(changes);
         self.change_level_object(level_members);
         self.sync_gate_solids();
+        self.sync_gate_areas();
     }
 
     /// Player `entity` (`number`) starts interaction `request` with a gate without a gatherable or
@@ -1896,7 +2095,7 @@ fn part_use(gatherables: &Gatherables, name: &str) -> Option<PartUse> {
 
 #[cfg(test)]
 pub(in crate::world) mod tests {
-    use nw_content::dungeon_gates::{GateTimeline, StateStop, UsePlay};
+    use nw_content::dungeon_gates::{GateTimeline, GateTrigger, StateStop, UsePlay};
 
     use super::super::crafting::{CARD_COMPONENT, Stations};
     use super::super::slots::Slot;
@@ -2752,6 +2951,163 @@ pub(in crate::world) mod tests {
         );
         world.stop_gates();
         assert_eq!(floor(&mut world), None, "no gate stands after the instance");
+    }
+
+    /// the ice vents of the Great Cleave: the cold comes and goes with the gate
+    #[test]
+    fn a_gates_ground_gives_its_effect_only_while_the_gate_stands() {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::{AreaRules, AreaTargets, AreaTurn, EffectArea, TriggerTurn};
+
+        use crate::world::Motion;
+        use crate::world::afflictions::tests::effect_row;
+        use crate::world::tests::{join, world_with_spawns};
+        const COLD: &str = "Frozen_Wind_Debuff";
+        const RADIUS_M: f32 = 4.0;
+        const HALF_SIZE: f32 = 0.5;
+        let mut level = level();
+        level.gates.truncate(1);
+        let [x, y, z] = level.gates[0].position;
+        let slice = level.gates[0].slice.clone();
+        let mut world = world_with_spawns(Vec::new());
+        let content = Arc::make_mut(&mut world.content);
+        content.status_effects =
+            nw_content::status_effects::StatusEffectRules::from_tables(&nw_content::Tables {
+                status_effect_data: vec![nw_content::table::Table {
+                    source_path: String::new(),
+                    unique_id: String::new(),
+                    rows: vec![effect_row(COLD, -1.0)],
+                }],
+                ..nw_content::Tables::default()
+            });
+        let ground = EffectArea {
+            effects: vec![COLD.to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere { radius: RADIUS_M },
+                place: IDENTITY_AFFINE,
+            },
+            rules: AreaRules {
+                remove_on_exit: true,
+                ..AreaRules::default()
+            },
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
+        };
+        content.effect_areas.slices.insert(slice, vec![ground]);
+        join(&mut world, 1, 0.0);
+        let entity = world.player_by_number(1).expect("player");
+        let limits = world.settings.limits;
+        let beside = position([x + RADIUS_M - 1.0, y, z]);
+        world
+            .world
+            .get_mut::<crate::world::Body>(entity)
+            .expect("body")
+            .motion = Motion::new(beside, NOW, &limits);
+        let cold = |world: &mut SimWorld| {
+            world.sync_gate_areas();
+            world.tick_effect_areas();
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.status_effects.applications(lowercase_crc32(COLD))
+        };
+        let stands = |world: &mut SimWorld, stands: bool| {
+            let gates = world.dungeon_gates.as_mut().expect("gates");
+            gates.gates[0].present = stands;
+        };
+        world.spawn_gates(&level, GateRules::Open, 0);
+        assert_eq!(cold(&mut world), Some(1));
+        stands(&mut world, false);
+        assert_eq!(cold(&mut world), None, "the gate is gone");
+        stands(&mut world, true);
+        assert_eq!(cold(&mut world), Some(1), "it is back");
+        world.stop_gates();
+        assert_eq!(cold(&mut world), None, "the run is over");
+        level.gates[0].scale = Some(HALF_SIZE);
+        world.spawn_gates(&level, GateRules::Open, 0);
+        assert_eq!(cold(&mut world), None, "half the size");
+        world.stop_gates();
+        // its opening ends the cold half a second later
+        let ends = AreaTurn {
+            from: HEALTHY_GATHERABLE,
+            to: DEPLETED_GATHERABLE,
+            area: 0,
+            at_ms: 500,
+            on: false,
+        };
+        let turns = &mut Arc::make_mut(&mut world.content).effect_areas.turns;
+        turns.insert(level.gates[0].slice.clone(), vec![ends]);
+        level.gates[0].scale = None;
+        world.spawn_gates(&level, GateRules::Open, 0);
+        assert_eq!(cold(&mut world), None, "it came open");
+        let gates = world.dungeon_gates.as_mut().expect("gates");
+        gates.gates[0].present = false;
+        gates.gates[0].spawn(Some(HEALTHY_GATHERABLE));
+        assert_eq!(cold(&mut world), Some(1), "another one, closed");
+        let ends = TriggerTurn {
+            trigger: "Rise_1".to_owned(),
+            area: 0,
+            at_ms: 0,
+            on: false,
+        };
+        let turns = &mut Arc::make_mut(&mut world.content).effect_areas.trigger_turns;
+        turns.insert(level.gates[0].slice.clone(), vec![ends]);
+        world.trigger_gate(&level.gates[0].name, "Rise_2", NOW);
+        assert_eq!(cold(&mut world), Some(1), "another trigger");
+        world.trigger_gate(&level.gates[0].name, "Rise_1", NOW);
+        assert_eq!(cold(&mut world), None);
+    }
+
+    /// the lava of Isabella's arena: `Rise_1` plays its first timeline once to its end (4.065 s)
+    #[test]
+    fn a_trigger_of_a_gate_plays_its_timelines() {
+        let (mut gates, _) = closed(&level());
+        let live = &mut gates.gates[0];
+        live.def.triggers = vec![GateTrigger {
+            name: "Rise_1".to_owned(),
+            plays: vec![UsePlay {
+                component: OPEN_TIMELINE,
+                delay_s: 0.0,
+            }],
+        }];
+        let version = live.version;
+        assert!(live.trigger("Rise_2", NOW).is_empty(), "another trigger");
+        let started = live.trigger("Rise_1", NOW);
+        assert_eq!(
+            body_of(&started, OPEN_TIMELINE),
+            body(&TimelineState::start(version + 1))
+        );
+        let timelines = live.def.timelines.iter();
+        let length_s = timelines
+            .filter(|timeline| timeline.component == OPEN_TIMELINE)
+            .map(|timeline| timeline.length_s)
+            .sum();
+        let ended = live.run_timelines(NOW + seconds_ms(length_s));
+        assert_eq!(
+            body_of(&ended, OPEN_TIMELINE),
+            body(&TimelineState::end(version + 2, length_s))
+        );
+    }
+
+    #[test]
+    fn a_level_scripts_areas_follow_only_its_new_switches() {
+        const PORTAL: Name = 5;
+        let mut areas = ScriptAreas {
+            handle: 1,
+            switched: vec![(4, None), (PORTAL, None)],
+        };
+        assert!(areas.follow(&BTreeMap::new()).is_empty());
+        let on = BTreeMap::from([(PORTAL, true)]);
+        assert_eq!(areas.follow(&on), [(1, 0, true)]);
+        assert!(areas.follow(&on).is_empty(), "once");
+        let mut failed = areas.clone();
+        assert_eq!(failed.let_go(), [(1, 0, false)], "the script is gone");
+        assert!(failed.let_go().is_empty());
+        assert_eq!(
+            areas.follow(&BTreeMap::from([(PORTAL, false)])),
+            [(1, 0, false)]
+        );
     }
 
     #[test]

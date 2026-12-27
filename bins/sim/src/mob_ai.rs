@@ -27,8 +27,9 @@
 //!   long to reach a new target before `UnreachableTargetLeash` sends it home). It stands still
 //!   while no search gave an answer ([`MindState::unreached_ms`]).
 //! - `Target_Score`: [`HELD_TARGET_SCORE`] while it has a target.
-//! - `Target_Vitals_State`, `Vitals_State`: 4 while alive (Inferred: the trees name the test
-//!   `$Target_Vitals_State Equal 4` "HasAliveTarget", 154 times; a dead player is no target).
+//! - `Target_Vitals_State`: 4 alive, 1 at death's door, 3 dead (game data: the trees name their tests
+//!   "HasAliveTarget" 4, "HasDownedTarget" 1 and "HasDeadOrDownedTarget" 1 or 3). `Vitals_State`:
+//!   always 4.
 //! - `Health_Percent`: 0 to 100 (Observed: the trees compare it with 5 to 100, and 33.33 and
 //!   66.67 for thirds).
 //! - `Spawn_Pos`, `Last_Damage_Pos`, `Full_Body_Reaction`, `Waypoint_Pos`, `Waypoint_Duration`.
@@ -50,6 +51,7 @@ mod walk_start;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use nw_content::player_attacks::ShapePath;
 
@@ -57,7 +59,7 @@ use nw_ai::brain::{
     Brain, Command, Destination, MAX_PLANS_PER_TICK, MotionOutcome, Runtime, Slot, World,
 };
 use nw_ai::data::{
-    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, EffectActivity, FragmentVariant,
+    AiData, Archetype, BEAM_BONE_CLIP, BEAM_NAME, CageAction, EffectRemoval, FragmentVariant,
     Hearing, HitFacts, MobCage, NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach,
     ProcWindow, SliceTriggerRef,
 };
@@ -72,7 +74,7 @@ use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
-use nw_formats::mannequin::PARAM_LIST_SEPARATOR;
+use nw_formats::mannequin::{DeathActivity, PARAM_LIST_SEPARATOR};
 use nw_sim_core::character::{CapsuleShape, PLAYER_RADIUS_M};
 use nw_sim_core::movement::FLOOR_RAY_ABOVE_M;
 use nw_sim_core::steering::StrafeFacing;
@@ -172,7 +174,7 @@ const STALL_MS: u64 = 2_000;
 const STALL_REACH_M: f32 = FLOOR_STEP_M;
 /// How long an ask of a way search off the tick lives ([`PathPool`]): its mob asks again after
 /// [`PATH_RETRY_MS`].
-pub const PATH_ASK_LIFE: std::time::Duration = std::time::Duration::from_millis(PATH_RETRY_MS);
+pub const PATH_ASK_LIFE: Duration = Duration::from_millis(PATH_RETRY_MS);
 /// A mob in a fight keeps a place of its way out each this far, for its way home when no search
 /// finds one, m (our engineering limit).
 const TRAIL_STEP_M: f32 = 2.0;
@@ -200,6 +202,11 @@ const ROUTE_POINT_AT_SPAWN_M: f32 = 1.0;
 const LEASH_OPT_OUT_PARAM: &str = "Leash_Opt_Out";
 /// `Target_Vitals_State` and `Vitals_State` of a living entity (see the module notes).
 const ALIVE_VITALS_STATE: i64 = 4;
+/// `Target_Vitals_State` of a player at death's door (game data: `HasDownedTarget` of the leash
+/// wants it before the finisher).
+const DOWNED_VITALS_STATE: i64 = 1;
+/// `Target_Vitals_State` of a dead player (game data: `HasDeadOrDownedTarget` wants 1 or 3).
+const DEAD_VITALS_STATE: i64 = 3;
 /// The vitals state filter of an `EntityQueryCondition` that filters nothing (Inferred: "Check
 /// For Players" holds it in `MatchingVitalsState` and in `NotMatchingVitalsState` at once).
 const NO_VITALS_STATE_FILTER: i64 = 6;
@@ -232,6 +239,8 @@ const DEATH_ALIAS: &str = "Death";
 /// the tag fell one tick after `Berserk_Rage_On` set it, and that mob played `Berserk_Rage_On`
 /// again and again for 57 s.
 const HAS_ATTACK_TARGET_TEST: &str = "IfHasAttackTarget";
+/// The test that starts a fall.
+const DEAD_TEST: &str = "IfDead";
 /// The blackboard key of the ring of a mob's place around its target, and the value a mob of
 /// this server holds: a place in the ring next to its target.
 ///
@@ -266,10 +275,12 @@ const ENABLE_STAGGER_EFFECT: &str = "AI_Enable_Stagger";
 /// during specific fragments"; `DisableStaggerReaction`: grit stays on, the stagger waits for
 /// the next hit after the marker).
 const DISABLE_STAGGER_MARKERS: [&str; 2] = ["DisableStagger", "DisableStaggerReaction"];
-/// The effect the stagger holds while it plays (`ModifyStatusEffects` of `Reaction_Staggered`:
-/// applied on enter, removed on exit; `StaminaRate` -100 holds the regen, and its
-/// `OnEndStatusEffect` `AI_Staggered_StaggerDamageResist` follows).
-const STAGGER_TRACKER_EFFECT: &str = "AI_Staggered_Tracker";
+/// the fact that starts `Meatbag_Consume_Intro` when it is not 0. no node of a tree and no action
+/// sets it (`baseai_reset_communication` clears it), so the engine does: here while the mob holds
+/// [`CALLED_EFFECT`]. Observed (retail, 37 calls): the move starts in the frame of the call
+const COMMUNICATOR_FACT: &str = "Communicator_ID";
+/// the effect that the spell of a vampire's call gives (`AI_Upyr_Call_Meatbag`)
+const CALLED_EFFECT: &str = "AI_Upyr_Meatbag_HasBeenCalled";
 /// How long before its fragment's end the stagger ends and its `ResetStamina` fills the
 /// stamina: its deactivation `IfFragmentDone ExitOffsetSeconds="0.1"` (Observed: the ledgers'
 /// child 44 was full 5.80 s after the zero state on the dynasty, corruption and sand heavies,
@@ -427,11 +438,14 @@ struct Names {
     named_clip: Option<NameId>,
     named_clip_name: Option<NameId>,
     has_attack_target: Option<NameId>,
+    /// [`DEAD_TEST`].
+    dead_test: Option<NameId>,
     broken_guard: Option<NameId>,
     stagger: Option<NameId>,
     enable_stagger: Option<NameId>,
     disable_stagger: [Option<NameId>; 2],
-    stagger_tracker: Option<NameId>,
+    /// The fact that a mob answers the call of another ([`COMMUNICATOR_FACT`]).
+    communicator: Option<KeyId>,
     damage_clip: Option<NameId>,
     beam_bone_clip: Option<NameId>,
     beam_name: Option<NameId>,
@@ -543,6 +557,8 @@ pub struct MobAi {
     /// For each archetype, the moves of its own of its grid ([`CageAction::own_move`]), in the
     /// grid's order.
     own_moves: Vec<Vec<u32>>,
+    /// For each archetype, the moves of its grid that a hit starts ([`CageAction::hit_move`]).
+    hit_moves: Vec<Vec<u32>>,
 }
 
 impl MobAi {
@@ -555,6 +571,7 @@ impl MobAi {
         let names = Names {
             reaction: name(REACTION_ALIAS),
             death: name(DEATH_ALIAS),
+            dead_test: name(DEAD_TEST),
             named_clip: name(NAMED_CLIP),
             named_clip_name: name(NAMED_CLIP_NAME),
             has_attack_target: name(HAS_ATTACK_TARGET_TEST),
@@ -562,7 +579,7 @@ impl MobAi {
             stagger: name(STAGGER_ACTION),
             enable_stagger: name(ENABLE_STAGGER_EFFECT),
             disable_stagger: DISABLE_STAGGER_MARKERS.map(name),
-            stagger_tracker: name(STAGGER_TRACKER_EFFECT),
+            communicator: key(COMMUNICATOR_FACT),
             damage_clip: name(DAMAGE_CLIP),
             beam_bone_clip: name(BEAM_BONE_CLIP),
             beam_name: name(BEAM_NAME),
@@ -610,12 +627,14 @@ impl MobAi {
                 *radius = Some(radius.map_or(kind, |known| known.min(kind)));
             }
         }
-        let own_moves = runtime
-            .data()
-            .archetypes
-            .iter()
-            .map(|arch| own_moves_of(runtime.data(), arch))
-            .collect();
+        let moves_by_kind = |is_one: fn(&CageAction) -> bool| -> Vec<Vec<u32>> {
+            let archetypes = runtime.data().archetypes.iter();
+            archetypes
+                .map(|arch| grid_moves(runtime.data(), arch, is_one))
+                .collect()
+        };
+        let own_moves = moves_by_kind(|cage| cage.own_move);
+        let hit_moves = moves_by_kind(|cage| cage.hit_move);
         Self {
             runtime,
             names,
@@ -630,6 +649,7 @@ impl MobAi {
                 .map(|radius| radius.unwrap_or(MOB_BODY.radius_m))
                 .collect(),
             own_moves,
+            hit_moves,
         }
     }
 
@@ -803,7 +823,18 @@ impl MobAi {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// The action of archetype `archetype`'s grid whose alias is `alias`.
+    /// The moves that a hit starts ([`CageAction::hit_move`]) of archetype `archetype`.
+    fn hit_moves(&self, archetype: u32) -> &[u32] {
+        self.hit_moves
+            .get(archetype as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The action of archetype `archetype`'s grid whose alias is `alias`: the first by its name.
+    ///
+    /// Observed (retail): a kind with `Death_KillMinions` alone under the alias `Death` played it
+    /// in 245 of 245 deaths, one with `Death_FB` alone that in 6,122 of 6,122, and one with more
+    /// than one played `Death` in 4,183 of 4,183.
     fn aliased(&self, archetype: u32, alias: Option<NameId>) -> Option<u32> {
         let data = self.data();
         let alias = alias?;
@@ -1564,6 +1595,14 @@ impl Around {
     }
 }
 
+/// Whether the move of node `node` ends a player at death's door (`CanKillDeathsDoor`).
+///
+/// Observed (build 25810808): 6 nodes of all trees: `DeathsDoorFinisher` (1,094 creatures), two
+/// `KillPlayer`, `OozeFling` and two `Acid Spit`
+fn ends_downed(ai: &MobAi, node: NodeId) -> bool {
+    matches!(&ai.data().node(node).kind, NodeKind::Cage(cage) if cage.can_kill_deaths_door)
+}
+
 /// The CAGE action a mob plays, as its replicated animation shows it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shown {
@@ -1710,6 +1749,13 @@ pub struct Strike {
     /// For a beam's hit: the stamina a block of it takes (`m_blockStaminaDamage`), in place of
     /// its weapon's.
     pub beam_block: Option<f32>,
+    /// it does nothing to a player at death's door: the move's node has no `CanKillDeathsDoor`,
+    /// the volume, shot or beam has `m_doNotKillOnDeathsDoor`.
+    ///
+    /// Observed (retail, 144 recordings): of 371 stays at death's door 27 ended by the attacker's
+    /// finisher and 13 by `AI_Boss_Victory_Wipe`; of 72 other swings that reached a still downed
+    /// player after the delay none hit, where 60 % of 833 hit a standing one
+    pub spares_downed: bool,
 }
 
 /// The swing of the action a mob plays.
@@ -1719,6 +1765,8 @@ struct OpenSwing {
     number: u32,
     /// Whether a move plays the action: it ends with the move.
     moving: bool,
+    /// [`Strike::spares_downed`]
+    spares_downed: bool,
 }
 
 /// The hit shape of a damage window, in the root space of its mob.
@@ -1831,10 +1879,10 @@ pub struct NearMob {
 /// instance's mutation), as its tree and its body read them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeldEffects {
-    /// The effect ids.
-    pub effects: Vec<String>,
-    /// Their `EffectCategories` (lower case).
-    pub categories: Vec<String>,
+    /// The effect ids, each with its stacks.
+    pub effects: Vec<(String, u32)>,
+    /// Their `EffectCategories` (lower case), each with the stacks of its effect.
+    pub categories: Vec<(String, u32)>,
     /// What they keep the mob from doing.
     pub control: Control,
     /// The sum of their `StaminaRate`: its guard's regen is `1 +` this times the plain one
@@ -1846,15 +1894,49 @@ pub struct HeldEffects {
     /// The sum of their `MoveSpeedMod`: its speeds are `1 +` this times the plain ones
     /// ([`HeldEffects::speed_scale`]).
     pub move_speed_mod: f32,
+    /// The sum of their `MaxHealthMod`: the share they add to its max health.
+    pub max_health_mod: f64,
 }
 
 impl HeldEffects {
+    /// Whether `effect` is among them.
+    pub fn has_effect(&self, effect: &str) -> bool {
+        self.effect_stacks(effect) > 0
+    }
+
+    /// How many stacks of `effect` they are; 0 without it.
+    pub fn effect_stacks(&self, effect: &str) -> u32 {
+        stacks_in(&self.effects, effect)
+    }
+
+    /// How many stacks the effects of `category` have together.
+    pub fn category_stacks(&self, category: &str) -> u32 {
+        stacks_in(&self.categories, category)
+    }
+
     /// The multiple of a mob's move speeds: one plus the held `MoveSpeedMod`s, at least 0
     /// (`Musket_Sticky_Slow` -0.15: "Slow reduces target's movement speed"; Inferred: the shares
     /// of two effects add, as the `StaminaRate`s do).
     pub fn speed_scale(held: Option<&Self>) -> f32 {
         held.map_or(1.0, |held| (1.0 + held.move_speed_mod).max(0.0))
     }
+}
+
+/// The stacks of `name` in `held`, in any letter case.
+fn stacks_in(held: &[(String, u32)], name: &str) -> u32 {
+    held.iter()
+        .filter(|(known, _)| known.eq_ignore_ascii_case(name))
+        .map(|(_, stacks)| stacks)
+        .sum()
+}
+
+/// What a tree or a move of a mob does to a status effect on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectChange {
+    /// It puts the effect on: one more stack.
+    On,
+    /// It takes the effect off.
+    Off(EffectRemoval),
 }
 
 /// Those a mob's tree can act on in one step, the mob's own entity and the ground under them.
@@ -1867,6 +1949,8 @@ struct Others<'a> {
     mobs: &'a [NearMob],
     /// The level's ground; `None` in a step of the engine's own actions.
     ground: Option<&'a (dyn Ground + Sync)>,
+    /// The status effects it holds ([`Surroundings::held`]).
+    held: Option<&'a HeldEffects>,
 }
 
 impl Others<'_> {
@@ -1876,6 +1960,7 @@ impl Others<'_> {
         seen: &[],
         mobs: &[],
         ground: None,
+        held: None,
     };
 }
 
@@ -1909,7 +1994,7 @@ impl Summon {
 pub struct Surroundings<'a> {
     /// The sim time.
     pub now_ms: u64,
-    /// The players it may take as targets.
+    /// The players it may take as targets, and its own dead target ([`TreeMind::set_dead_target`]).
     pub seen: &'a [Seen],
     /// The level's ground: the terrain and the level collision's structures.
     pub ground: &'a (dyn Ground + Sync),
@@ -2044,7 +2129,12 @@ struct MindState {
     aim: Option<Aim>,
     /// The status effects its tree put on it (`true`) or took off it since the last
     /// [`TreeMind::take_status_changes`] (`StatusEffectDecorator`).
-    status_changes: Vec<(NameId, bool)>,
+    status_changes: Vec<(NameId, EffectChange)>,
+    /// The death that a move gave it since the last [`TreeMind::take_death`].
+    death: Option<DeathActivity>,
+    /// The orders that its moves gave to those it called since the last
+    /// [`TreeMind::take_orders`].
+    orders: Vec<u32>,
     /// The actions the engine runs by their condition.
     engine_runs: Vec<EngineRun>,
     /// The action of the reaction that plays (the grid's `Reaction`, or a broken guard's).
@@ -2053,10 +2143,13 @@ struct MindState {
     /// with its fragment: the stagger (the fragment its `ChangeActionFragment` chose by the side
     /// of the hit, [`TreeMind::stagger`]) or a move of its own ([`TreeMind::start_own_move`]).
     engine_move: Option<(Shown, NameId)>,
-    /// The move of its own that plays ([`CageAction::own_move`]).
+    /// The move of its own, or that a hit started, that plays ([`CageAction::own_move`],
+    /// [`CageAction::hit_move`]).
     own_move: Option<u32>,
-    /// The status effect activities of the move that plays, when it has some.
-    effect_run: Option<EffectRun>,
+    /// It is dead and its fall waits for the move that plays ([`TreeMind::death_waits`]).
+    last_move: bool,
+    /// The moves with status effect activities that play.
+    effect_runs: Vec<EffectRun>,
     /// Its own moves that played and whose tests have held since.
     own_moves_done: Vec<u32>,
     /// Its share of its health, as of its last step.
@@ -2081,6 +2174,10 @@ struct MindState {
     stealth_senses: Option<StealthSenses>,
     /// The stealthed players near it ([`TreeMind::set_stealthed`]).
     stealthed: Vec<u64>,
+    /// the players near it at death's door ([`TreeMind::set_downed`])
+    downed: Vec<u64>,
+    /// its target, when that player is dead ([`TreeMind::set_dead_target`])
+    dead: Option<u64>,
     /// Its vitals row's difficulty tier ([`TreeMind::set_difficulty_tier`]).
     difficulty_tier: Option<u32>,
     /// The place it guards ([`SpawnAi::guard_objective`]).
@@ -2134,14 +2231,28 @@ enum TargetReason {
 struct EngineRun {
     action: u32,
     tags_on: Vec<bool>,
+    /// When its fragment ends it ([`CageAction::end_offset_s`]).
+    ends_ms: Option<u64>,
 }
 
-/// The play `serial` ([`Shown::serial`]) of a move with status effect activities
-/// ([`CageAction::effects`]), and which of them are on.
+/// Whose move gives the mob status effects ([`CageAction::effects`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveOf {
+    /// The move of its own ([`CageAction::own_move`]) or the reaction that plays.
+    Body,
+    /// This action, which the engine runs beside the others.
+    Engine(u32),
+    /// The task of a node of its tree; `waited`: the tree waits for its end.
+    Tree { slot: Slot, waited: bool },
+}
+
+/// A move that acts on the mob itself or on those it called ([`CageAction::acts_on_own`]) and
+/// plays, and which of its status effect activities, then of its orders, are on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EffectRun {
+    of: MoveOf,
     action: u32,
-    serial: u32,
+    started_ms: u64,
     on: Vec<bool>,
 }
 
@@ -2964,9 +3075,11 @@ impl MindState {
 
     /// whether its collision with characters is off at `now_ms`
     fn passes_bodies(&self, now_ms: u64) -> bool {
-        self.collision_off_ms
-            .iter()
-            .any(|(from, to)| (*from..*to).contains(&now_ms))
+        self.body.passes_players
+            || self
+                .collision_off_ms
+                .iter()
+                .any(|(from, to)| (*from..*to).contains(&now_ms))
     }
 
     /// keeps when its collision with characters was off, for the clients show it later
@@ -2980,13 +3093,22 @@ impl MindState {
         }
     }
 
-    /// An action puts status effect `effect` on the mob (`on`), for the world to hold, or takes
-    /// it off, also when its slice gave it (`AI_Enable_Stagger`).
-    fn change_effect(&mut self, effect: NameId, on: bool) {
-        if !on {
+    /// An action puts status effect `effect` on the mob, for the world to hold, or takes it off,
+    /// also when its slice gave it (`AI_Enable_Stagger`).
+    fn change_effect(&mut self, effect: NameId, change: EffectChange) {
+        if matches!(change, EffectChange::Off(_)) {
             self.statuses.retain(|known| *known != effect);
         }
-        self.status_changes.push((effect, on));
+        self.status_changes.push((effect, change));
+    }
+
+    /// The move that a dead mob plays is over: it falls.
+    fn end_last_move(&mut self, now_ms: u64) {
+        self.last_move = false;
+        self.engine_move = None;
+        self.end_attack(now_ms);
+        self.shown = None;
+        self.own_move = None;
     }
 
     /// The attack it plays ends at `now_ms`: its damage windows, its homing clips, its root motion
@@ -3195,11 +3317,33 @@ impl MindState {
             .then(|| ahead(at, yaw_toward(from, at), FLEE_AHEAD_M))
     }
 
+    /// How many stacks of `effect` it holds: those of the world's effects `held`, or one that its
+    /// slice or its tree put on before the world held it.
+    fn effect_stacks(&self, ai: &MobAi, held: Option<&HeldEffects>, effect: &str) -> u32 {
+        let own = self
+            .statuses
+            .iter()
+            .any(|status| ai.name(*status).eq_ignore_ascii_case(effect));
+        held.map_or(0, |held| held.effect_stacks(effect))
+            .max(u32::from(own))
+    }
+
     /// Whether the mob is in a leash reset (it walks home and sees no player).
     fn resetting(&self, ai: &MobAi) -> bool {
         self.statuses.iter().any(|status| {
             Some(*status) == ai.names.reset || Some(*status) == ai.names.reset_no_heal
         })
+    }
+
+    /// the `Target_Vitals_State` of `player`
+    fn life_of(&self, player: u64) -> i64 {
+        if self.dead == Some(player) {
+            DEAD_VITALS_STATE
+        } else if self.downed.contains(&player) {
+            DOWNED_VITALS_STATE
+        } else {
+            ALIVE_VITALS_STATE
+        }
     }
 
     /// Picks the target by a rule of our own (Inferred), not by the points of the slice's
@@ -3211,6 +3355,13 @@ impl MindState {
     /// (`LockTargetSelection`); else the top threat that it may see; else, for a mob that is not
     /// `passive`, the nearest player in its ambient vision cone (the slice profile: the angle from
     /// its facing to each side, and its distance).
+    ///
+    /// a target who falls (down or dead) is kept while there is nobody else, or while the tree
+    /// locks it, and nobody picks a fallen player anew. Observed (`fallen.py`, 651 falls of the
+    /// recorded player): with no other player near, 394 of 453 drops came in the last second
+    /// before that player was back, up to 30 s after the fall; with others near, 91 of 174 came
+    /// within 3 s, and the 9 of them with a known time of death all came before it. New picks of
+    /// him (`fallenpicks.py`): 21 in 8,158 s fallen, 24,603 in 174,368 s alive
     ///
     /// The combat vision distance does not end a chase (Observed, `aggro/chase.py` over the 19
     /// MSQ ledgers, 2026-11-12: of 147 retail mobs that walked home alive, half still ran at the
@@ -3242,10 +3393,17 @@ impl MindState {
             .filter(|player| !self.spared.contains(&player.entity))
             .copied()
             .collect();
-        let seen: &[Seen] = if self.resetting(ai) { &[] } else { &open };
+        let open = if self.resetting(ai) { Vec::new() } else { open };
+        let (fallen, seen): (Vec<Seen>, Vec<Seen>) = open
+            .into_iter()
+            .partition(|player| self.life_of(player.entity) != ALIVE_VITALS_STATE);
+        let seen = seen.as_slice();
         let near = |entity: u64| seen.iter().find(|player| player.entity == entity).copied();
-        let had = self.target;
-        if self.target.is_some_and(|target| near(target).is_none()) {
+        let (had, had_reason) = (self.target, self.target_reason);
+        let kept = fallen.into_iter().find(|player| had == Some(player.entity));
+        if self.target.is_some_and(|target| near(target).is_none())
+            && !(self.locked && kept.is_some())
+        {
             self.target = None;
             self.target_reason = Some(TargetReason::OutOfSight);
         }
@@ -3298,6 +3456,10 @@ impl MindState {
                 })
                 .or(self.target_reason);
         }
+        let kept = kept.filter(|_| self.target.is_none() || self.target == had);
+        if kept.is_some() {
+            (self.target, self.target_reason) = (had, had_reason);
+        }
         if self.target.is_some() && had.is_none() {
             // The fight takes over from the damage reaction (Inferred).
             self.last_damage = None;
@@ -3313,7 +3475,7 @@ impl MindState {
             self.unsure_ms = None;
         }
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
-        let target = self.target.and_then(near).map(|player| {
+        let target = kept.or_else(|| self.target.and_then(near)).map(|player| {
             let position = self.manual.unwrap_or(player.position);
             let known = self.known_place(around.now_ms, position);
             self.target_known_at = Some(known);
@@ -3537,6 +3699,7 @@ impl MindState {
                         hit,
                         base_damage: None,
                         beam_block: None,
+                        spares_downed: self.open_swing.is_none_or(|swing| swing.spares_downed),
                     };
                     thought
                         .hits
@@ -3679,9 +3842,10 @@ impl MindState {
         let entry = cage.variant(&has_tag);
         let body = entry.map_or(&[][..], |variant| &variant.windows[..]);
         self.beam_bones = BeamBones::of(ai, body, now_ms);
+        // a move with orders of its own gives those, not the ones its clips are named after
         for window in body
             .iter()
-            .filter(|window| Some(window.kind) == ai.names.named_clip)
+            .filter(|window| Some(window.kind) == ai.names.named_clip && cage.orders.is_empty())
         {
             let called = param_of(window, ai.names.named_clip_name)
                 .and_then(|name| ai.called_orders.get(&name));
@@ -3766,6 +3930,7 @@ impl MindState {
         self.open_swing = Some(OpenSwing {
             number: swing,
             moving,
+            spares_downed: true,
         });
         for (index, window) in once_each(windows).filter(is_damage).enumerate() {
             let Some(row) = param_of(window, ai.names.damage_row) else {
@@ -4515,11 +4680,14 @@ impl TreeMind {
                 node_picks: Vec::new(),
                 aim: None,
                 status_changes: Vec::new(),
+                death: None,
+                orders: Vec::new(),
                 engine_runs: Vec::new(),
                 reaction_action: None,
                 engine_move: None,
                 own_move: None,
-                effect_run: None,
+                last_move: false,
+                effect_runs: Vec::new(),
                 own_moves_done: Vec::new(),
                 health_share: 1.0,
                 stun_slot: None,
@@ -4531,6 +4699,8 @@ impl TreeMind {
                 chase_fallback_m: None,
                 stealth_senses: None,
                 stealthed: Vec::new(),
+                downed: Vec::new(),
+                dead: None,
                 difficulty_tier: None,
                 guard_objective: spawn_ai
                     .and_then(|overrides| overrides.guard_objective)
@@ -4709,13 +4879,14 @@ impl TreeMind {
     /// a full-body reaction on it, also not the one that staggers it or a later one during the
     /// stagger (Observed: 173 of 174 retail hits that started `Reaction_Staggered` started no
     /// `Reaction`; 63 of 67 later ones did not). Nor does one while it plays a move of its own:
-    /// the reaction table of that move is empty ([`CageAction::own_move`]).
+    /// the reaction table of that move is empty ([`CageAction::own_move`]). Nor on a dead one.
     pub fn holds_stagger(&self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) -> bool {
         self.state.own_move.is_some()
+            || self.state.last_move
             || self.with_cage(ai, now_ms, held, |mob| {
                 ai.names
                     .enable_stagger
-                    .is_some_and(|effect| (mob.has_effect)(effect))
+                    .is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
             })
     }
 
@@ -4733,7 +4904,7 @@ impl TreeMind {
         stagger: f32,
         held: Option<&HeldEffects>,
     ) -> Option<GritHit> {
-        if self.state.guard.is_none() || !self.grit_on(ai, now_ms, held) {
+        if !self.grit_on(ai, now_ms, held) {
             return None;
         }
         let reduction = held.map_or(0.0, |held| held.stagger_reduction);
@@ -4750,6 +4921,41 @@ impl TreeMind {
         Some(GritHit::Staggered)
     }
 
+    /// The hit from `from` starts the first move of the mob at `at` that it can start
+    /// ([`CageAction::hit_move`]) at `now_ms`, with the effects `held`; a stun and a move of its
+    /// own hold it back, and its grit takes the hit instead ([`Self::grit_hit`]). Observed (retail):
+    /// also the hit that kills it (its health was 0 before the move in 37 of 96 plays).
+    pub fn start_hit_move(
+        &mut self,
+        ai: &MobAi,
+        (at, from): (Position, Position),
+        now_ms: u64,
+        held: Option<&HeldEffects>,
+    ) {
+        let moves = ai.hit_moves(self.state.archetype);
+        let stunned = held.is_some_and(|held| !held.control.may_fight());
+        if moves.is_empty()
+            || stunned
+            || self.state.own_move.is_some()
+            || self.grit_on(ai, now_ms, held)
+        {
+            return;
+        }
+        let side = self.hit_angle_deg(at, from);
+        let started = self.with_cage_hit(ai, now_ms, held, Some(side), |mob| {
+            moves.iter().copied().find(|action| {
+                ai.cage_action(*action)
+                    .and_then(|cage| cage.activation.as_ref())
+                    .is_some_and(|condition| condition.holds_with(mob))
+            })
+        });
+        if let Some(action) = started {
+            // none of these moves runs a trigger
+            self.start_own_move(ai, at, now_ms, action, &mut Thought::default());
+            self.follow_effects(ai, now_ms, held);
+        }
+    }
+
     /// The side a hit from `from` comes from for the mob at `at`, in degrees from its facing
     /// (-180 to 180), positive to its right (Inferred: the lists name 45 to 135 degrees
     /// `damaged_right`; the stagger's front and back need only the size).
@@ -4764,7 +4970,7 @@ impl TreeMind {
     /// not stunned and no stagger plays. The fragment its `ChangeActionFragment` picks by the
     /// side plays (`r_Stagger_F` from ahead, `r_Stagger_B` from behind, else `r_Stagger`) and
     /// shows (Observed: retail Blind Seraph cards played `r_Stagger_F`), with its `Stunned`
-    /// tag; the tree's plan stops, it holds `AI_Staggered_Tracker`, and its end
+    /// tag; the tree's plan stops, and its end
     /// ([`STAGGER_EXIT_OFFSET_MS`] before the fragment's) fills the stamina. Whether it started.
     fn stagger(
         &mut self,
@@ -4792,8 +4998,10 @@ impl TreeMind {
         let free = self.with_cage(ai, now_ms, held, |mob| {
             names
                 .enable_stagger
-                .is_some_and(|effect| (mob.has_effect)(effect))
-                && !names.reset.is_some_and(|effect| (mob.has_effect)(effect))
+                .is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
+                && !names
+                    .reset
+                    .is_some_and(|effect| (mob.effect_stacks)(effect) > 0)
                 && !names
                     .disable_stagger
                     .iter()
@@ -4877,18 +5085,9 @@ impl TreeMind {
             let elapsed_s = now_ms.saturating_sub(shown.started_ms) as f32 / MS_PER_SECOND_F32;
             data.sets_marker(cage, &has_tag, (elapsed_s, marker), (clip, param))
         };
-        let has_effect = |effect: NameId| {
-            let name = ai.name(effect);
-            self.state
-                .statuses
-                .iter()
-                .any(|status| ai.name(*status).eq_ignore_ascii_case(name))
-                || held.is_some_and(|held| {
-                    held.effects
-                        .iter()
-                        .any(|held| held.eq_ignore_ascii_case(name))
-                })
-        };
+        let effect_stacks = |effect: NameId| self.state.effect_stacks(ai, held, ai.name(effect));
+        let has_category =
+            |category: NameId| held.is_some_and(|held| held.category_stacks(ai.name(category)) > 0);
         let playing = [
             self.state.shown.map(|shown| shown.action),
             self.state.reaction_action,
@@ -4916,7 +5115,8 @@ impl TreeMind {
         with(&MobCage {
             has_tag: &has_tag,
             has_marker: &has_marker,
-            has_effect: &has_effect,
+            effect_stacks: &effect_stacks,
+            has_category: &has_category,
             plays_fragment: &plays_fragment,
             holds_test: &holds_test,
             hit,
@@ -4928,8 +5128,9 @@ impl TreeMind {
 
     /// Runs the actions the engine starts by their condition, for the mob at `at` at `now_ms`
     /// with the effects `held`: an action starts while its activation holds and ends when its
-    /// deactivation holds (or, without one, when its activation stops holding); each of its tag
-    /// activities is on while its branch holds. Then its regen runs unless a running action
+    /// deactivation holds (or, without one, when its activation stops holding) or its fragment is
+    /// done; each of its tag activities is on while its branch holds. The status effects, the
+    /// orders and the deaths of all moves that play follow. Then its regen runs unless a running action
     /// holds it, and its block state follows ([`Self::blocking`]).
     fn run_engine_actions(
         &mut self,
@@ -4964,10 +5165,11 @@ impl TreeMind {
                     None if active => steps.push(EngineStep::Start(*action, on)),
                     None => {}
                     Some(run) => {
-                        let stop = cage
-                            .deactivation
-                            .as_ref()
-                            .map_or(!active, |condition| condition.holds_with(mob));
+                        let stop = run.ends_ms.is_some_and(|ends_ms| now_ms >= ends_ms)
+                            || cage
+                                .deactivation
+                                .as_ref()
+                                .map_or(!active, |condition| condition.holds_with(mob));
                         if stop {
                             let reset = cage
                                 .stamina_reset
@@ -5018,10 +5220,19 @@ impl TreeMind {
             for step in steps {
                 match step {
                     EngineStep::Start(action, tags_on) => {
-                        self.state.engine_runs.push(EngineRun { action, tags_on });
+                        let ends_ms = ai
+                            .cage_action(action)
+                            .and_then(|cage| self.fragment_ends_ms(cage, now_ms));
+                        self.state.engine_runs.push(EngineRun {
+                            action,
+                            tags_on,
+                            ends_ms,
+                        });
+                        self.start_effects(ai, (MoveOf::Engine(action), action), now_ms);
                     }
                     EngineStep::Stop(action, _, reset) => {
                         self.state.engine_runs.retain(|run| run.action != action);
+                        self.end_effects(ai, |of| of == MoveOf::Engine(action));
                         if let Some(guard) = self.state.guard.as_mut().filter(|_| reset) {
                             guard.stamina = guard.rules.stamina_max;
                         }
@@ -5041,11 +5252,26 @@ impl TreeMind {
             }
             self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
         }
+        self.follow_effects(ai, now_ms, held);
         self.guard_step(ai, now_ms, held);
     }
 
+    /// When the fragment of `cage`, started at `now_ms`, ends the action by itself; `None`: it
+    /// does not, or its length is Unknown.
+    fn fragment_ends_ms(&self, cage: &CageAction, now_ms: u64) -> Option<u64> {
+        let length_ms = self.entry_length_ms(&cage.variants)?;
+        // An offset of a few seconds.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "an offset of a few seconds"
+        )]
+        let offset_ms = (cage.end_offset_s? * MS_PER_SECOND_F32).round() as u64;
+        Some(now_ms + length_ms.saturating_sub(offset_ms))
+    }
+
     /// The moves of its own ([`CageAction::own_move`]) of the mob at `at` at `now_ms`, with the
-    /// effects `held`: while one plays, its status effect branches follow its markers; else the
+    /// effects `held`: while none plays, the
     /// first of its grid whose tests hold starts. A move starts once for each time its tests come
     /// to hold (Observed: retail mobs played each at most once in a fight for each share it names;
     /// ours: `Kneeling_Start` of the Palatine guards also waits for a `Phase2` that the encounter
@@ -5059,12 +5285,16 @@ impl TreeMind {
         thought: &mut Thought,
     ) {
         if self.state.own_move.is_some() {
-            self.follow_effects(ai, now_ms, held);
             return;
         }
         let own_moves = ai.own_moves(self.state.archetype);
         if own_moves.is_empty() || self.state.engine_move.is_some() {
             return;
+        }
+        if let Some(communicator) = ai.names.communicator {
+            let called = held.is_some_and(|held| held.has_effect(CALLED_EFFECT));
+            self.brain
+                .set_fact(communicator, Value::Int(i64::from(called)));
         }
         let ready: Vec<u32> = self.with_cage(ai, now_ms, held, |mob| {
             own_moves
@@ -5088,9 +5318,43 @@ impl TreeMind {
             .find(|action| !self.state.own_moves_done.contains(action));
         if let Some(action) = next {
             self.state.own_moves_done.push(action);
+            if ai.cage_action(action).is_some_and(|cage| cage.gives_way) {
+                self.pass_own_move(ai, at, now_ms, action);
+                self.start_effects(ai, (MoveOf::Engine(action), action), now_ms);
+                self.follow_effects(ai, now_ms, held);
+                self.end_effects(ai, |of| of == MoveOf::Engine(action));
+                return;
+            }
             self.start_own_move(ai, at, now_ms, action, thought);
             self.follow_effects(ai, now_ms, held);
         }
+    }
+
+    /// The move of its own `action` of the mob at `at` that gives way ([`CageAction::gives_way`])
+    /// starts at `now_ms`: it cuts the tree's action and shows until the tree's next one, which
+    /// the tree picks in the next step.
+    fn pass_own_move(&mut self, ai: &MobAi, at: Position, now_ms: u64, action: u32) {
+        let passive = self.passive(ai);
+        let mut out = Vec::new();
+        {
+            let view = self.state.view(ai, at, now_ms, passive);
+            self.brain
+                .engine_action(&ai.runtime, &view, action, &mut out);
+        }
+        self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
+        self.end_effects(ai, |of| matches!(of, MoveOf::Tree { waited: false, .. }));
+        self.state.stop_moving();
+        self.state.end_attack(now_ms);
+        self.state.turn = None;
+        self.state.serial = self.state.serial.wrapping_add(1);
+        self.state.shown = Some(Shown {
+            action,
+            started_ms: now_ms,
+            serial: self.state.serial,
+            turn_rad: None,
+        });
+        // the tree goes on in the next step, so the players get to see the move
+        self.state.next_tick_ms = now_ms + 1;
     }
 
     /// The move of its own `action` of the mob at `at` starts at `now_ms`, when the length of its
@@ -5108,22 +5372,12 @@ impl TreeMind {
         let Some(cage) = ai.cage_action(action) else {
             return;
         };
-        let (Some(length_ms), Some(offset_s)) =
-            (self.entry_length_ms(&cage.variants), cage.end_offset_s)
-        else {
+        let Some(ends_ms) = self.fragment_ends_ms(cage, now_ms) else {
             return;
         };
         if let Some(reaction) = self.state.reaction_action {
             self.reaction(ai, at, now_ms, reaction, None);
         }
-        // An offset of a few seconds.
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "an offset of a few seconds"
-        )]
-        let offset_ms = (offset_s * MS_PER_SECOND_F32).round() as u64;
-        let ends_ms = now_ms + length_ms.saturating_sub(offset_ms);
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
         self.start_triggers(ai, cage, thought);
         self.state.reaction_until_ms = Some(ends_ms);
@@ -5150,71 +5404,143 @@ impl TreeMind {
         );
     }
 
-    /// The status effect branches of the move of its own that plays follow their conditions: one
-    /// that comes on applies its changes on enter, one that goes off those on exit. The world
-    /// puts each effect on the mob or takes it off whole (no action of build 25810808 with such a
-    /// move takes one stack only).
-    fn follow_effects(&mut self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) {
-        let playing = self
-            .state
-            .own_move
-            .and(self.state.engine_move)
-            .map(|(shown, _)| shown);
-        if self.state.effect_run.as_ref().map(|run| run.serial) != playing.map(|play| play.serial) {
-            self.end_effects(ai);
-        }
-        let Some((play, cage)) = playing
-            .and_then(|play| Some((play, ai.cage_action(play.action)?)))
-            .filter(|(_, cage)| !cage.effects.is_empty())
-        else {
+    /// The move `action` of `of` starts: [`Self::follow_effects`] gives its status effects, its
+    /// orders and its death. Observed (retail): the effects of a move that the engine starts come
+    /// on too (`AnubianGuardian_SolarSpirit_Buff`, which only such a move gives, on 292 mobs of 36
+    /// recordings).
+    fn start_effects(&mut self, ai: &MobAi, (of, action): (MoveOf, u32), now_ms: u64) {
+        let Some(cage) = ai.cage_action(action).filter(|cage| cage.acts_on_own()) else {
             return;
         };
-        let on: Vec<bool> = self.with_cage(ai, now_ms, held, |mob| {
-            cage.effects
+        self.state.effect_runs.push(EffectRun {
+            of,
+            action,
+            started_ms: now_ms,
+            on: vec![false; cage.effects.len() + cage.orders.len()],
+        });
+    }
+
+    /// The deaths of the moves that play come when they are due, and their status effect branches
+    /// follow their conditions: one that comes on applies its changes on enter, one that goes off
+    /// those on exit. An order goes out as its branch comes on.
+    fn follow_effects(&mut self, ai: &MobAi, now_ms: u64, held: Option<&HeldEffects>) {
+        if self.state.effect_runs.is_empty() {
+            return;
+        }
+        let due = |run: &EffectRun| {
+            let death = ai.cage_action(run.action)?.death?;
+            let after = Duration::try_from_secs_f32(death.after_s?).ok()?;
+            (Duration::from_millis(now_ms.saturating_sub(run.started_ms)) >= after).then_some(death)
+        };
+        if let Some(death) = self.state.effect_runs.iter().find_map(due) {
+            self.state.death = Some(death);
+        }
+        let on: Vec<Vec<bool>> = self.with_cage(ai, now_ms, held, |mob| {
+            self.state
+                .effect_runs
                 .iter()
-                .map(|activity| activity.condition.holds_with(mob))
+                .filter_map(|run| ai.cage_action(run.action))
+                .map(|cage| {
+                    let effects = cage.effects.iter().map(|activity| &activity.condition);
+                    let orders = cage.orders.iter().map(|(condition, _)| condition);
+                    effects
+                        .chain(orders)
+                        .map(|condition| condition.holds_with(mob))
+                        .collect()
+                })
                 .collect()
         });
-        self.set_effects(play.action, play.serial, &cage.effects, on);
+        for (index, on) in on.into_iter().enumerate() {
+            let run = &mut self.state.effect_runs[index];
+            let (action, was) = (run.action, std::mem::replace(&mut run.on, on.clone()));
+            self.change_effects(ai, action, &was, &on);
+            if let Some(cage) = ai.cage_action(action) {
+                let edges = was.iter().zip(&on).skip(cage.effects.len());
+                let given = cage.orders.iter().zip(edges);
+                self.state.orders.extend(
+                    given
+                        .filter(|(_, (was, on))| !**was && **on)
+                        .map(|((_, order), _)| *order),
+                );
+            }
+        }
     }
 
-    /// The move with status effect activities that played has ended: those that are on go off.
-    fn end_effects(&mut self, ai: &MobAi) {
-        let Some(run) = &self.state.effect_run else {
+    /// The moves that `ends` names are over: their status effect branches that are on go off, and
+    /// a death that waits for the end comes, also when something cut the move. Observed (client):
+    /// an action has one exit (`FUN_142a60900`), which does not tell its activities why. Observed
+    /// (retail): of 22 plague rats whose `Attack_PlagueBurst` a stagger or another move cut while
+    /// they had health, 20 died in the same or the next step and 2 within 0.12 s.
+    fn end_effects(&mut self, ai: &MobAi, ends: impl Fn(MoveOf) -> bool) {
+        let ended: Vec<EffectRun> = self
+            .state
+            .effect_runs
+            .extract_if(.., |run| ends(run.of))
+            .collect();
+        for run in ended {
+            let death = ai.cage_action(run.action).and_then(|cage| cage.death);
+            if let Some(death) = death.filter(|death| death.after_s.is_none()) {
+                self.state.death = Some(death);
+            }
+            self.change_effects(ai, run.action, &run.on, &vec![false; run.on.len()]);
+        }
+    }
+
+    /// The status effect branches of `action` go from `was` to `now`. The leash reset's effects
+    /// (`ResetAI`, `ResetAINoHeal`) are the tree's: its `StatusEffectDecorator` over the reset
+    /// moves holds them for the whole way home (1,074 of the 1,083 kinds that have one).
+    fn change_effects(&mut self, ai: &MobAi, action: u32, was: &[bool], now: &[bool]) {
+        let Some(cage) = ai.cage_action(action) else {
             return;
         };
-        let (action, serial) = (run.action, run.serial);
-        if let Some(cage) = ai.cage_action(action) {
-            self.set_effects(
-                action,
-                serial,
-                &cage.effects,
-                vec![false; cage.effects.len()],
-            );
-        }
-        self.state.effect_run = None;
-    }
-
-    /// The branches `on` of `effects`, those of the play `serial` of `action`, are on from now on.
-    fn set_effects(&mut self, action: u32, serial: u32, effects: &[EffectActivity], on: Vec<bool>) {
-        let was = self
-            .state
-            .effect_run
-            .take()
-            .map_or_else(|| vec![false; on.len()], |run| run.on);
-        for ((activity, was), now) in effects.iter().zip(was).zip(&on) {
-            if was != *now {
-                let changes = if *now {
-                    &activity.on_enter
-                } else {
-                    &activity.on_exit
-                };
-                for (effect, on) in changes {
-                    self.state.change_effect(*effect, *on);
+        let resets = [ai.names.reset, ai.names.reset_no_heal];
+        for ((activity, was), now) in cage.effects.iter().zip(was).zip(now) {
+            if was == now {
+                continue;
+            }
+            let changes = if *now {
+                &activity.on_enter
+            } else {
+                &activity.on_exit
+            };
+            for (effect, on) in changes {
+                if !resets.contains(&Some(*effect)) {
+                    let change = if *on {
+                        EffectChange::On
+                    } else {
+                        EffectChange::Off(activity.removal)
+                    };
+                    self.state.change_effect(*effect, change);
                 }
             }
         }
-        self.state.effect_run = Some(EffectRun { action, serial, on });
+    }
+
+    /// The task of the tree's node `node` at `slot` starts `action`: a move before it that the
+    /// tree did not wait for is over, and its status effects start. Observed: of the retail plays
+    /// of a move with an effect that a client is told of, 92 had it come on within half a second
+    /// and none three seconds before (`Frenzy` with `GruntFrenzy`: 16 of 16).
+    fn start_task_effects(
+        &mut self,
+        ai: &MobAi,
+        (slot, node): (Slot, NodeId),
+        action: u32,
+        now_ms: u64,
+        held: Option<&HeldEffects>,
+    ) {
+        self.end_effects(ai, |of| match of {
+            MoveOf::Body | MoveOf::Engine(_) => false,
+            MoveOf::Tree {
+                slot: before,
+                waited,
+            } => !waited || before == slot,
+        });
+        let waited = match &ai.data().node(node).kind {
+            NodeKind::Cage(cage) => cage.wait_for_completion,
+            _ => true,
+        };
+        self.start_effects(ai, (MoveOf::Tree { slot, waited }, action), now_ms);
+        self.follow_effects(ai, now_ms, held);
     }
 
     /// The `TriggerEntity` activities of `cage` run as it starts, each when the conditions of its
@@ -5460,11 +5786,39 @@ impl TreeMind {
         }
     }
 
-    /// The status effects its tree put on it (`true`) or took off it since the last call, by
-    /// id: the sim holds them with the effects players put on it, so that they change its
-    /// damage and show to the clients.
-    pub fn take_status_changes(&mut self) -> Vec<(NameId, bool)> {
+    /// The status effects its tree put on it or took off it since the last call, by id: the sim
+    /// holds them with the effects players put on it, so that they change its damage and show to
+    /// the clients.
+    pub fn take_status_changes(&mut self) -> Vec<(NameId, EffectChange)> {
         std::mem::take(&mut self.state.status_changes)
+    }
+
+    /// The death that a move gave it since the last call.
+    pub fn take_death(&mut self) -> Option<DeathActivity> {
+        self.state.death.take()
+    }
+
+    /// The orders that its moves gave to those it called since the last call, as CRC32.
+    pub fn take_orders(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.state.orders)
+    }
+
+    /// The orders of the death action `action` go out.
+    fn give_orders(&mut self, ai: &MobAi, action: u32, now_ms: u64, held: Option<&HeldEffects>) {
+        let Some(cage) = ai
+            .cage_action(action)
+            .filter(|cage| !cage.orders.is_empty())
+        else {
+            return;
+        };
+        let given: Vec<u32> = self.with_cage(ai, now_ms, held, |mob| {
+            cage.orders
+                .iter()
+                .filter(|(condition, _)| condition.holds_with(mob))
+                .map(|(_, order)| *order)
+                .collect()
+        });
+        self.state.orders.extend(given);
     }
 
     /// Another mob's tree gives it `order` (`AssignOrder`); its tree runs at once.
@@ -5551,6 +5905,17 @@ impl TreeMind {
     /// The players near it that are stealthed now.
     pub fn set_stealthed(&mut self, players: Vec<u64>) {
         self.state.stealthed = players;
+    }
+
+    /// the players near it that are at death's door now
+    pub fn set_downed(&mut self, players: Vec<u64>) {
+        self.state.downed = players;
+    }
+
+    /// its target, when that player is dead and among the seen ([`Surroundings::seen`]): it keeps
+    /// the player while it finds nobody else
+    pub const fn set_dead_target(&mut self, player: Option<u64>) {
+        self.state.dead = player;
     }
 
     /// a look over the leg it walks
@@ -5665,23 +6030,25 @@ impl TreeMind {
         hit: Option<HitFacts>,
     ) {
         let playing = hit.is_some();
-        if playing && let Some(own) = self.state.own_move {
-            self.reaction(ai, at, now_ms, own, None);
+        if playing {
+            if let Some(own) = self.state.own_move {
+                self.reaction(ai, at, now_ms, own, None);
+            }
+            // The brain cancels the tasks its tree waits for ([`Command::TaskOver`]).
+            self.end_effects(ai, |of| matches!(of, MoveOf::Tree { waited: false, .. }));
         }
         self.state.next_tick_ms = 0;
         self.state.reaction_action = playing.then_some(action);
-        if !playing {
+        self.end_effects(ai, |of| of == MoveOf::Body);
+        if playing {
+            self.start_effects(ai, (MoveOf::Body, action), now_ms);
+        } else {
             self.state.engine_move = None;
-            if self.state.own_move.take().is_some() {
-                self.end_effects(ai);
-            }
-        }
-        if Some(action) == ai.named(self.state.archetype, ai.names.stagger) {
-            // `ModifyStatusEffects`: the tracker on enter, off on exit; `ResetStamina` on exit.
-            if let Some(tracker) = ai.names.stagger_tracker {
-                self.state.status_changes.push((tracker, playing));
-            }
-            if let Some(guard) = self.state.guard.as_mut().filter(|_| !playing) {
+            self.state.own_move = None;
+            // `ResetStamina` of the stagger.
+            if Some(action) == ai.named(self.state.archetype, ai.names.stagger)
+                && let Some(guard) = &mut self.state.guard
+            {
                 guard.stamina = guard.rules.stamina_max;
             }
         }
@@ -5700,9 +6067,70 @@ impl TreeMind {
         self.apply(ai, at, now_ms, out, &mut Thought::default(), Others::NONE);
     }
 
-    /// The mob died at `at`: the engine's `Death` action cancels the plan.
+    /// Whether the fall `death` of the mob waits for the end of the fragment that plays: its
+    /// activation holds for a dead mob, but not while that fragment plays (`Death` of
+    /// `bomber_reaction.actionlist`: `r_Explosive_B`, `Spell_Bomber_Self_Destruct`). Observed
+    /// (retail): in none of 95 plays of its own blast did a bomber fall, and after 96 of 96
+    /// `ExplosiveReaction` it fell 1.30 to 1.46 s after the start of the move.
+    fn death_waits(&self, ai: &MobAi, death: &CageAction, now_ms: u64) -> bool {
+        let (Some(activation), Some(shown)) = (&death.activation, self.shown()) else {
+            return false;
+        };
+        let fragment = self
+            .engine_fragment()
+            .or_else(|| Some(ai.cage_action(shown.action)?.fragment));
+        self.with_cage(ai, now_ms, None, |mob| {
+            let holds_while = |playing: Option<NameId>| {
+                activation.holds_with(&MobCage {
+                    holds_test: &|test| Some(test) == ai.names.dead_test,
+                    plays_fragment: &|name| Some(name) == playing,
+                    ..*mob
+                })
+            };
+            holds_while(None) && !holds_while(fragment)
+        })
+    }
+
+    /// Whether it is dead and its fall waits for the move that plays.
+    pub const fn plays_last_move(&self) -> bool {
+        self.state.last_move
+    }
+
+    /// The move that the fall of dead mob `entity` waits for goes on at `now_ms` over `ground`: its
+    /// animation moves the body at `at` and its clips cast. A hit's move ends with its fragment; an
+    /// action of the tree stays until the body goes, as no tree runs to end it. Observed (retail): a
+    /// bomber went 1.4 to 5.5 m in its `ExplosiveReaction`, most of it dead; 91 that died in their own
+    /// blast, 15 of them by a hit before its time, showed no other action until their body went (85 of
+    /// them 6.7 to 7.6 s after the death, the slice says 7 s).
+    pub fn step_last_move(
+        &mut self,
+        ai: &MobAi,
+        (entity, at): (u64, &mut Position),
+        ground: &(dyn Ground + Sync),
+        now_ms: u64,
+    ) -> Vec<SpellCast> {
+        let mut thought = Thought::default();
+        let ground = SizedGround::new(ground, self.state.kind_body);
+        self.state
+            .fire_windows(ai, entity, now_ms, None, &mut thought);
+        self.state
+            .home_in(ai, at, None, &[], &ground, now_ms, false);
+        let over = |until: u64| now_ms >= until;
+        if self.state.own_move.is_some() && self.state.reaction_until_ms.is_none_or(over) {
+            self.state.end_last_move(now_ms);
+        }
+        thought.casts
+    }
+
+    /// The mob died at `at`: the engine's `Death` action cancels the plan. The move that plays goes
+    /// on when the fall waits for it ([`Self::death_waits`]).
     pub fn died(&mut self, ai: &MobAi, at: Position, now_ms: u64) {
-        if let Some(action) = ai.aliased(self.state.archetype, ai.names.death) {
+        let death = ai.aliased(self.state.archetype, ai.names.death);
+        self.state.last_move = death
+            .and_then(|action| ai.cage_action(action))
+            .is_some_and(|death| self.death_waits(ai, death, now_ms));
+        if let Some(action) = death {
+            self.give_orders(ai, action, now_ms, None);
             let passive = self.passive(ai);
             let mut out = Vec::new();
             let view = self.state.view(ai, at, now_ms, passive);
@@ -5711,11 +6139,10 @@ impl TreeMind {
         }
         let state = &mut self.state;
         state.stop_moving();
-        state.engine_move = None;
-        state.end_attack(now_ms);
-        state.shown = None;
-        state.own_move = None;
-        state.effect_run = None;
+        if !state.last_move {
+            state.end_last_move(now_ms);
+        }
+        state.effect_runs.clear();
         state.engine_runs.clear();
         state.blocking = false;
         state.target = None;
@@ -5822,6 +6249,7 @@ impl TreeMind {
             seen: around.seen,
             mobs: around.mobs,
             ground: Some(around.ground),
+            held: around.held,
         };
         self.state.drop_old_picks(now_ms);
         let acted_on = self.state.acted_on(ai, *at, now_ms, others);
@@ -6066,11 +6494,16 @@ impl TreeMind {
                     self.state.start_aim(ai.data(), slot, node);
                     self.state
                         .play(ai, tags, slot, task, action, done_at_ms, turn_rad, now_ms);
+                    if let Some(swing) = &mut self.state.open_swing {
+                        swing.spares_downed = !ends_downed(ai, node);
+                    }
                     if self.state.stun_slot == Some(slot) {
                         // The stun takes the body from the reaction.
                         self.state.reaction_until_ms = None;
                         self.state.reaction_action = None;
+                        self.end_effects(ai, |of| of == MoveOf::Body);
                     }
+                    self.start_task_effects(ai, (slot, node), action, now_ms, others.held);
                     let turn = || self.state.picks.unit();
                     thought
                         .summons
@@ -6086,6 +6519,10 @@ impl TreeMind {
                         self.state.turn = None;
                     }
                 }
+                Command::TaskOver { slot } => self.end_effects(
+                    ai,
+                    |of| matches!(of, MoveOf::Tree { slot: over, .. } if over == slot),
+                ),
                 Command::Navigate {
                     slot,
                     node,
@@ -6207,6 +6644,9 @@ impl TreeMind {
                         self.state.show_walk(ai, tags, &motion, task, now_ms);
                     }
                     self.state.motion = Some(motion);
+                    if let Some((action, _)) = ai.action_of_task(self.state.archetype, task) {
+                        self.start_task_effects(ai, (slot, node), action, now_ms, others.held);
+                    }
                 }
                 Command::Strafe {
                     slot,
@@ -6279,6 +6719,9 @@ impl TreeMind {
                     });
                     self.state.start_aim(ai.data(), slot, node);
                     self.state.show(ai, slot, task, now_ms);
+                    if let Some((action, _)) = ai.action_of_task(self.state.archetype, task) {
+                        self.start_task_effects(ai, (slot, node), action, now_ms, others.held);
+                    }
                 }
                 Command::StopMotion { slot } => {
                     self.state.end_aim(slot);
@@ -6524,7 +6967,12 @@ impl TreeMind {
     /// end of `ResetAI` heals (see [`Thought::healed`]).
     fn status_effect(&mut self, ai: &MobAi, effect: NameId, apply: bool, thought: &mut Thought) {
         let state = &mut self.state;
-        state.status_changes.push((effect, apply));
+        let change = if apply {
+            EffectChange::On
+        } else {
+            EffectChange::Off(EffectRemoval::WHOLE)
+        };
+        state.status_changes.push((effect, change));
         if apply {
             if !state.statuses.contains(&effect) {
                 state.statuses.push(effect);
@@ -6542,18 +6990,14 @@ impl TreeMind {
     }
 }
 
-/// The moves of its own ([`CageAction::own_move`]) of the grid of `arch`, in the grid's order.
-fn own_moves_of(data: &AiData, arch: &Archetype) -> Vec<u32> {
+/// The moves of the grid of `arch` that `is_one` picks, in the grid's order.
+fn grid_moves(data: &AiData, arch: &Archetype, is_one: fn(&CageAction) -> bool) -> Vec<u32> {
     arch.grid
         .and_then(|grid| data.grids.get(grid as usize))
         .into_iter()
         .flat_map(|grid| &grid.actions)
         .map(|(_, action)| *action)
-        .filter(|action| {
-            data.cage_actions
-                .get(*action as usize)
-                .is_some_and(|cage| cage.own_move)
-        })
+        .filter(|action| data.cage_actions.get(*action as usize).is_some_and(is_one))
         .collect()
 }
 
@@ -6855,7 +7299,7 @@ impl World for View<'_> {
             }
             EngineKey::TargetVitalsState => {
                 target?;
-                Value::Int(ALIVE_VITALS_STATE)
+                Value::Int(state.life_of(state.target?))
             }
             EngineKey::VitalsState => Value::Int(ALIVE_VITALS_STATE),
             EngineKey::TimeSinceTargetReachable => {
@@ -6931,24 +7375,12 @@ impl World for View<'_> {
         })
     }
 
-    fn has_status_effect(&self, effect: &str) -> bool {
-        self.state
-            .statuses
-            .iter()
-            .any(|status| self.ai.name(*status) == effect)
-            || self.held.is_some_and(|held| {
-                held.effects
-                    .iter()
-                    .any(|held| held.eq_ignore_ascii_case(effect))
-            })
+    fn effect_stacks(&self, effect: &str) -> u32 {
+        self.state.effect_stacks(self.ai, self.held, effect)
     }
 
-    fn has_status_category(&self, category: &str) -> bool {
-        self.held.is_some_and(|held| {
-            held.categories
-                .iter()
-                .any(|held| held.eq_ignore_ascii_case(category))
-        })
+    fn category_stacks(&self, category: &str) -> u32 {
+        self.held.map_or(0, |held| held.category_stacks(category))
     }
 
     fn position(&self, of: PositionType) -> Option<[f32; 3]> {
@@ -7000,16 +7432,19 @@ impl World for View<'_> {
         // operand is the placeholder text `Unused`) with their right operand. A state of 6
         // (past the last state: both fields of "Check For Players" hold it) is no filter, and a
         // radius of 0 is the node's limit of 200 m. The threat filter is 2 with an empty text
-        // in every node (Inferred: no filter). Only living entities are known here, so a query
-        // for another state than alive finds none (Unknown: the states of the dead).
+        // in every node (Inferred: no filter). Of the dead it knows its own target only.
+        // a player at death's door is not alive. Observed (`victorymark.py`): at 36 retail starts
+        // of a boss's `Victory` the player was down 30 times, dead 6 times and never alive
         let state = |param: &Param| match param.resolve(&board) {
             Some(Value::Int(state)) if state != NO_VITALS_STATE_FILTER => Some(state),
             _ => None,
         };
-        let wants_alive = state(&params.matching_vitals_state)
-            .is_none_or(|state| state == ALIVE_VITALS_STATE)
-            && state(&params.not_matching_vitals_state)
-                .is_none_or(|state| state != ALIVE_VITALS_STATE);
+        let matching = state(&params.matching_vitals_state);
+        let not_matching = state(&params.not_matching_vitals_state);
+        let wanted = |own: i64| {
+            matching.is_none_or(|state| state == own)
+                && not_matching.is_none_or(|state| state != own)
+        };
         let centre = match params.center.resolve(&board) {
             Some(Value::Vec3([x, y, z])) => Position { x, y, z },
             _ => self.at,
@@ -7026,13 +7461,13 @@ impl World for View<'_> {
             });
         let within = |at: Position| at.horizontal_distance(centre) <= radius_m;
         let tag = self.ai.name(params.tag_filter);
-        let found = if !wants_alive {
-            0
-        } else if tag.is_empty() || tag == PLAYER_TAG {
+        let found = if tag.is_empty() || tag == PLAYER_TAG {
             self.others
                 .seen
                 .iter()
-                .filter(|player| within(player.position))
+                .filter(|player| {
+                    within(player.position) && wanted(self.state.life_of(player.entity))
+                })
                 .count()
         } else {
             self.others
@@ -7040,6 +7475,7 @@ impl World for View<'_> {
                 .iter()
                 .filter(|mob| {
                     mob.entity != self.others.entity
+                        && wanted(ALIVE_VITALS_STATE)
                         && within(mob.position)
                         && mob.tags.iter().any(|own| self.ai.name(*own) == tag)
                 })
@@ -7244,9 +7680,9 @@ fn pick_range(params: &SelectPositionParams, board: &dyn Blackboard) -> (f64, f6
 pub mod test_support {
     use nw_ai::build::{Build, run_config};
     use nw_ai::data::{
-        AiData, BlockActivity, BlockEffect, CageAction, CageCondition, Creature, FragmentLength,
-        FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack, TagActivity, TagCase,
-        TagEffect, Vision,
+        AiData, BlockActivity, BlockEffect, CageAction, CageCondition, Creature, EffectActivity,
+        EffectRemoval, FragmentLength, FragmentVariant, ProcWindow, ProjectileSlice, RangedAttack,
+        TagActivity, TagCase, TagEffect, Vision,
     };
     use nw_ai::node::PositionType;
     use nw_ai::targeting::{
@@ -7255,7 +7691,8 @@ pub mod test_support {
     use nw_ai::value::{CompareOp, Value};
     use std::sync::Arc;
 
-    use nw_content::player_attacks::{Flight, ShapeKind, ShapePath};
+    use nw_content::player_attacks::{AttackMotion, Flight, ShapeKind, ShapePath};
+    use nw_formats::mannequin::DeathActivity;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_formats::rigid::Rigid;
 
@@ -7517,6 +7954,7 @@ pub mod test_support {
                 table: 0,
                 row: 0,
                 row_index: 0,
+                spares_downed: false,
                 impact: None,
             },
         }
@@ -7595,6 +8033,10 @@ pub mod test_support {
             deactivation: None,
             end_offset_s: None,
             own_move: false,
+            gives_way: false,
+            hit_move: false,
+            death: None,
+            orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
@@ -7662,6 +8104,9 @@ pub mod test_support {
 
     /// How long the test `r_Stagger` plays.
     pub const TEST_STAGGER_S: f32 = 6.0;
+    /// The effect that most `Reaction_Staggered` hold while they play: its `StaminaRate` -100
+    /// holds the regen, and `AI_Staggered_StaggerDamageResist` follows it.
+    pub const TEST_STAGGER_TRACKER: &str = "AI_Staggered_Tracker";
 
     /// The test AI data whose slice has the stagger of the retail `baseai_stagger.actionlist`,
     /// trimmed: its grit is its stamina and it spawns with `AI_Enable_Stagger`; the engine runs
@@ -7680,7 +8125,7 @@ pub mod test_support {
             name(super::ENABLE_STAGGER_EFFECT),
             name("Stunned"),
         );
-        name(super::STAGGER_TRACKER_EFFECT);
+        let tracker = name(TEST_STAGGER_TRACKER);
         let list = name("baseai_stagger.actionlist");
         let playing = CageCondition::FragmentPlaying(fragment);
         let plain = |name: u32, fragment: u32, length: FragmentLength| CageAction {
@@ -7704,6 +8149,10 @@ pub mod test_support {
             deactivation: None,
             end_offset_s: None,
             own_move: false,
+            gives_way: false,
+            hit_move: false,
+            death: None,
+            orders: Vec::new(),
             effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
@@ -7716,7 +8165,7 @@ pub mod test_support {
                 grit,
                 CageAction {
                     activation: Some(CageCondition::All(vec![
-                        CageCondition::StatusEffect(enable),
+                        CageCondition::StatusEffect(enable, None),
                         CageCondition::Not(Box::new(playing.clone())),
                     ])),
                     deactivation: Some(playing),
@@ -7740,6 +8189,12 @@ pub mod test_support {
                             },
                         )],
                     }],
+                    effects: vec![EffectActivity {
+                        condition: CageCondition::True,
+                        on_enter: vec![(tracker, true)],
+                        on_exit: vec![(tracker, false)],
+                        removal: EffectRemoval::WHOLE,
+                    }],
                     ..plain(stagger, fragment, FragmentLength::Seconds(TEST_STAGGER_S))
                 },
             ),
@@ -7754,6 +8209,87 @@ pub mod test_support {
             arch.grit_uses_stamina = true;
             arch.initial_effects = vec![enable];
         }
+        data
+    }
+
+    /// The spell of the blast of [`test_bomber_ai_data`].
+    pub const TEST_BLAST_SPELL: &str = "Undead_BloatedCorpse_SelfDestruct";
+
+    /// The test AI data with a lit fuse and the actions `ExplosiveReaction` (a hit from behind starts
+    /// it, it kills the mob, its clip casts [`TEST_BLAST_SPELL`]) and `Death` of
+    /// `bomber_reaction.actionlist` (build 25810808), the last two of the data. The death waits for
+    /// that move and for the attack of the tree, which stands for `Spell_Bomber_Self_Destruct`.
+    pub fn test_bomber_ai_data() -> AiData {
+        const LENGTH_S: f32 = 1.666_666_6;
+        const EXIT_OFFSET_S: f32 = 0.3;
+        const BLAST_S: f32 = 0.5;
+        const FORWARD_M: f32 = 3.0;
+        let mut data = test_ai_data();
+        let [reaction, fragment, lit, fall, dead, attack] = [
+            "ExplosiveReaction",
+            "r_Explosive_B",
+            "LitFuse",
+            DEATH_ALIAS,
+            super::DEAD_TEST,
+            TEST_ATTACK_TASK,
+        ]
+        .map(|name| data.intern(name));
+        let [clip, param, blast] = [super::CAST_CLIP, super::SPELL_NAME_PARAM, TEST_BLAST_SPELL]
+            .map(|name| data.intern(name));
+        let any_side = |sides: [(i32, i32); 2]| {
+            let side = |(min_deg, max_deg)| CageCondition::DamagedByAngle { min_deg, max_deg };
+            CageCondition::Any(sides.map(side).to_vec())
+        };
+        let mut explodes = data.cage_actions[0].clone();
+        explodes.action = reaction;
+        explodes.fragment = fragment;
+        explodes.fragment_cases = Vec::new();
+        explodes.hit_move = true;
+        explodes.motion_multiplier = Some(1.0);
+        explodes.end_offset_s = Some(EXIT_OFFSET_S);
+        explodes.death = Some(DeathActivity {
+            after_s: Some(0.0),
+            clears_credit: false,
+        });
+        explodes.activation = Some(CageCondition::All(vec![
+            CageCondition::Damaged,
+            any_side([(135, 180), (-180, -135)]),
+            CageCondition::Tag(lit),
+        ]));
+        explodes.variants = vec![FragmentVariant {
+            tags: Vec::new(),
+            frag_tags: Vec::new(),
+            length: FragmentLength::Seconds(LENGTH_S),
+            windows: vec![ProcWindow {
+                kind: clip,
+                start_s: BLAST_S,
+                end_s: None,
+                params: vec![(param, blast)],
+                shapes: Vec::new(),
+            }],
+            root_motion: Some(AttackMotion {
+                step_ms: 1_000.0,
+                offsets: vec![[0.0, 0.0], [0.0, FORWARD_M]],
+                inherit_velocity: false,
+                inherit_max_mps: None,
+                decel_mps2: [0.0; 2],
+            }),
+        }];
+        let mut falls = data.cage_actions[0].clone();
+        falls.action = fall;
+        let not_in = [fragment, attack]
+            .map(|playing| CageCondition::Not(Box::new(CageCondition::FragmentPlaying(playing))));
+        falls.activation = Some(CageCondition::All(
+            [CageCondition::Other(dead)]
+                .into_iter()
+                .chain(not_in)
+                .collect(),
+        ));
+        let first = u32::try_from(data.cage_actions.len()).expect("action index");
+        data.cage_actions.extend([explodes, falls]);
+        data.grids[0].actions = vec![(fall, first + 1), (reaction, first)];
+        data.grids[0].aliases = vec![(fall, fall)];
+        data.archetypes[0].default_tags = vec![lit];
         data
     }
 
@@ -7842,7 +8378,7 @@ pub mod test_support {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_ai::data::{FragmentLength, ProcWindow};
+    use nw_ai::data::{CageCondition, EffectActivity, FragmentLength};
     use nw_ai::node::{ActionTarget, AssetRef, Gates, TrackerParams};
     use nw_ai::targeting::NO_LIMIT;
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
@@ -7853,12 +8389,14 @@ mod tests {
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{
-        TEST_ASSET, TEST_ATTACK_TASK, TEST_HIT_S, TEST_MOB_ROW, nearest_ally_in, test_ai,
-        test_ai_data, test_launcher,
+        TEST_ASSET, TEST_ATTACK_S, TEST_ATTACK_TASK, TEST_BLAST_SPELL, TEST_HIT_S, TEST_MOB_ROW,
+        nearest_ally_in, test_ai, test_ai_data, test_ai_with, test_bomber_ai_data, test_launcher,
+        test_stagger_ai_data,
     };
     use super::*;
     use crate::mobs::MobBody;
 
+    const TAKEN_OFF: EffectChange = EffectChange::Off(EffectRemoval::WHOLE);
     const GROUND_Z: f32 = 10.0;
     const START: Position = Position {
         x: 100.0,
@@ -7866,6 +8404,7 @@ mod tests {
         z: GROUND_Z,
     };
     const TEST_MOB: &str = "Test_Mob";
+    const PLAYER: u64 = 7;
 
     #[test]
     fn a_summon_has_its_caster_s_minion_row_when_the_slice_shows_it() {
@@ -8485,6 +9024,7 @@ mod tests {
         let bear = CreatureBody {
             own: FOUR_LEGS,
             named: vec![("Biped".to_owned(), TWO_LEGS)],
+            passes_players: false,
         };
         let mut data = test_ai_data();
         let (kind, named) = (data.intern(BODY_CLIP), data.intern(BODY_NAME_PARAM));
@@ -10600,7 +11140,6 @@ mod tests {
     /// The cyclops's tree switches its eye beam on at its target, and off without an aim.
     #[test]
     fn a_beam_node_orders_its_beam_at_the_mobs_target() {
-        const PLAYER: u64 = 7;
         const AFTER_TARGET: i64 = 6;
         let mut data = test_ai_data();
         let beam = name_in(&mut data, "EyeBeam");
@@ -10785,6 +11324,7 @@ mod tests {
             seen: &[],
             mobs: &tagged,
             ground: None,
+            held: None,
         };
         // The planner asks inside the node's scope.
         let acts = |view: &View<'_>, node: NodeId| {
@@ -10888,6 +11428,121 @@ mod tests {
         );
     }
 
+    /// a boss wins when the last player near goes down: the one who still stands holds it back
+    #[test]
+    fn an_entity_query_for_the_living_leaves_out_a_player_who_is_down() {
+        const DOWN: u64 = 1;
+        const STANDS: u64 = 2;
+        let mut data = test_ai_data();
+        let none = name_in(&mut data, "");
+        let player = name_in(&mut data, PLAYER_TAG);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let query = |matching: i64| EntityQueryParams {
+            gates: nw_ai::node::Gates::default(),
+            center: Param {
+                key: None,
+                value: None,
+            },
+            radius: Param::literal(Value::Float(0.0)),
+            tag_filter: player,
+            matching_vitals_state: Param::literal(Value::Int(matching)),
+            not_matching_vitals_state: Param::literal(Value::Int(NO_VITALS_STATE_FILTER)),
+            in_threat_filter: Param::literal(Value::Int(2)),
+            in_threat_filter_string: none,
+        };
+        let seen = [DOWN, STANDS].map(|entity| Seen {
+            entity,
+            position: START,
+            facing: None,
+        });
+        let finds = |mind: &TreeMind, seen: &[Seen], matching: i64| {
+            let mut view = mind.state.view(&ai, START, 0, false);
+            view.others.seen = seen;
+            view.entity_query(&query(matching), &NoBoard)
+        };
+        assert!(finds(&mind, &seen[..1], ALIVE_VITALS_STATE), "it stands");
+        mind.set_downed(vec![DOWN]);
+        assert!(!finds(&mind, &seen[..1], ALIVE_VITALS_STATE), "it is down");
+        assert!(finds(&mind, &seen[..1], DOWNED_VITALS_STATE));
+        assert!(finds(&mind, &seen, ALIVE_VITALS_STATE), "one stands");
+        mind.set_dead_target(Some(DOWN));
+        assert!(!finds(&mind, &seen[..1], ALIVE_VITALS_STATE), "it is dead");
+        assert!(finds(&mind, &seen[..1], DEAD_VITALS_STATE));
+    }
+
+    /// a mob keeps a target who is down or dead, and its tree knows it, until another player is there
+    /// (a tree that locks its target ends its move first) or the fallen one is gone
+    #[test]
+    fn a_mob_keeps_its_fallen_target_while_there_is_nobody_else() {
+        use super::test_support::TEST_SIGHT_M;
+        const FALLEN: u64 = 7;
+        const OTHER: u64 = 8;
+        const STEP_MS: u64 = 100;
+        let ai = test_ai(&[]);
+        let ground = FlatGround(GROUND_Z);
+        let [fallen, other] = [FALLEN, OTHER].map(|entity| Seen {
+            entity,
+            position: east(TEST_SIGHT_M - 1.0),
+            facing: None,
+        });
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut now_ms = 0;
+        let mut sees = |mind: &mut TreeMind, seen: &[Seen]| {
+            let around = alone_with(now_ms, seen, &ground);
+            let known = mind.state.perceive(&ai, START, false, &around).target;
+            now_ms += STEP_MS;
+            let mut view = mind.state.view(&ai, START, now_ms, false);
+            view.target = known;
+            (
+                mind.target(),
+                view.engine_value(EngineKey::TargetVitalsState),
+            )
+        };
+        let state = |state: i64| Some(Value::Int(state));
+        assert_eq!(
+            sees(&mut mind, &[fallen]),
+            (Some(FALLEN), state(ALIVE_VITALS_STATE))
+        );
+        mind.set_downed(vec![FALLEN]);
+        assert_eq!(
+            sees(&mut mind, &[fallen]),
+            (Some(FALLEN), state(DOWNED_VITALS_STATE))
+        );
+        let mut group = mind.clone();
+        group.state.locked = true;
+        assert_eq!(
+            sees(&mut group, &[fallen, other]),
+            (Some(FALLEN), state(DOWNED_VITALS_STATE)),
+            "its tree locks it"
+        );
+        group.state.locked = false;
+        assert_eq!(
+            sees(&mut group, &[fallen, other]),
+            (Some(OTHER), state(ALIVE_VITALS_STATE))
+        );
+        mind.set_downed(Vec::new());
+        mind.set_dead_target(Some(FALLEN));
+        assert_eq!(
+            sees(&mut mind, &[fallen]),
+            (Some(FALLEN), state(DEAD_VITALS_STATE))
+        );
+        let mut left = mind.clone();
+        left.set_dead_target(None);
+        assert_eq!(sees(&mut left, &[]), (None, None), "the player is gone");
+        assert_eq!(
+            sees(&mut mind, &[fallen, other]),
+            (Some(OTHER), state(ALIVE_VITALS_STATE))
+        );
+        let mut fresh = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        fresh.set_downed(vec![FALLEN]);
+        assert_eq!(
+            sees(&mut fresh, &[fallen]),
+            (None, None),
+            "never its target"
+        );
+    }
+
     /// Its tree knows the target where it stood 0.3 s ago; a new target at once.
     #[test]
     fn a_mob_knows_its_targets_place_late() {
@@ -10966,6 +11621,7 @@ mod tests {
             seen: &[],
             mobs: &tagged,
             ground: None,
+            held: None,
         };
         assert_eq!(view.entities_with_tag("BurstReady"), 1);
         view.scope_targets(Some(tracker));
@@ -11064,6 +11720,7 @@ mod tests {
                 seen: &[],
                 mobs: &[tagged_mob(5, 2.0, place)],
                 ground: None,
+                held: None,
             },
         );
         assert_eq!(thought.calls, [TRANSITION; 2]);
@@ -11111,6 +11768,7 @@ mod tests {
                 seen: &[],
                 mobs: &[tagged_mob(5, FAR_M, place)],
                 ground: None,
+                held: None,
             },
         );
         assert_eq!(
@@ -11171,13 +11829,20 @@ mod tests {
 
     /// Retail (recording 857): Isabella starts `Attack_Call_Volley` at 531.436 s, its clip
     /// `FireOrder` stands at 1.0333 s, and her cannons shoot at 532.519 s. The clip `Hold` names
-    /// no order that a tree waits for.
+    /// no order that a tree waits for. Her action list gives the same order behind that clip
+    /// (`IfMannequinMarker`), and then it goes out once.
     #[test]
     fn a_named_clip_calls_the_order_that_a_tree_waits_for() {
+        for in_list in [false, true] {
+            assert_fire_order_after_its_clip(in_list);
+        }
+    }
+
+    /// The order comes as its clip starts, once per attack; `in_list`: the action list gives it.
+    fn assert_fire_order_after_its_clip(in_list: bool) {
         const CALL_S: f32 = 0.3;
         const FIRE_ORDER: u32 = 370_240_638;
         const LONG_ENOUGH_MS: u64 = 5_000;
-        const PLAYER: u64 = 7;
         let mut data = test_ai_data();
         let order_name = name_in(&mut data, EngineKey::AiOrder.name());
         data.keys.push(order_name);
@@ -11210,6 +11875,10 @@ mod tests {
         let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
         let action = data.grids[0].action(task).expect("its action") as usize;
         data.cage_actions[action].variants[0].windows.extend(named);
+        if in_list {
+            let clip = CageCondition::Marker(name_in(&mut data, "FireOrder"));
+            data.cage_actions[action].orders = vec![(clip, FIRE_ORDER)];
+        }
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let ground = FlatGround(GROUND_Z);
@@ -11237,11 +11906,13 @@ mod tests {
             if started_ms.is_none() && mind.attacking() {
                 started_ms = Some(now_ms);
             }
-            calls.extend(thought.calls.into_iter().map(|order| (now_ms, order)));
+            let orders = thought.calls.into_iter().chain(mind.take_orders());
+            calls.extend(orders.map(|order| (now_ms, order)));
         }
         let (called_ms, order) = *calls.first().expect("it calls");
         assert_eq!(order, FIRE_ORDER);
         assert!(calls.iter().all(|(_, order)| *order == FIRE_ORDER));
+        assert!(calls.windows(2).all(|two| two[0].0 < two[1].0), "{calls:?}");
         let after_ms = called_ms - started_ms.expect("it attacks");
         assert!(after_ms.abs_diff(300) <= 33, "{after_ms}");
     }
@@ -11256,8 +11927,8 @@ mod tests {
         let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         let held = HeldEffects {
-            effects: vec![STUN.to_owned()],
-            categories: vec!["stun".to_owned()],
+            effects: vec![(STUN.to_owned(), 1)],
+            categories: vec![("stun".to_owned(), 1)],
             control: Control {
                 stunned: true,
                 ..Control::default()
@@ -11266,17 +11937,17 @@ mod tests {
         };
         {
             let mut view = mind.state.view(&ai, START, 0, false);
-            assert!(!view.has_status_effect(STUN));
+            assert_eq!(view.effect_stacks(STUN), 0);
             view.held = Some(&held);
-            assert!(view.has_status_effect(STUN));
-            assert!(view.has_status_category("Stun"));
+            assert_eq!(view.effect_stacks(STUN), 1);
+            assert_eq!(view.category_stacks("Stun"), 1);
         }
         let mut thought = Thought::default();
         mind.status_effect(&ai, empower, true, &mut thought);
         mind.status_effect(&ai, empower, false, &mut thought);
         assert_eq!(
             mind.take_status_changes(),
-            [(empower, true), (empower, false)]
+            [(empower, EffectChange::On), (empower, TAKEN_OFF)]
         );
         assert!(mind.take_status_changes().is_empty());
     }
@@ -11375,7 +12046,7 @@ mod tests {
     /// turns the grit on again. A mob without the stagger loses none.
     #[test]
     fn a_heavy_mobs_grit_takes_unblocked_hits_from_its_stamina_and_staggers_it_at_none() {
-        use super::test_support::{TEST_STAGGER_S, test_ai_with, test_stagger_ai_data};
+        use super::test_support::{TEST_STAGGER_S, TEST_STAGGER_TRACKER};
         /// `Bear_Grizzly_Named_00`: 1,000 stamina, `BlockDamageMitigation` 0, a `Beast`.
         const BEAR: MobGuard = MobGuard {
             stamina_max: 1_000.0,
@@ -11390,7 +12061,7 @@ mod tests {
         const RESIST: f32 = 0.5;
         const MOST_HITS: u64 = 20;
         let ai = test_ai_with(test_stagger_ai_data(), &[]);
-        let tracker = ai.data().name_id(super::STAGGER_TRACKER_EFFECT);
+        let tracker = ai.data().name_id(TEST_STAGGER_TRACKER);
         let ground = FlatGround(GROUND_Z);
         let around = |now_ms| Surroundings {
             now_ms,
@@ -11406,7 +12077,7 @@ mod tests {
             mind.take_status_changes()
                 .into_iter()
                 .filter(|(effect, _)| Some(*effect) == tracker)
-                .map(|(_, on)| on)
+                .map(|(_, change)| change == EffectChange::On)
                 .collect()
         };
         let mut at = START;
@@ -11441,8 +12112,8 @@ mod tests {
             })
             .expect("the hits stagger it");
         assert_eq!(mind.guard_stamina(), Some(0.0));
-        assert_eq!(trackers(&mut mind), [true], "the tracker holds its regen");
         mind.step(&ai, &mut at, &around(staggered_ms + 1));
+        assert_eq!(trackers(&mut mind), [true], "the tracker holds its regen");
         assert!(
             mind.holds_stagger(&ai, staggered_ms + 1, None),
             "no hit reels it"
@@ -11484,7 +12155,6 @@ mod tests {
     /// stag), and all of it from the others (a dynasty heavy, a Seraph boss).
     #[test]
     fn a_large_bodys_grit_takes_three_quarters_of_the_share_from_a_hit() {
-        use super::test_support::{test_ai_with, test_stagger_ai_data};
         /// A great sword heavy: 60 x 1.85.
         const HEAVY_STAGGER: f32 = 111.0;
         /// `Dynasty_Heavy`: 500 stamina, its block stops all.
@@ -11543,7 +12213,6 @@ mod tests {
     /// a mammoth lies behind its place from 1.5 s to 5.1 s of its stagger
     #[test]
     fn a_stagger_changes_the_body_by_its_clips() {
-        use super::test_support::{test_ai_with, test_stagger_ai_data};
         const DOWN_S: f32 = 1.5;
         const UP_S: f32 = 5.1;
         const LATER_MS: u64 = 20_000;
@@ -11580,6 +12249,7 @@ mod tests {
         mind.set_body(CreatureBody {
             own: DEFAULT_MOB_BODY,
             named: vec![("Staggered".to_owned(), DEFAULT_MOB_BODY)],
+            passes_players: false,
         });
         let ground = FlatGround(GROUND_Z);
         let mut at = START;
@@ -11630,9 +12300,9 @@ mod tests {
     /// picked fragment's length ends it; a hit from an Unknown side plays its own `r_Stagger`.
     #[test]
     fn a_staggered_mob_plays_the_front_or_back_stagger_of_the_side_it_was_hit_from() {
-        use nw_ai::data::{CageCondition, FragmentCase};
+        use nw_ai::data::FragmentCase;
 
-        use super::test_support::{TEST_STAGGER_S, test_ai_with, test_stagger_ai_data};
+        use super::test_support::TEST_STAGGER_S;
         const FRONT_S: f32 = 5.0;
         const BACK_S: f32 = 4.0;
         /// A great sword heavy: 60 x 1.85.
@@ -11742,12 +12412,9 @@ mod tests {
     /// retail fights, once in each).
     #[test]
     fn a_mob_plays_its_own_move_once_as_its_health_comes_down_to_the_share_it_names() {
-        use nw_ai::data::{
-            CageCondition, EffectActivity, ProcWindow, TagActivity, TagCase, TagEffect,
-        };
+        use nw_ai::data::{TagActivity, TagCase, TagEffect};
         use nw_formats::mannequin::ValueCompare;
 
-        use super::test_support::{test_ai_with, test_stagger_ai_data};
         const MARKER_S: (f32, f32) = (0.5, 0.8);
         const SHARE: f32 = 0.66;
         const HEALED: f32 = 1.0;
@@ -11815,6 +12482,7 @@ mod tests {
             condition,
             on_enter: vec![(effect, true)],
             on_exit: vec![(effect, false)],
+            removal: EffectRemoval::WHOLE,
         })
         .to_vec();
         data.cage_actions.push(cage);
@@ -11839,7 +12507,7 @@ mod tests {
         mind.step(&ai, &mut at, &around(STARTS_MS, SHARE));
         assert_eq!(mind.engine_fragment(), Some(own));
         assert_eq!(mind.shown().map(|shown| shown.action), Some(index));
-        assert_eq!(mind.take_status_changes(), [(effect, true)]);
+        assert_eq!(mind.take_status_changes(), [(effect, EffectChange::On)]);
         assert!(
             !mind.brain.tags().contains(&tag),
             "its tag comes on its end"
@@ -11852,7 +12520,7 @@ mod tests {
         assert_eq!(mind.engine_fragment(), Some(own), "to its fragment's end");
         mind.step(&ai, &mut at, &around(ENDS_MS, SHARE));
         assert_eq!(mind.engine_fragment(), None);
-        assert_eq!(mind.take_status_changes(), [(effect, false)]);
+        assert_eq!(mind.take_status_changes(), [(effect, TAKEN_OFF)]);
         assert!(mind.brain.tags().contains(&tag));
         mind.step(&ai, &mut at, &around(LATER_MS, SHARE / 2.0));
         assert_eq!(mind.engine_fragment(), None, "its test held all the time");
@@ -11878,14 +12546,613 @@ mod tests {
         assert_eq!(mind.engine_fragment(), None, "stunned");
         mind.step(&ai, &mut at, &around(STARTS_MS, SHARE));
         assert_eq!(mind.engine_fragment(), Some(own), "free again");
-        assert_eq!(mind.take_status_changes(), [(effect, true)]);
+        assert_eq!(mind.take_status_changes(), [(effect, EffectChange::On)]);
 
         // a move that plays goes on in a stun, with its markers
         mind.step(&ai, &mut at, &in_stun(STARTS_MS + 600));
         assert_eq!(mind.engine_fragment(), Some(own), "it plays on");
-        assert_eq!(mind.take_status_changes(), [(marked, true)]);
+        assert_eq!(mind.take_status_changes(), [(marked, EffectChange::On)]);
         mind.step(&ai, &mut at, &in_stun(STARTS_MS + 900));
-        assert_eq!(mind.take_status_changes(), [(marked, false)]);
+        assert_eq!(mind.take_status_changes(), [(marked, TAKEN_OFF)]);
+    }
+
+    /// The status effects of an attack that the tree plays (`frenzy` of the grunts, build
+    /// 25810808): one branch holds for the whole attack, one while its marker is set (`Drink_Potion`).
+    /// The leash reset's effect in it is left to the tree.
+    #[test]
+    fn an_attack_of_the_tree_gives_its_status_effects() {
+        const MARKER_S: (f32, f32) = (0.4, 0.8);
+        const STEP_MS: u64 = 33;
+        const LONG_ENOUGH_MS: u64 = 2_500;
+        let mut data = test_ai_data();
+        let [frenzy, potion, reset, marker] =
+            ["GruntFrenzy", "Potion", RESET_EFFECT, "DrinkPotion"]
+                .map(|name| name_in(&mut data, name));
+        let (clip, param) = (
+            name_in(&mut data, NAMED_CLIP),
+            name_in(&mut data, NAMED_CLIP_NAME),
+        );
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action") as usize;
+        let cage = &mut data.cage_actions[action];
+        cage.variants[0].windows.push(ProcWindow {
+            kind: clip,
+            start_s: MARKER_S.0,
+            end_s: Some(MARKER_S.1),
+            params: vec![(param, marker)],
+            shapes: Vec::new(),
+        });
+        cage.effects = [
+            (CageCondition::True, frenzy),
+            (CageCondition::True, reset),
+            (CageCondition::Marker(marker), potion),
+        ]
+        .map(|(condition, effect)| EffectActivity {
+            condition,
+            on_enter: vec![(effect, true)],
+            on_exit: vec![(effect, false)],
+            removal: EffectRemoval::WHOLE,
+        })
+        .to_vec();
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let (mut at, mut started_ms, mut changes) = (START, None, Vec::new());
+        for now_ms in (0..LONG_ENOUGH_MS).step_by(STEP_MS as usize) {
+            mind.step(
+                &ai,
+                &mut at,
+                &Surroundings {
+                    now_ms,
+                    seen: &[Seen {
+                        entity: PLAYER,
+                        position: east(1.0),
+                        facing: None,
+                    }],
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: None,
+                    paths: None,
+                },
+            );
+            if started_ms.is_none() && mind.attacking() {
+                started_ms = Some(now_ms);
+            }
+            changes.extend(
+                mind.take_status_changes()
+                    .into_iter()
+                    .map(|change| (now_ms, change)),
+            );
+        }
+        let started_ms = started_ms.expect("it attacks");
+        let order: Vec<(NameId, EffectChange)> =
+            changes.iter().map(|(_, change)| *change).collect();
+        assert_eq!(
+            order,
+            [
+                (frenzy, EffectChange::On),
+                (potion, EffectChange::On),
+                (potion, TAKEN_OFF),
+                (frenzy, TAKEN_OFF)
+            ]
+        );
+        for ((at_ms, _), wanted_s) in
+            changes
+                .iter()
+                .zip([0.0, MARKER_S.0, MARKER_S.1, TEST_ATTACK_S])
+        {
+            let wanted_ms = started_ms + (wanted_s * MS_PER_SECOND_F32) as u64;
+            assert!(
+                (wanted_ms..=wanted_ms + 2 * STEP_MS).contains(at_ms),
+                "{at_ms} for {wanted_ms}"
+            );
+        }
+    }
+
+    /// The death of a move comes on its start (`Despawn`), after its delay (`Death_Interact_End`)
+    /// or at its end (`Attack_SelfExplode`), once.
+    #[test]
+    fn a_move_of_the_tree_kills_its_mob_when_its_death_is_due() {
+        const STEP_MS: u64 = 33;
+        const DELAY_S: f32 = 0.4;
+        const LONG_ENOUGH_MS: u64 = 2_500;
+        for (after_s, due_s) in [
+            (Some(0.0), 0.0),
+            (Some(DELAY_S), DELAY_S),
+            (None, TEST_ATTACK_S),
+        ] {
+            let death = DeathActivity {
+                after_s,
+                clears_credit: true,
+            };
+            let mut data = test_ai_data();
+            let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+            let action = data.grids[0].action(task).expect("its action") as usize;
+            data.cage_actions[action].death = Some(death);
+            let ai = test_ai_with(data, &[]);
+            let ground = FlatGround(GROUND_Z);
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            let (mut at, mut started_ms, mut died_ms) = (START, None, None);
+            for now_ms in (0..LONG_ENOUGH_MS).step_by(STEP_MS as usize) {
+                mind.step(
+                    &ai,
+                    &mut at,
+                    &Surroundings {
+                        now_ms,
+                        seen: &[Seen {
+                            entity: PLAYER,
+                            position: east(1.0),
+                            facing: None,
+                        }],
+                        ground: &ground,
+                        health_share: 1.0,
+                        entity: 1,
+                        mobs: &[],
+                        held: None,
+                        paths: None,
+                    },
+                );
+                if started_ms.is_none() && mind.attacking() {
+                    started_ms = Some(now_ms);
+                }
+                if let Some(taken) = mind.take_death() {
+                    assert_eq!(taken, death);
+                    died_ms = Some(now_ms);
+                    break;
+                }
+            }
+            let due_ms = started_ms.expect("it attacks") + (due_s * MS_PER_SECOND_F32) as u64;
+            let died_ms = died_ms.expect("it dies");
+            assert!(
+                (due_ms..=due_ms + 2 * STEP_MS).contains(&died_ms),
+                "{died_ms} for {due_ms}"
+            );
+            assert!(mind.take_death().is_none());
+        }
+    }
+
+    /// A move that dies at its end (`Attack_PlagueBurst`) kills its mob too when a stagger cuts it,
+    /// a move of the tree and one of the body. Before, one of the body killed nobody.
+    #[test]
+    fn a_cut_move_that_dies_at_its_end_kills_its_mob() {
+        const HIT_MS: u64 = 100;
+        const REACTION: (u64, u32) = (500, 1);
+        let death = DeathActivity {
+            after_s: None,
+            clears_credit: false,
+        };
+        let mut data = test_ai_data();
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action");
+        data.cage_actions[action as usize].death = Some(death);
+        let ai = test_ai_with(data, &[]);
+        let of = MoveOf::Tree {
+            slot: Slot::default(),
+            waited: false,
+        };
+        for of_tree in [true, false] {
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            if of_tree {
+                mind.start_effects(&ai, (of, action), 0);
+            } else {
+                mind.reaction(&ai, START, 0, action, Some(HitFacts::default()));
+            }
+            mind.follow_effects(&ai, HIT_MS, None);
+            assert_eq!(mind.take_death(), None, "it plays");
+            mind.react(&ai, START, HIT_MS, REACTION);
+            assert_eq!(mind.take_death(), Some(death), "of the tree: {of_tree}");
+        }
+    }
+
+    /// The moves `Nearby2` to `Nearby4` of a Palatine guard, trimmed: each asks for a number of
+    /// stacks of one effect and gives its own effect meanwhile. Retail: 23, 23 and 21 guards held
+    /// the three.
+    #[test]
+    fn a_guard_gets_the_effect_of_the_stacks_it_holds() {
+        use nw_formats::mannequin::ValueCompare;
+        use std::collections::BTreeSet;
+
+        const NEARBY: &str = "AI_PalatineGuards_NearbyCheck";
+        const STEP_MS: u64 = 100;
+        let mut data = test_ai_data();
+        let mut name = |text: &str| {
+            data.names.push(text.to_owned());
+            u32::try_from(data.names.len() - 1).expect("name id")
+        };
+        let nearby = name(NEARBY);
+        let guards = [
+            (2, name("Fortify1")),
+            (3, name("Fortify2")),
+            (4, name("Fortify3")),
+        ];
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let attack = data.grids[0].action(task).expect("its action") as usize;
+        for (stacks, effect) in guards {
+            let mut cage = data.cage_actions[attack].clone();
+            let near = CageCondition::StatusEffect(nearby, Some((ValueCompare::Equal, stacks)));
+            cage.action = effect;
+            cage.completion = None;
+            cage.variants.clear();
+            cage.end_offset_s = None;
+            cage.activation = Some(near.clone());
+            cage.deactivation = Some(CageCondition::Not(Box::new(near)));
+            cage.effects = vec![EffectActivity {
+                condition: CageCondition::True,
+                on_enter: vec![(effect, true)],
+                on_exit: vec![(effect, false)],
+                removal: EffectRemoval::WHOLE,
+            }];
+            let index = u32::try_from(data.cage_actions.len()).expect("action index");
+            data.cage_actions.push(cage);
+            data.grids[0].actions.push((effect, index));
+        }
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let mut at = START;
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut on = BTreeSet::new();
+        let [(_, two), (_, three), (_, four)] = guards;
+        for (step, (stacks, wanted)) in [
+            (1, None),
+            (2, Some(two)),
+            (3, Some(three)),
+            (4, Some(four)),
+            (2, Some(two)),
+            (1, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let held = HeldEffects {
+                effects: vec![(NEARBY.to_owned(), stacks)],
+                ..HeldEffects::default()
+            };
+            mind.step(
+                &ai,
+                &mut at,
+                &Surroundings {
+                    now_ms: step as u64 * STEP_MS,
+                    seen: &[],
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: Some(&held),
+                    paths: None,
+                },
+            );
+            for (effect, change) in mind.take_status_changes() {
+                if change == EffectChange::On {
+                    on.insert(effect);
+                } else {
+                    on.remove(&effect);
+                }
+            }
+            assert_eq!(on, wanted.into_iter().collect(), "{stacks} stacks");
+        }
+    }
+
+    /// An action that the engine starts by a status effect: `Catacombs_Despawn` kills its mob as
+    /// it starts and never ends; `Weakpoint_Reaction` changes effects and ends with its fragment.
+    #[test]
+    fn a_move_that_the_engine_starts_gives_its_death_and_its_effects() {
+        const WIPE: &str = "AI_Catacombs_Soulharvester_AddsWipe";
+        const LENGTH_S: f32 = 1.0;
+        const OFFSET_S: f32 = 0.1;
+        const STARTS_MS: u64 = 33;
+        const ENDS_MS: u64 = STARTS_MS + 900;
+        let despawn = DeathActivity {
+            after_s: Some(0.0),
+            clears_credit: true,
+        };
+        let mut data = test_ai_data();
+        let [wipe, enters, leaves, name] =
+            [WIPE, "Enters", "Leaves", "Engine_Move"].map(|name| data.intern(name));
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let index = data.grids[0].action(task).expect("its action") as usize;
+        let mut cage = data.cage_actions[index].clone();
+        cage.action = name;
+        cage.completion = None;
+        cage.variants[0].length = FragmentLength::Seconds(LENGTH_S);
+        cage.end_offset_s = Some(OFFSET_S);
+        cage.activation = Some(CageCondition::StatusEffect(wipe, None));
+        cage.deactivation = Some(CageCondition::Not(Box::new(CageCondition::True)));
+        cage.death = Some(despawn);
+        cage.effects = vec![EffectActivity {
+            condition: CageCondition::True,
+            on_enter: vec![(enters, true)],
+            on_exit: vec![(leaves, true)],
+            removal: EffectRemoval::WHOLE,
+        }];
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        data.cage_actions.push(cage);
+        data.grids[0].actions.push((name, index));
+        let ai = test_ai_with(data, &[]);
+        let wiped = HeldEffects {
+            effects: vec![(WIPE.to_owned(), 1)],
+            ..HeldEffects::default()
+        };
+        let ground = FlatGround(GROUND_Z);
+        let mut at = START;
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut step = |now_ms, held| {
+            mind.step(
+                &ai,
+                &mut at,
+                &Surroundings {
+                    now_ms,
+                    seen: &[],
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held,
+                    paths: None,
+                },
+            );
+            (mind.take_death(), mind.take_status_changes())
+        };
+        assert_eq!(step(0, None), (None, Vec::new()));
+        assert_eq!(
+            step(STARTS_MS, Some(&wiped)),
+            (Some(despawn), vec![(enters, EffectChange::On)])
+        );
+        assert!(step(ENDS_MS - 1, None).1.is_empty(), "it plays");
+        assert_eq!(step(ENDS_MS, None).1, [(leaves, EffectChange::On)]);
+    }
+
+    /// The orders of a move go out once as it starts, but not those of a branch that does not hold
+    /// (`Leash` without `HasSummonedMinion`), and those of its death as it dies.
+    #[test]
+    fn a_move_and_a_death_give_their_orders_to_the_called_mobs() {
+        const ON_START: u32 = 1;
+        const WITH_MINIONS: u32 = 2;
+        const ON_DEATH: u32 = 3;
+        const ON_HIT: u32 = 4;
+        const REACTION_MS: u64 = 400;
+        const HIT_POWER: u32 = 1;
+        const STEP_MS: u64 = 33;
+        const LONG_ENOUGH_MS: u64 = 2_500;
+        let mut data = test_ai_data();
+        let [minions, death, reaction] =
+            ["HasSummonedMinion", DEATH_ALIAS, REACTION_ALIAS].map(|name| name_in(&mut data, name));
+        let task = data.name_id(TEST_ATTACK_TASK).expect("the attack");
+        let action = data.grids[0].action(task).expect("its action") as usize;
+        data.cage_actions[action].orders = vec![
+            (CageCondition::True, ON_START),
+            (CageCondition::Tag(minions), WITH_MINIONS),
+        ];
+        for (name, order) in [(death, ON_DEATH), (reaction, ON_HIT)] {
+            let mut gives = data.cage_actions[action].clone();
+            gives.action = name;
+            gives.orders = vec![(CageCondition::True, order)];
+            let index = u32::try_from(data.cage_actions.len()).expect("action index");
+            data.cage_actions.push(gives);
+            data.grids[0].actions.retain(|(known, _)| *known != name);
+            data.grids[0].actions.push((name, index));
+        }
+        data.grids[0].aliases = vec![(reaction, reaction), (death, death)];
+        data.grids[0].aliases.sort_unstable();
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let (mut at, mut given) = (START, Vec::new());
+        for now_ms in (0..LONG_ENOUGH_MS).step_by(STEP_MS as usize) {
+            mind.step(
+                &ai,
+                &mut at,
+                &Surroundings {
+                    now_ms,
+                    seen: &[Seen {
+                        entity: PLAYER,
+                        position: east(1.0),
+                        facing: None,
+                    }],
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    mobs: &[],
+                    held: None,
+                    paths: None,
+                },
+            );
+            let orders = mind.take_orders();
+            assert!(orders.is_empty() || mind.attacking(), "as it starts");
+            given.extend(orders);
+        }
+        assert_eq!(given, [ON_START]);
+        // the reaction to a hit has its orders too (`isabella_reaction.actionlist`)
+        mind.react(&ai, at, LONG_ENOUGH_MS, (REACTION_MS, HIT_POWER));
+        mind.follow_effects(&ai, LONG_ENOUGH_MS, None);
+        assert_eq!(mind.take_orders(), [ON_HIT]);
+        mind.died(&ai, at, LONG_ENOUGH_MS + REACTION_MS);
+        assert_eq!(mind.take_orders(), [ON_DEATH]);
+    }
+
+    /// `ExplosiveReaction` and `Death` of `bomber_reaction.actionlist` (build 25810808), with the
+    /// clip that casts its blast at 0.5 s. Retail: 96 of 96 plays, 1.30 to 1.46 s long, then the
+    /// fall.
+    #[test]
+    fn a_bomber_hit_from_behind_blows_up_and_then_falls() {
+        const ENDS_MS: u64 = 1_367;
+        const BLAST_MS: u64 = 500;
+        const DIES_MS: u64 = 33;
+        const STAGGER: f32 = 20.0;
+        let mut data = test_bomber_ai_data();
+        let fragment = name_in(&mut data, "r_Explosive_B");
+        let lit = std::mem::take(&mut data.archetypes[0].default_tags);
+        let first = u32::try_from(data.cage_actions.len() - 2).expect("action index");
+        let unlit = test_ai_with(data.clone(), &[]);
+        data.archetypes[0].default_tags = lit;
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let beside = |north_m: f32| Position {
+            y: START.y + north_m,
+            ..START
+        };
+        let (ahead, behind) = (beside(2.0), beside(-2.0));
+        let hit = |ai: &MobAi, mind: &mut TreeMind, from| {
+            assert_eq!(
+                mind.grit_hit(ai, (START, Some(from)), 0, STAGGER, None),
+                None
+            );
+            mind.start_hit_move(ai, (START, from), 0, None);
+            mind.engine_fragment()
+        };
+        let bomber = |ai: &MobAi| TreeMind::new(ai, 0, START, 0.0, 1, None).expect("a tree");
+
+        let not_lit = hit(&unlit, &mut bomber(&unlit), behind);
+        assert_eq!(not_lit, None, "its fuse is not lit");
+        let mut mind = bomber(&ai);
+        assert_eq!(hit(&ai, &mut mind, ahead), None, "from ahead");
+        assert_eq!(hit(&ai, &mut mind, behind), Some(fragment));
+        let death = mind.take_death().expect("the move kills it");
+        assert!(!death.clears_credit, "the player gets it");
+        mind.died(&ai, START, DIES_MS);
+        assert!(mind.plays_last_move());
+        assert_eq!(mind.shown().map(|shown| shown.action), Some(first));
+        let mut at = START;
+        let mut step = |mind: &mut TreeMind, now_ms| {
+            let casts = mind.step_last_move(&ai, (1, &mut at), &ground, now_ms);
+            let spells: Vec<String> = casts.into_iter().map(|cast| cast.spell).collect();
+            (spells, at)
+        };
+        assert_eq!(step(&mut mind, BLAST_MS - 1).0, Vec::<String>::new());
+        let (spells, blast_at) = step(&mut mind, BLAST_MS);
+        assert_eq!(spells, [TEST_BLAST_SPELL]);
+        assert!(blast_at.y > START.y + 1.0, "its fall goes on: {blast_at:?}");
+        step(&mut mind, ENDS_MS - 1);
+        assert!(mind.plays_last_move());
+        step(&mut mind, ENDS_MS);
+        assert!(!mind.plays_last_move(), "now it falls");
+        assert_eq!(mind.shown(), None);
+
+        // a hit that kills it starts the move too; without a move it falls at once
+        let mut mind = bomber(&ai);
+        hit(&ai, &mut mind, behind);
+        mind.died(&ai, START, 0);
+        assert!(mind.plays_last_move());
+        let mut mind = bomber(&ai);
+        mind.died(&ai, START, 0);
+        assert!(!mind.plays_last_move());
+    }
+
+    /// `corrupted_legion_general_crassus_boss` has the alias `Death` on `Death_KillMinions` alone,
+    /// other kinds have it on two moves. Retail: the first dies with its own in 245 of 245 deaths,
+    /// the others with `Death` in 4,183 of 4,183.
+    #[test]
+    fn a_mob_dies_with_the_first_move_that_has_the_alias() {
+        const KILL_MINIONS: u32 = 7;
+        const MOVES: [&str; 2] = [DEATH_ALIAS, "Death_KillMinions"];
+        for (aliased, orders) in [(&MOVES[..], vec![]), (&MOVES[1..], vec![KILL_MINIONS])] {
+            let mut data = test_ai_data();
+            let [death, kill_minions] = MOVES.map(|name| name_in(&mut data, name));
+            assert!(death < kill_minions, "in the order of the grid");
+            let first = u32::try_from(data.cage_actions.len()).expect("action index");
+            let mut plain = data.cage_actions[0].clone();
+            plain.orders = Vec::new();
+            let calls = nw_ai::data::CageAction {
+                orders: vec![(CageCondition::True, KILL_MINIONS)],
+                ..plain.clone()
+            };
+            data.cage_actions.extend([plain, calls]);
+            data.grids[0].actions = vec![(death, first), (kill_minions, first + 1)];
+            let names = [death, kill_minions].into_iter();
+            data.grids[0].aliases = names
+                .filter(|name| aliased.contains(&data.names[*name as usize].as_str()))
+                .map(|name| (name, death))
+                .collect();
+            let ai = test_ai_with(data, &[]);
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.died(&ai, START, 0);
+            assert_eq!(mind.take_orders(), orders, "{aliased:?}");
+        }
+    }
+
+    /// `Meatbag_Consume_Intro` of build 25810808. Retail: the call of a vampire cuts the attack
+    /// of the meatbag, its next action came 0.01 to 0.23 s later in 33 of 35 calls, and the call
+    /// starts the move once.
+    #[test]
+    fn a_called_mob_breaks_off_its_attack_and_goes_on_in_the_next_step() {
+        use nw_ai::value::{CompareOp, Condition, Param};
+        const STEP_MS: u64 = 33;
+        const NOT_CALLED: Value = Value::Int(0);
+        let mut data = test_ai_data();
+        let [intro, sequence, communicator] = [
+            "Meatbag_Consume_Intro",
+            "AI_Upyr_Meatbag_ConsumeSequence",
+            COMMUNICATOR_FACT,
+        ]
+        .map(|name| name_in(&mut data, name));
+        data.keys.push(communicator);
+        let key = data.key(COMMUNICATOR_FACT).expect("the fact");
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        let mut cage = data.cage_actions[0].clone();
+        cage.action = intro;
+        cage.fragment = intro;
+        cage.activation = Some(CageCondition::Fact(Condition {
+            left: Param {
+                key: Some(key),
+                value: Some(NOT_CALLED),
+            },
+            op: CompareOp::NotEqual,
+            right: Param::literal(NOT_CALLED),
+            auto_plan: false,
+            allow_dynamic_scaling: false,
+        }));
+        cage.own_move = true;
+        cage.gives_way = true;
+        cage.effects = vec![EffectActivity {
+            condition: CageCondition::True,
+            on_enter: vec![(sequence, true)],
+            on_exit: Vec::new(),
+            removal: EffectRemoval::WHOLE,
+        }];
+        data.cage_actions.push(cage);
+        let grid = data.archetypes[0].grid.expect("a grid") as usize;
+        data.grids[grid].actions.push((intro, index));
+        let ai = test_ai_with(data, &[]);
+        let ground = FlatGround(GROUND_Z);
+        let called = HeldEffects {
+            effects: vec![(CALLED_EFFECT.to_owned(), 1)],
+            ..HeldEffects::default()
+        };
+        let seen = [Seen {
+            entity: PLAYER,
+            position: east(1.0),
+            facing: None,
+        }];
+        let around = |now_ms, held| Surroundings {
+            now_ms,
+            seen: &seen,
+            ground: &ground,
+            health_share: 1.0,
+            entity: 1,
+            mobs: &[],
+            held,
+            paths: None,
+        };
+        let shown = |mind: &TreeMind| mind.shown().map(|shown| shown.action);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let (mut at, mut now_ms) = (START, 0);
+        while !mind.attacking() {
+            mind.step(&ai, &mut at, &around(now_ms, None));
+            assert_ne!(shown(&mind), Some(index), "nobody called it");
+            now_ms += STEP_MS;
+            assert!(now_ms < 5_000, "it attacks");
+        }
+        mind.step(&ai, &mut at, &around(now_ms, Some(&called)));
+        assert_eq!(shown(&mind), Some(index), "in the step of the call");
+        assert!(!mind.attacking(), "its attack is cut");
+        assert_eq!(mind.take_status_changes(), [(sequence, EffectChange::On)]);
+        for _ in 0..20 {
+            now_ms += STEP_MS;
+            mind.step(&ai, &mut at, &around(now_ms, Some(&called)));
+            assert_ne!(shown(&mind), Some(index), "once, and the tree goes on");
+        }
+        assert!(mind.take_status_changes().is_empty());
     }
 
     /// One retail guard sequence: the attacker's weapon, its blocked hits (seconds after the

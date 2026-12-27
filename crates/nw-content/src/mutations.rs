@@ -71,7 +71,7 @@ const UNCHANGED: f64 = 1.0;
 /// Milliseconds in a second.
 const MS_PER_SECOND: f64 = 1_000.0;
 /// The `CastingTypes` of a spell that chains from target to target.
-const CHAIN_CASTING: &str = "Chain";
+pub(crate) const CHAIN_CASTING: &str = "Chain";
 /// Perk roll multipliers of a difficulty (`PerkRollMult1` to `PerkRollMult5`).
 pub const PERK_ROLL_MULTS: usize = 5;
 /// Seed of the pick of the weeks without an observation (any constant: it only has to be the
@@ -681,8 +681,8 @@ pub struct MutationContext {
 /// What a mutation does to one mob.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MobMutation {
-    /// Its maximum health times this.
-    pub health_factor: f64,
+    /// The share of its plain maximum health added to it.
+    pub health_share: f64,
     /// Its damage times this.
     pub damage_factor: f64,
     /// The status effects it gets (elemental, promotion, curse).
@@ -692,7 +692,7 @@ pub struct MobMutation {
 impl Default for MobMutation {
     fn default() -> Self {
         Self {
-            health_factor: UNCHANGED,
+            health_share: 0.0,
             damage_factor: UNCHANGED,
             effects: Vec::new(),
         }
@@ -1239,11 +1239,11 @@ impl MutationCatalog {
         id.replace(WILDCARD, category)
     }
 
-    /// The stat factor of scale effect `effect` at `potency`, with `mod_of` its mod.
-    fn scale(&self, effect: &str, potency: f64, mod_of: impl Fn(&(f64, f64)) -> f64) -> f64 {
+    /// The share that scale effect `effect` adds to a stat at `potency`, with `mod_of` its mod.
+    fn share(&self, effect: &str, potency: f64, mod_of: impl Fn(&(f64, f64)) -> f64) -> f64 {
         self.scale_mods
             .get(&effect.to_lowercase())
-            .map_or(UNCHANGED, |mods| UNCHANGED + mod_of(mods) * potency)
+            .map_or(0.0, |mods| mod_of(mods) * potency)
     }
 
     /// What mutation `context` does to a mob of creature type `creature_type`; `below` rolls the
@@ -1286,16 +1286,17 @@ impl MutationCatalog {
             effects.extend(self.buckets.resolve(effect, DEFAULT_POTENCY, below));
         }
         MobMutation {
-            health_factor: self.scale(
+            health_share: self.share(
                 &difficulty.health_effect,
                 *difficulty.health_potency.of(creature),
                 |(health, _)| *health,
             ),
-            damage_factor: self.scale(
-                &difficulty.damage_effect,
-                *difficulty.damage_potency.of(creature),
-                |(_, damage)| *damage,
-            ),
+            damage_factor: UNCHANGED
+                + self.share(
+                    &difficulty.damage_effect,
+                    *difficulty.damage_potency.of(creature),
+                    |(_, damage)| *damage,
+                ),
             effects,
         }
     }
@@ -1780,7 +1781,7 @@ mod tests {
         let catalog = catalog();
         let mutation = catalog.mob_mutation(&context(3), Some("DungeonBoss"), &mut first);
         // Health potency 220 of +1 % each, damage potency 160.
-        assert!((mutation.health_factor - 3.2).abs() < 1e-9);
+        assert!((mutation.health_share - 2.2).abs() < 1e-9);
         assert!((mutation.damage_factor - 2.6).abs() < 1e-9);
         let ids: Vec<&str> = mutation
             .effects
@@ -1898,7 +1899,7 @@ mod tests {
             .map(|effect| effect.status_id.as_str())
             .collect();
         assert_eq!(ids[..2], ["Mut_Ice_Damage_Buff", "Mut_Ice_Promo2"]);
-        assert!((mutation.health_factor - 3.5).abs() < 1e-9);
+        assert!((mutation.health_share - 2.5).abs() < 1e-9);
     }
 
     #[test]

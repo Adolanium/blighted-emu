@@ -194,6 +194,10 @@ const PULSE_VITALS_BASE: &str = "m_inheritVitalsBaseDamage";
 const PULSE_SOURCE_BASE: &str = "m_inheritSourceBaseDamage";
 /// The field of its damage that takes the row of its spell (Observed name).
 const PULSE_SOURCE_ROW: &str = "m_inheritSourceDamageTableRow";
+/// the field of an `OffenseDamageData` that leaves a downed player be (Observed name).
+/// Observed (build 25810808): set in 323 of the 706 of the spell slices, not in the ones that end
+/// a fight (`AI_Boss_Victory_Wipe`)
+pub const SPARES_DOWNED: &str = "m_doNotKillOnDeathsDoor";
 /// The field of a damage volume that lets a wall stop its hit (Observed name).
 const CHECK_OBSTRUCTIONS: &str = "m_checkObstructions";
 /// The field of a damage volume that lets a block stop its hit (Observed name).
@@ -1095,6 +1099,13 @@ pub struct ScriptEntity {
     pub detects: bool,
     /// Its detection volume's first query shape (`m_shape`) and that volume's offset.
     pub detection_shape: Option<(Element, [f32; 3])>,
+    /// the entity whose engine shape its detection volume takes in place of its own one
+    /// (`m_shapeEntityID`)
+    pub detection_shape_entity: Option<u64>,
+    /// that shape itself counts, not the box around it (`m_enableLyShapeDetection`)
+    pub detects_exact_shape: bool,
+    /// it takes what stands over or under that shape too (`m_ignoreHeight`)
+    pub detects_any_height: bool,
     /// The shape of its engine shape component, centred on it ([`engine_shape`]).
     pub shape: Option<Geometry>,
     /// It holds a behaviour tree: it is a creature that acts.
@@ -1215,6 +1226,8 @@ pub struct Explosion {
     pub table: String,
     /// Its damage row ([`DAMAGE_ROW_NAME`]).
     pub row: String,
+    /// [`VolumeDamage::spares_downed`]
+    pub spares_downed: bool,
 }
 
 /// A damage volume with a beat ([`PULSE_VOLUME_TYPE`]).
@@ -1271,6 +1284,8 @@ pub struct VolumeDamage {
     /// (`m_inheritSourceDamageTableRow`): `AI_Evil_Knight_Flamekeeper_Lava_Flow` casts the slice of
     /// the ice spikes.
     pub source_row: bool,
+    /// it does not end a player at death's door (`m_doNotKillOnDeathsDoor`)
+    pub spares_downed: bool,
 }
 
 /// The hit box of a damageable structure, in its entity's frame.
@@ -1379,6 +1394,20 @@ impl SliceScript {
     /// The entity `id`.
     pub fn entity(&self, id: u64) -> Option<&ScriptEntity> {
         self.entities.iter().find(|entity| entity.id == id)
+    }
+
+    /// whether entity `id` is on as the slice loads: it and every entity above it
+    pub fn is_on_at_load(&self, id: u64) -> bool {
+        let mut at = self.entity(id);
+        let known = at.is_some();
+        for _ in 0..=self.entities.len() {
+            match at {
+                Some(entity) if entity.inactive_at_load => return false,
+                Some(entity) => at = entity.parent.and_then(|parent| self.entity(parent)),
+                None => return known,
+            }
+        }
+        false
     }
 
     /// Whether entity `id` is `ancestor` or lies under it (its `m_parentId` chain).
@@ -1864,6 +1893,9 @@ struct Names {
     exit_entity: u32,
     shape: u32,
     detection_offset: u32,
+    shape_entity: u32,
+    exact_shape: u32,
+    ignore_height: u32,
     radius: u32,
     loot_table: u32,
     live_count: u32,
@@ -1970,6 +2002,9 @@ impl Names {
             exit_entity: lowercase_crc32("m_exitTeleportEntityId"),
             shape: lowercase_crc32("m_shape"),
             detection_offset: DETECTION_OFFSET_NAME,
+            shape_entity: lowercase_crc32("m_shapeEntityID"),
+            exact_shape: lowercase_crc32("m_enableLyShapeDetection"),
+            ignore_height: lowercase_crc32("m_ignoreHeight"),
             radius: lowercase_crc32("m_radius"),
             loot_table: lowercase_crc32("m_lootTableId"),
             live_count: lowercase_crc32("m_liveCount"),
@@ -2725,6 +2760,7 @@ fn volume_damage(damage: &Element) -> Result<Option<VolumeDamage>, LevelScriptEr
         vitals_base: is_set(damage, PULSE_VITALS_BASE)?,
         source_base: is_set(damage, PULSE_SOURCE_BASE)?,
         source_row: is_set(damage, PULSE_SOURCE_ROW)?,
+        spares_downed: is_set(damage, SPARES_DOWNED)?,
     }))
 }
 
@@ -2990,6 +3026,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     radius_m,
                     table: text(component, DAMAGE_TABLE_NAME, DAMAGE_VOLUME_DEPTH)?,
                     row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
+                    spares_downed: is_set(component, SPARES_DOWNED)?,
                 });
             }
             PULSE_VOLUME_TYPE => read.pulse = damage_pulse(component)?,
@@ -3021,6 +3058,13 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                             .unwrap_or_default();
                         (shape.clone(), offset)
                     });
+                read.detection_shape_entity = component
+                    .child(names.shape_entity)
+                    .map(|entity| reference(entity, names))
+                    .transpose()?
+                    .flatten();
+                read.detects_exact_shape = flag(component, names.exact_shape)?;
+                read.detects_any_height = flag(component, names.ignore_height)?;
             }
             PROJECTILE_COMPONENT_TYPE => {
                 read.collision = component
@@ -3317,6 +3361,46 @@ pub(crate) mod tests {
         assert_eq!(inactive, [true, false, false]);
     }
 
+    #[test]
+    fn an_entity_under_one_that_is_off_is_off_too() {
+        let own = |id: u64, parent: Option<u64>, inactive_at_load: bool| ScriptEntity {
+            id,
+            parent,
+            inactive_at_load,
+            ..ScriptEntity::default()
+        };
+        let script = SliceScript {
+            entities: vec![
+                own(1, None, false),
+                own(2, Some(1), true),
+                own(3, Some(2), false),
+                own(4, Some(1), false),
+            ],
+        };
+        let on: Vec<bool> = (1..=5).map(|id| script.is_on_at_load(id)).collect();
+        assert_eq!(on, [true, false, false, true, false], "5 is not there");
+    }
+
+    #[test]
+    fn a_detection_volume_names_the_entity_whose_shape_it_takes() {
+        const SHAPE: u64 = 7;
+        let detector = |fields: Vec<Element>| {
+            let volume = typed(named("element", fields), DETECTION_VOLUME_TYPE);
+            let script = slice_script(&slice(vec![entity(1, "Pit", vec![volume])]));
+            script.expect("script").entities.remove(0)
+        };
+        let taken = detector(vec![
+            id_holder("m_shapeEntityID", SHAPE),
+            value("m_enableLyShapeDetection", &[1]),
+            value("m_ignoreHeight", &[1]),
+        ]);
+        assert_eq!(taken.detection_shape_entity, Some(SHAPE));
+        assert!(taken.detects_exact_shape && taken.detects_any_height);
+        let own = detector(vec![id_holder("m_shapeEntityID", NO_ENTITY)]);
+        assert_eq!(own.detection_shape_entity, None);
+        assert!(!own.detects_exact_shape && !own.detects_any_height);
+    }
+
     /// An inactive spawner stays off unless an event of its slice activates it.
     #[test]
     fn an_inactive_spawner_spawns_when_an_event_activates_it() {
@@ -3550,6 +3634,7 @@ pub(crate) mod tests {
                     value(PULSE_BASE, &BASE_DAMAGE.to_be_bytes()),
                     value(PULSE_VITALS_BASE, &[1]),
                     value(PULSE_SOURCE_BASE, &[0]),
+                    value(SPARES_DOWNED, &[1]),
                 ],
             )
         };
@@ -3578,6 +3663,7 @@ pub(crate) mod tests {
                     vitals_base: true,
                     source_base: false,
                     source_row: false,
+                    spares_downed: true,
                 },
                 stops: HitStops::default(),
             })
@@ -3603,6 +3689,7 @@ pub(crate) mod tests {
                 radius_m: Some(PULL_RADIUS_M),
                 table: "DamageTable".to_owned(),
                 row: "GreatAxe_GravityWell_Vortex".to_owned(),
+                spares_downed: false,
             }],
             "only the explosion cast"
         );

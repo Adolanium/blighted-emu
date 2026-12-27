@@ -21,7 +21,6 @@
 //!   ([`SimWorld::mutation_kill_loot`]); a completed run grants the difficulty's completion event
 //!   and raises the players' rank ([`SimWorld::complete_mutated_instance`]).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use nw_bus::InstanceStay;
@@ -32,7 +31,6 @@ use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::{
     ActivateResponse, BundleGroup, MessageError, MutationSchedulerState, MutationSetEntry,
 };
-use nw_sim_core::Health;
 
 use super::gear::ItemReason;
 use super::quest_objects::grant;
@@ -72,9 +70,6 @@ pub(crate) struct InstanceMutation {
     /// The set's slot among the sets of the week of the activation: the rank a completion
     /// raises, also when the run ends in the next week.
     slot: Option<usize>,
-    /// The scaled maximum health of each mutated mob, by entity: a mob whose maximum differs
-    /// (it respawned) is mutated again.
-    mutated: HashMap<u64, u32>,
     /// Status effects for the status effect runtime: (entity number, effect).
     effects: Vec<(u64, AppliedEffect)>,
 }
@@ -85,22 +80,9 @@ impl InstanceMutation {
         Self {
             context,
             slot,
-            mutated: HashMap::new(),
             effects: Vec::new(),
         }
     }
-}
-
-/// `value` times `factor`, rounded, at least 1.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "clamped to the u32 range first"
-)]
-pub(super) fn scaled(value: u32, factor: f64) -> u32 {
-    (f64::from(value) * factor)
-        .round()
-        .clamp(1.0, f64::from(u32::MAX)) as u32
 }
 
 /// The scheduler state of `week` at list version `version`.
@@ -269,15 +251,7 @@ impl SimWorld {
         let Some(context) = self.instance_mutation().cloned() else {
             return;
         };
-        let Some(max) = self.mobs.get(entity).map(|mob| mob.health.max()) else {
-            return;
-        };
-        let already = self
-            .instance_run
-            .as_ref()
-            .and_then(|run| run.mutation())
-            .and_then(|mutation| mutation.mutated.get(&entity).copied());
-        if already == Some(max) {
+        if self.mobs.get(entity).is_none() || self.mobs.is_mutated(entity) {
             return;
         }
         let creature = self
@@ -288,45 +262,16 @@ impl SimWorld {
         let change = content
             .mutations
             .mob_mutation(&context, creature, &mut |below| dice.below(below));
-        let scaled_max = scaled(max, change.health_factor);
-        if let Some(mob) = self.mobs.get_mut(entity) {
-            mob.health = Health::full(scaled_max);
-            mob.attack.damage_mod *= change.damage_factor;
-        }
+        self.mobs
+            .mutate(entity, change.health_share, change.damage_factor);
         if let Some(mutation) = self
             .instance_run
             .as_mut()
             .and_then(|run| run.mutation_mut())
         {
-            mutation.mutated.insert(entity, scaled_max);
             mutation
                 .effects
                 .extend(change.effects.into_iter().map(|effect| (entity, effect)));
-        }
-    }
-
-    /// the full `health` of a thing of vitals row `vitals_id`, scaled as a mob's of its creature type
-    pub(super) fn mutated_health(&self, vitals_id: u32, health: u32) -> u32 {
-        let Some(context) = self.instance_mutation() else {
-            return health;
-        };
-        let creature = self.content.kill_rewards.creature_type(vitals_id);
-        let mutations = &self.content.mutations;
-        // the health takes no roll
-        let change = mutations.mob_mutation(context, creature, &mut |_| 0);
-        scaled(health, change.health_factor)
-    }
-
-    /// Keeps mob `entity` mutated at its new maximum health `max` ([`Self::mutate_mob`]);
-    /// nothing for a mob that is not mutated yet.
-    pub(super) fn keep_mutated(&mut self, entity: u64, max: u32) {
-        if let Some(known) = self
-            .instance_run
-            .as_mut()
-            .and_then(|run| run.mutation_mut())
-            .and_then(|mutation| mutation.mutated.get_mut(&entity))
-        {
-            *known = max;
         }
     }
 
@@ -492,12 +437,9 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_byte_is_a_normal_run_and_health_scales_rounded() {
+    fn a_zero_byte_is_a_normal_run() {
         assert_eq!(difficulty_of_request(0), None);
         assert_eq!(difficulty_of_request(3), Some(3));
-        assert_eq!(scaled(1_000, 3.2), 3_200);
-        assert_eq!(scaled(3, 1.5), 5);
-        assert_eq!(scaled(0, 2.0), 1);
     }
 
     /// The first player who arrives with a mutated stay brings the mutation (the week's set and

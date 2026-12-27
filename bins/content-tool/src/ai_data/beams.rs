@@ -13,6 +13,7 @@ use nw_ai::data::{BEAM_BONE_CLIP, BEAM_NAME, Beam, BeamHit, BeamSource};
 use nw_formats::mannequin::ProcClip;
 use nw_formats::objectstream::Element;
 use nw_formats::rigid::rotate;
+use nw_world::level_script::SPARES_DOWNED;
 
 use super::hit_shapes::HitBody;
 use super::{TreeDecoder, child, components_of, first, text_leaf};
@@ -72,6 +73,7 @@ struct SliceBeamHit {
     row: String,
     every_s: f32,
     block_stamina: f32,
+    spares_downed: bool,
 }
 
 impl SliceBeam {
@@ -110,6 +112,7 @@ impl SliceBeam {
                 row: text(field::ROW)?,
                 every_s: damage(field::EVERY)?,
                 block_stamina: damage(field::BLOCK_STAMINA)?,
+                spares_downed: flag(SPARES_DOWNED).unwrap_or_default(),
             })
         } else {
             None
@@ -168,6 +171,7 @@ impl SliceBeam {
                     row: decoder.intern(&hit.row),
                     every_s: hit.every_s,
                     block_stamina: hit.block_stamina,
+                    spares_downed: hit.spares_downed,
                 }),
         }
     }

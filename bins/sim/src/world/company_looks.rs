@@ -11,10 +11,12 @@
 //! database (`nw_db::company_listings`): a game mode asks for the companies of its players
 //! ([`SimWorld::ask_company_looks`]), the server reads them in one task
 //! ([`SimWorld::take_company_reads`]) and gives the answer back ([`SimWorld::companies_read`]).
-//! Inferred: each company is read once per sim run, and an ownership made before its answer
-//! names no company (the war's structures, which spawn before it, show it when it comes:
-//! [`SimWorld::show_side_looks`]); a company the database does not hold, or whose read failed,
-//! is not asked again.
+//! A death recap names the killer's company, also when the first hit kills: the look of a player's
+//! company is read when the player's company state comes ([`SimWorld::read_company`]), and that of
+//! a player seen from another sim when it is first seen.
+//! Inferred: an ownership made before the answer names no company (the war's structures, which
+//! spawn before it, show it when it comes: [`SimWorld::show_side_looks`]); a company the database
+//! does not hold, or whose read failed, is asked again only for the next player that comes in it.
 
 use std::collections::HashMap;
 
@@ -63,6 +65,16 @@ impl SimWorld {
                 looks.looks.insert(id, None);
                 looks.reads.push(id);
             }
+        }
+    }
+
+    /// Reads company `id` of a player that came: its look can be another one than at the last read,
+    /// which stays until the answer.
+    pub(super) fn read_company(&mut self, id: Uuid) {
+        let looks = &mut self.company_looks;
+        looks.looks.entry(id).or_default();
+        if !looks.reads.contains(&id) {
+            looks.reads.push(id);
         }
     }
 

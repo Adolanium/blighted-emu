@@ -4,7 +4,10 @@
 //! encodes back to the same bytes. Counts use the wide prefix (`FUN_14087b5c0`); strings use the
 //! prefix-coded length of `FUN_14087a3d0`, as in the client input.
 
+use crate::appearance::PlayerIconData;
+use crate::buildables::GuildCrest;
 use crate::facet::{FacetHeader, component, facet_entity};
+use crate::item_descriptor::ItemDescriptor;
 use crate::wire::{BodyCodec, MessageError, Reader, Writer, raw_id_of_entity};
 
 /// `DamageReceiverComponentClientFacet_OnDamageDealt`.
@@ -31,10 +34,8 @@ const MAX_STRING: u64 = 0x2_FFFF;
 /// Lists of the recap: counts below 6, then below 4 (`FUN_142db7920`).
 pub(crate) const RECAP_LIST_LIMIT: usize = 6;
 pub(crate) const RECAP_LAST_LIST_LIMIT: usize = 4;
-/// The 16-byte blocks of the recap (`FUN_1415bc800`).
-const BLOCK_LEN: usize = 16;
-/// The 7 raw bytes before the third `u16` of the recap.
-const RAW_7_LEN: usize = 7;
+/// Quantity of the weapon in a recap; retail sends 1 for no weapon too.
+const RECAP_WEAPONS: u32 = 1;
 /// Bytes of one damage item.
 const ITEM_LEN: usize = 9;
 /// The hit volume of a hit: the lowercase CRC-32 of `torso` (mob-cards note, section 4.3).
@@ -695,114 +696,64 @@ impl BodyCodec for RequestRespawnMsg {
     }
 }
 
-/// Type 4299: the death recap. Field order of `FUN_1465b38c0`, `FUN_14669f120`,
-/// `FUN_145ce8b20`, `FUN_145b4f440`, `FUN_145b51330` and `FUN_14669cf60`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Type 4299: the death recap (client class `DeathRecapData`). Field order of `FUN_1465b38c0`,
+/// `FUN_14669f120`, `FUN_145ce8b20`, `FUN_145b4f440`, `FUN_145b51330` and `FUN_14669cf60`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeathRecapMsg {
-    /// The first big-endian `u64`; Unknown.
-    pub head_a: u64,
-    /// The second big-endian `u64`; Unknown.
-    pub head_b: u64,
-    /// The first string.
-    pub string_a: Vec<u8>,
-    /// The second string.
-    pub string_b: Vec<u8>,
-    /// A 0/1 byte.
-    pub flag_a: bool,
-    /// A big-endian `u32`.
-    pub u32_a: u32,
-    /// A big-endian `u32`.
-    pub word_a: u32,
-    /// A big-endian `u32`.
-    pub word_b: u32,
-    /// The third string.
-    pub string_c: Vec<u8>,
-    /// A big-endian `u16`.
-    pub u16_a: u16,
-    /// 16 bytes.
-    pub block_1: [u8; BLOCK_LEN],
-    /// A big-endian `u16`.
-    pub u16_b: u16,
-    /// 16 bytes.
-    pub block_2: [u8; BLOCK_LEN],
-    /// 7 raw bytes.
-    pub raw_7: [u8; RAW_7_LEN],
-    /// A big-endian `u16`.
-    pub u16_c: u16,
-    /// A 0/1 byte.
-    pub flag_b: bool,
-    /// A 0/1 byte.
-    pub flag_c: bool,
-    /// A big-endian `u32`.
-    pub u32_b: u32,
-    /// A big-endian `u32`.
-    pub u32_c: u32,
-    /// A big-endian `u32` (an item id on 89 of 280 captured bodies).
-    pub u32_d: u32,
-    /// A big-endian `u16`.
-    pub u16_d: u16,
-    /// A big-endian `u32`.
-    pub u32_e: u32,
-    /// A 0/1 byte.
-    pub flag_d: bool,
-    /// A big-endian `u32`.
-    pub u32_f: u32,
-    /// A big-endian `u32`.
-    pub u32_g: u32,
-    /// A 0/1 byte.
-    pub flag_e: bool,
-    /// A 0/1 byte.
-    pub flag_f: bool,
-    /// Big-endian `u32` values, fewer than 6.
-    pub list_a: Vec<u32>,
-    /// Big-endian `u32` values, fewer than 6.
-    pub list_b: Vec<u32>,
-    /// A 0/1 byte.
-    pub flag_g: bool,
-    /// Big-endian `u32` values, fewer than 4.
-    pub list_c: Vec<u32>,
-    /// The last big-endian `u32` (a status-effect id on 81 of 280 captured bodies).
-    pub tail: u32,
+    /// The dead player's vitals.
+    pub header: FacetHeader,
+    /// The killer's name (`killerName`): a mob's text tag or a player's name; empty without one.
+    pub killer_name: Vec<u8>,
+    /// `killerCharacterId`: a player's character as hyphenated lowercase UUID text, else empty.
+    pub killer_character: Vec<u8>,
+    /// `isStreaming`.
+    pub streaming: bool,
+    /// `viewerCount`.
+    pub viewers: u32,
+    /// `secondsSinceLastRevive`: whole seconds since the last respawn or arrival.
+    pub seconds_since_revive: f32,
+    /// `bestSurvivalTimeSeconds`.
+    pub best_survival_seconds: f32,
+    /// `guildName`: a killing player's company, else empty.
+    pub guild_name: Vec<u8>,
+    /// Its crest.
+    pub guild_crest: GuildCrest,
+    /// `playerIconData` of a killing player.
+    pub icon: PlayerIconData,
+    /// `isKilledByPlayer`.
+    pub by_player: bool,
+    /// `isWarTarget`.
+    pub war_target: bool,
+    /// `lostAzothSalt`.
+    pub lost_azoth_salt: u32,
+    /// `killerPvPRank`.
+    pub killer_pvp_rank: u32,
+    /// The weapon of a killing player.
+    pub weapon: ItemDescriptor,
+    /// `statusEffectKilledBy`: CRC-32 of the effect whose damage killed; 0 for a hit.
+    pub killing_effect: u32,
 }
 
 impl DeathRecapMsg {
-    /// A recap for `player`: a call to its vitals component, empty strings, every other field 0
-    /// (M6-B spec section 8).
+    /// A recap for `player` with no killer: what retail sends for one (55 of 55 recaps).
     pub fn of(player: u64) -> Self {
-        let header = FacetHeader::of_child(component::VITALS, component::STATS_CHILD, player);
         Self {
-            head_a: header.target,
-            head_b: header.entity,
-            string_a: Vec::new(),
-            string_b: Vec::new(),
-            flag_a: false,
-            u32_a: 0,
-            word_a: 0,
-            word_b: 0,
-            string_c: Vec::new(),
-            u16_a: 0,
-            block_1: [0; BLOCK_LEN],
-            u16_b: 0,
-            block_2: [0; BLOCK_LEN],
-            raw_7: [0; RAW_7_LEN],
-            u16_c: 0,
-            flag_b: false,
-            flag_c: false,
-            u32_b: 0,
-            u32_c: 0,
-            u32_d: 0,
-            u16_d: 0,
-            u32_e: 0,
-            flag_d: false,
-            u32_f: 0,
-            u32_g: 0,
-            flag_e: false,
-            flag_f: false,
-            list_a: Vec::new(),
-            list_b: Vec::new(),
-            flag_g: false,
-            list_c: Vec::new(),
-            tail: 0,
+            header: FacetHeader::of_child(component::VITALS, component::STATS_CHILD, player),
+            killer_name: Vec::new(),
+            killer_character: Vec::new(),
+            streaming: false,
+            viewers: 0,
+            seconds_since_revive: 0.0,
+            best_survival_seconds: 0.0,
+            guild_name: Vec::new(),
+            guild_crest: GuildCrest::NONE,
+            icon: PlayerIconData::default(),
+            by_player: false,
+            war_target: false,
+            lost_azoth_salt: 0,
+            killer_pvp_rank: 0,
+            weapon: ItemDescriptor::of(0, RECAP_WEAPONS),
+            killing_effect: 0,
         }
     }
 }
@@ -864,77 +815,46 @@ impl BodyCodec for DeathRecapMsg {
 
     fn encode(&self) -> Result<Vec<u8>, MessageError> {
         let mut writer = Writer::new();
-        writer.u64(self.head_a).u64(self.head_b);
-        write_string(&mut writer, &self.string_a)?;
-        write_string(&mut writer, &self.string_b)?;
+        self.header.write(&mut writer);
+        write_string(&mut writer, &self.killer_name)?;
+        write_string(&mut writer, &self.killer_character)?;
         writer
-            .boolean(self.flag_a)
-            .u32(self.u32_a)
-            .u32(self.word_a)
-            .u32(self.word_b);
-        write_string(&mut writer, &self.string_c)?;
+            .boolean(self.streaming)
+            .u32(self.viewers)
+            .f32(self.seconds_since_revive)
+            .f32(self.best_survival_seconds);
+        write_string(&mut writer, &self.guild_name)?;
+        self.guild_crest.write(&mut writer);
+        self.icon.write(&mut writer);
         writer
-            .u16(self.u16_a)
-            .bytes(&self.block_1)
-            .u16(self.u16_b)
-            .bytes(&self.block_2)
-            .bytes(&self.raw_7)
-            .u16(self.u16_c)
-            .boolean(self.flag_b)
-            .boolean(self.flag_c)
-            .u32(self.u32_b)
-            .u32(self.u32_c)
-            .u32(self.u32_d)
-            .u16(self.u16_d)
-            .u32(self.u32_e)
-            .boolean(self.flag_d)
-            .u32(self.u32_f)
-            .u32(self.u32_g)
-            .boolean(self.flag_e)
-            .boolean(self.flag_f);
-        write_list(&mut writer, &self.list_a, RECAP_LIST_LIMIT)?;
-        write_list(&mut writer, &self.list_b, RECAP_LIST_LIMIT)?;
-        writer.boolean(self.flag_g);
-        write_list(&mut writer, &self.list_c, RECAP_LAST_LIST_LIMIT)?;
-        writer.u32(self.tail);
+            .boolean(self.by_player)
+            .boolean(self.war_target)
+            .u32(self.lost_azoth_salt)
+            .u32(self.killer_pvp_rank);
+        self.weapon.write(&mut writer)?;
+        writer.u32(self.killing_effect);
         Ok(writer.finish())
     }
 
     fn decode(body: &[u8]) -> Result<Self, MessageError> {
         let mut reader = Reader::new(body);
         let message = Self {
-            head_a: reader.u64()?,
-            head_b: reader.u64()?,
-            string_a: read_string(&mut reader)?,
-            string_b: read_string(&mut reader)?,
-            flag_a: reader.boolean()?,
-            u32_a: reader.u32()?,
-            word_a: reader.u32()?,
-            word_b: reader.u32()?,
-            string_c: read_string(&mut reader)?,
-            u16_a: reader.u16()?,
-            block_1: reader.array()?,
-            u16_b: reader.u16()?,
-            block_2: reader.array()?,
-            raw_7: reader.array()?,
-            u16_c: reader.u16()?,
-            flag_b: reader.boolean()?,
-            flag_c: reader.boolean()?,
-            u32_b: reader.u32()?,
-            u32_c: reader.u32()?,
-            u32_d: reader.u32()?,
-            u16_d: reader.u16()?,
-            u32_e: reader.u32()?,
-            flag_d: reader.boolean()?,
-            u32_f: reader.u32()?,
-            u32_g: reader.u32()?,
-            flag_e: reader.boolean()?,
-            flag_f: reader.boolean()?,
-            list_a: read_list(&mut reader, RECAP_LIST_LIMIT)?,
-            list_b: read_list(&mut reader, RECAP_LIST_LIMIT)?,
-            flag_g: reader.boolean()?,
-            list_c: read_list(&mut reader, RECAP_LAST_LIST_LIMIT)?,
-            tail: reader.u32()?,
+            header: FacetHeader::read(&mut reader)?,
+            killer_name: read_string(&mut reader)?,
+            killer_character: read_string(&mut reader)?,
+            streaming: reader.boolean()?,
+            viewers: reader.u32()?,
+            seconds_since_revive: reader.f32()?,
+            best_survival_seconds: reader.f32()?,
+            guild_name: read_string(&mut reader)?,
+            guild_crest: GuildCrest::read(&mut reader)?,
+            icon: PlayerIconData::read(&mut reader)?,
+            by_player: reader.boolean()?,
+            war_target: reader.boolean()?,
+            lost_azoth_salt: reader.u32()?,
+            killer_pvp_rank: reader.u32()?,
+            weapon: ItemDescriptor::read(&mut reader)?,
+            killing_effect: reader.u32()?,
         };
         reader.finish()?;
         Ok(message)
@@ -943,9 +863,11 @@ impl BodyCodec for DeathRecapMsg {
 
 #[cfg(test)]
 mod tests {
+    use nw_formats::objectstream::lowercase_crc32;
     use proptest::prelude::*;
 
     use super::*;
+    use crate::test_support::hex_bytes;
 
     #[test]
     fn a_heal_number_is_the_healer_capture() {
@@ -1050,12 +972,14 @@ mod tests {
 
         #[test]
         fn death_recap_round_trips(
-            heads in any::<(u64, u64)>(),
+            header in any::<(u64, u64)>(),
             strings in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..40), 3),
-            words in any::<[u32; 9]>(),
+            words in any::<[u32; 7]>(),
             shorts in any::<[u16; 4]>(),
+            times in (0.0_f32..1.0e6, 0.0_f32..1.0e6),
+            colors in any::<([u8; 4], [u8; 4])>(),
             flags in any::<[bool; 7]>(),
-            blocks in any::<([u8; 16], [u8; 16], [u8; 7])>(),
+            icon in any::<[u8; 7]>(),
             lists in (
                 prop::collection::vec(any::<u32>(), 0..6),
                 prop::collection::vec(any::<u32>(), 0..6),
@@ -1063,16 +987,48 @@ mod tests {
             ),
         ) {
             let message = DeathRecapMsg {
-                head_a: heads.0, head_b: heads.1,
-                string_a: strings[0].clone(), string_b: strings[1].clone(),
-                flag_a: flags[0], u32_a: words[0], word_a: words[1], word_b: words[2],
-                string_c: strings[2].clone(), u16_a: shorts[0], block_1: blocks.0,
-                u16_b: shorts[1], block_2: blocks.1, raw_7: blocks.2, u16_c: shorts[2],
-                flag_b: flags[1], flag_c: flags[2], u32_b: words[3], u32_c: words[4],
-                u32_d: words[5], u16_d: shorts[3], u32_e: words[6], flag_d: flags[3],
-                u32_f: words[7], u32_g: words[8], flag_e: flags[4], flag_f: flags[5],
-                list_a: lists.0, list_b: lists.1, flag_g: flags[6], list_c: lists.2,
-                tail: words[0],
+                header: FacetHeader { target: header.0, entity: header.1 },
+                killer_name: strings[0].clone(),
+                killer_character: strings[1].clone(),
+                streaming: flags[0],
+                viewers: words[0],
+                seconds_since_revive: times.0,
+                best_survival_seconds: times.1,
+                guild_name: strings[2].clone(),
+                guild_crest: GuildCrest {
+                    background: shorts[0],
+                    background_color: colors.0.map(f32::from),
+                    foreground: shorts[1],
+                    foreground_color: colors.1.map(f32::from),
+                },
+                icon: PlayerIconData {
+                    gender: icon[0],
+                    race: icon[1],
+                    skin_tone: icon[2],
+                    hair: icon[3],
+                    hair_color: icon[4],
+                    facial_hair: icon[5],
+                    facial_hair_color: icon[6],
+                    background_color: shorts[2],
+                },
+                by_player: flags[1],
+                war_target: flags[2],
+                lost_azoth_salt: words[1],
+                killer_pvp_rank: words[2],
+                weapon: ItemDescriptor {
+                    gear_score: shorts[3],
+                    flag_a: flags[3],
+                    value_a: words[4],
+                    value_b: words[5],
+                    flag_b: flags[4],
+                    flag_c: flags[5],
+                    perks: lists.0,
+                    list_b: lists.1,
+                    flag_d: flags[6],
+                    list_c: lists.2,
+                    ..ItemDescriptor::of(words[3], words[4])
+                },
+                killing_effect: words[6],
             };
             prop_assert_eq!(round(&message), message);
         }
@@ -1209,7 +1165,81 @@ mod tests {
     fn a_minimal_death_recap_round_trips() {
         let recap = DeathRecapMsg::of(TARGET);
         assert_eq!(round(&recap), recap);
-        assert_eq!(recap.head_b, facet_entity(TARGET));
+        assert_eq!(recap.header.entity, facet_entity(TARGET));
+    }
+
+    /// Retail (a shared retail capture): a death by an effect of no killer, 100 seconds after the
+    /// respawn.
+    #[test]
+    fn a_recap_without_a_killer_is_the_retail_body() {
+        const HEADER: usize = 16;
+        const RETAIL: &str = "0000000000000042c8000047224f000000003f8000003f8000003f8000003f80\
+                              000000003f8000003f8000003f8000003f800000000000000000000000000000\
+                              000000000000000000000000000000000100ffffffff00000033000000000000\
+                              c60e511d";
+        let recap = DeathRecapMsg {
+            seconds_since_revive: 100.0,
+            best_survival_seconds: 41_551.0,
+            killing_effect: 0xc60e_511d,
+            ..DeathRecapMsg::of(TARGET)
+        };
+        let body = recap.encode().expect("encode");
+        let sent: String = body[HEADER..]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(sent, RETAIL);
+    }
+
+    /// Retail (a shared retail capture, with made-up names): a player with a company killed with a
+    /// musket, and one without a company with the ground of a fire staff.
+    #[test]
+    fn the_recap_of_a_player_s_kill_is_the_retail_body() {
+        const NAME: &str = "Test Player";
+        const CHARACTER: &str = "00000000-1111-2222-3333-444444444444";
+        const COMPANY: &str = "Test Company";
+        const HIT: &str = "0b5465737420506c617965722430303030303030302d313131312d323232322d333333\
+                           332d343434343434343434343434000000000042b0000047224f000c54657374204\
+                           36f6d70616e7900f73f34b4b53ef8f8fa3d9090913f80000000de3f6eeef03f6fef\
+                           f13f6dedef3f80000000080427020402001b010000000000000000c839f1f53f03\
+                           200000000100ffffffff00000033000005a5659202879145c92f32162a8e550864\
+                           49c54d5a00000000";
+        const GROUND: &str = "0b5465737420506c617965722430303030303030302d313131312d323232322d33333\
+                              3332d343434343434343434343434000000000042a2000047224f000000003f8000\
+                              003f8000003f8000003f80000000003f8000003f8000003f8000003f8000000008\
+                              05331209120000010000000000000000009edd4d8b031b0000000100ffffffff0000\
+                              0033000000000000d923dd06";
+        let read = |tail: &str| {
+            let mut header = Writer::new();
+            DeathRecapMsg::of(TARGET).header.write(&mut header);
+            let mut body = header.finish();
+            body.extend(hex_bytes(tail));
+            let recap = DeathRecapMsg::decode(&body).expect("decode");
+            assert_eq!(recap.encode().expect("encode"), body, "retail bytes");
+            assert_eq!(recap.killer_name, NAME.as_bytes());
+            assert_eq!(recap.killer_character, CHARACTER.as_bytes());
+            assert!(recap.by_player);
+            recap
+        };
+        let hit = read(HIT);
+        assert_eq!(hit.guild_name, COMPANY.as_bytes());
+        assert_ne!(hit.guild_crest, GuildCrest::NONE);
+        assert_eq!((hit.killer_pvp_rank, hit.killing_effect), (200, 0));
+        assert_eq!(hit.weapon.item_crc, lowercase_crc32("2hMusketPVPReplicaT5"));
+        assert_eq!((hit.weapon.gear_score, hit.weapon.perks.len()), (800, 5));
+        let ground = read(GROUND);
+        assert!(ground.guild_name.is_empty());
+        assert_eq!(ground.guild_crest, GuildCrest::NONE);
+        assert_eq!(ground.killer_pvp_rank, 0);
+        let staff = lowercase_crc32("2hFireStaff_MarauderRank6_3");
+        assert_eq!(
+            (ground.weapon.item_crc, ground.weapon.gear_score),
+            (staff, 795)
+        );
+        assert_eq!(
+            ground.killing_effect,
+            lowercase_crc32("Status_FireStaff_MeteorShower_Damage")
+        );
     }
 
     #[test]
@@ -1261,10 +1291,10 @@ mod tests {
     #[test]
     fn a_count_over_the_reader_limit_is_refused() {
         let mut recap = DeathRecapMsg::of(TARGET);
-        recap.list_a = vec![0; 6];
+        recap.weapon.perks = vec![0; 6];
         assert!(recap.encode().is_err());
         let mut recap = DeathRecapMsg::of(TARGET);
-        recap.list_c = vec![0; 4];
+        recap.weapon.list_c = vec![0; 4];
         assert!(recap.encode().is_err());
     }
 

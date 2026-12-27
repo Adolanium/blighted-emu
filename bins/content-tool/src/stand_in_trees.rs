@@ -41,6 +41,10 @@ use crate::player_attacks::CAST_CLIP;
 use crate::unseen_moves::never_picked;
 use crate::wipes::{Wipes, windows_of};
 
+mod meal;
+
+use self::meal::{CALL_TASK, Meal, called_meatbag, vampire_meal};
+
 /// Janszoon's missing tree.
 pub const JANSZOON_TREE: &str =
     "sharedassets/ai/behaviortrees/damned/damned_firstmate_2h_anchor_basebehavior.behaviortree";
@@ -997,9 +1001,12 @@ fn attack_in_parts(
 fn stand_in_attack(
     decoder: &mut TreeDecoder,
     grid: &Grid,
-    task: NameId,
+    (task, meal): (NameId, Option<&Meal>),
     (run_nav, empty): (Option<NameId>, NameId),
 ) -> Result<(NodeId, u32), DecodeError> {
+    if let Some(meal) = meal.filter(|_| decoder.name(task) == CALL_TASK) {
+        return Ok((meal.call, meal.nodes.0));
+    }
     let tasks = attack_parts(decoder, grid, task);
     if tasks.len() > 1 {
         return attack_in_parts(decoder, &tasks, (DEFAULT_UTILITY, None), (run_nav, empty));
@@ -1224,7 +1231,7 @@ fn measured_attacks(
     decoder: &mut TreeDecoder,
     archetype: &Archetype,
     (grid, actions): (&Grid, &[CageAction]),
-    fight: &MeasuredFight,
+    (fight, meal): (&MeasuredFight, Option<&Meal>),
     (run_nav, empty): (Option<NameId>, NameId),
 ) -> Result<(NodeId, u32), DecodeError> {
     let mut picks = Vec::with_capacity(fight.attacks.len());
@@ -1236,12 +1243,15 @@ fn measured_attacks(
         let Some(tasks) = playable_tasks(decoder, archetype, (grid, actions), attack.tasks) else {
             continue;
         };
-        let (sequence, nodes) = attack_in_parts(
-            decoder,
-            &tasks,
-            (attack.weight, attack.stands_s),
-            (run_nav, empty),
-        )?;
+        let (sequence, nodes) = match meal.filter(|_| attack.tasks == [CALL_TASK]) {
+            Some(meal) => (meal.call, meal.nodes.0),
+            None => attack_in_parts(
+                decoder,
+                &tasks,
+                (attack.weight, attack.stands_s),
+                (run_nav, empty),
+            )?,
+        };
         expanded += 1 + nodes;
         let conditions = move_conditions(decoder, Some(attack.range_m), attack.phase);
         let gate_name = decoder.intern("AttackRange");
@@ -1356,6 +1366,11 @@ fn build_grid_tree(
         combat_children.push(node);
         expanded += 1;
     }
+    let meal = vampire_meal(decoder, archetype, (grid, actions), empty)?;
+    if let Some(meal) = &meal {
+        combat_children.push(meal.wait);
+        expanded += meal.nodes.1;
+    }
     if has_turn && let Some(turn_sub) = subtree_node(decoder, BASEAI_TURN)? {
         let turn_name = decoder.intern("LimitTurnFrequency");
         let turn_node = decoder.intern_node(Node {
@@ -1397,7 +1412,7 @@ fn build_grid_tree(
             decoder,
             archetype,
             (grid, actions),
-            fight,
+            (fight, meal.as_ref()),
             (chase_nav, empty),
         )?;
         combat_children.push(picker);
@@ -1409,7 +1424,8 @@ fn build_grid_tree(
     if has_ranged {
         let mut ranged_leaves = Vec::with_capacity(attacks.ranged_or_spell.len());
         for task_id in attacks.ranged_or_spell {
-            let (leaf, nodes) = stand_in_attack(decoder, grid, task_id, (chase_nav, empty))?;
+            let (leaf, nodes) =
+                stand_in_attack(decoder, grid, (task_id, meal.as_ref()), (chase_nav, empty))?;
             ranged_leaves.push(leaf);
             expanded += nodes;
         }
@@ -1483,7 +1499,8 @@ fn build_grid_tree(
     if has_melee {
         let mut melee_leaves = Vec::with_capacity(attacks.melee.len());
         for task_id in attacks.melee {
-            let (leaf, nodes) = stand_in_attack(decoder, grid, task_id, (chase_nav, empty))?;
+            let (leaf, nodes) =
+                stand_in_attack(decoder, grid, (task_id, meal.as_ref()), (chase_nav, empty))?;
             melee_leaves.push(leaf);
             expanded += nodes;
         }
@@ -1666,6 +1683,9 @@ fn build_grid_tree(
         standard_children.push(node);
         expanded += 1;
     }
+    let (answers, nodes) = called_meatbag(decoder, archetype, (grid, actions), (chase_nav, empty))?;
+    standard_children.extend(answers);
+    expanded += nodes;
     standard_children.push(has_target);
     standard_children.extend(fight_over);
     if mobile {
@@ -1934,7 +1954,7 @@ mod unit_tests {
     use super::*;
     use crate::measured_fights::{AttackTime, MeasuredAttack, RoundMove};
 
-    fn empty_archetype(
+    pub(super) fn empty_archetype(
         decoder: &mut TreeDecoder,
         slice: &str,
         tree_path: &str,
@@ -2017,7 +2037,7 @@ mod unit_tests {
         }
     }
 
-    fn make_action(
+    pub(super) fn make_action(
         decoder: &mut TreeDecoder,
         list: &str,
         name: &str,
@@ -2039,6 +2059,10 @@ mod unit_tests {
             deactivation: None,
             end_offset_s: None,
             own_move: false,
+            gives_way: false,
+            hit_move: false,
+            death: None,
+            orders: Vec::new(),
             effects: Vec::new(),
             regen_off: None,
             stamina_reset: None,
@@ -2442,14 +2466,26 @@ mod unit_tests {
             playable_tasks(&decoder, &archetype, grid, other.tasks),
             None
         );
-        let (_, nodes) = measured_attacks(&mut decoder, &archetype, grid, &FIGHT, (None, empty))
-            .expect("the picker");
+        let (_, nodes) = measured_attacks(
+            &mut decoder,
+            &archetype,
+            grid,
+            (&FIGHT, None),
+            (None, empty),
+        )
+        .expect("the picker");
         assert_eq!(
             nodes, 8,
             "pause, pick, range, order, three steps and the time of the middle"
         );
-        let (_, nodes) = measured_attacks(&mut decoder, &archetype, grid, &CHAINS, (None, empty))
-            .expect("the picker");
+        let (_, nodes) = measured_attacks(
+            &mut decoder,
+            &archetype,
+            grid,
+            (&CHAINS, None),
+            (None, empty),
+        )
+        .expect("the picker");
         assert_eq!(
             nodes,
             2 * 8 + 1,
@@ -2532,7 +2568,7 @@ mod unit_tests {
             &mut decoder,
             &archetype,
             (&grid, actions.as_slice()),
-            &FIGHT,
+            (&FIGHT, None),
             (None, empty),
         )
         .expect("the picker");

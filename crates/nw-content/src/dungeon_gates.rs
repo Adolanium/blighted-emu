@@ -126,6 +126,9 @@ pub struct Gate {
     pub position: [f32; 3],
     /// Its yaw, degrees counter-clockwise from the x axis.
     pub yaw_deg: f32,
+    /// the scale of its spawner's place, which the areas of its slice take; `None` for 1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
     /// The component of its position state.
     pub position_component: Option<u64>,
     /// Its timelines.
@@ -146,6 +149,9 @@ pub struct Gate {
     /// How the players destroy it; `None` for a gate that takes no hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks: Option<GateBreak>,
+    /// the triggers of its slice that start a timeline, which a fight sends by name
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<GateTrigger>,
     /// The variant its slice shows, for a gathering node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variation: Option<GateVariation>,
@@ -407,13 +413,22 @@ pub enum StopPlace {
     End,
 }
 
-/// A timeline that the start of a use starts.
+/// A timeline that the start of a use, a death or a trigger starts.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct UsePlay {
     /// The timeline's component.
     pub component: u64,
-    /// How long after the start of the use it starts, seconds.
+    /// How long after that it starts, seconds.
     pub delay_s: f32,
+}
+
+/// a trigger of a gate's slice (`TriggerEntityComponent`), and the timelines it starts
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateTrigger {
+    /// its name (`m_triggerName`)
+    pub name: String,
+    /// the timelines
+    pub plays: Vec<UsePlay>,
 }
 
 impl Gate {

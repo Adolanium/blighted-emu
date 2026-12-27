@@ -157,7 +157,9 @@ impl ObjectMind {
             paths: None,
         };
         let mut at = self.at;
-        Some(Sent::of(&mut mind.step(ai, &mut at, &around)))
+        let mut thought = mind.step(ai, &mut at, &around);
+        thought.calls.extend(mind.take_orders());
+        Some(Sent::of(&mut thought))
     }
 }
 
@@ -258,10 +260,33 @@ impl Mobs {
         object.map_or(&[][..], |object| object.marks.as_slice())
     }
 
-    /// Forgets the objects that no longer stand.
+    /// Forgets the objects that no longer stand. The mobs that such an object spawned go with it,
+    /// the living and the dead.
+    ///
+    /// Observed (recordings 941 and 995): 0.52 s and 0.55 s after the death of the corrupted naga
+    /// all that her vent manager had spawned went at once, two with health left and six bodies
+    /// before their time. The tree of the manager gives no order on to them.
     pub fn keep_objects(&mut self, stands: impl Fn(u64) -> bool) {
-        self.objects
-            .retain(|entity, _| *entity >= PLACED_MARK_ENTITY_BASE || stands(*entity));
+        let mut gone = Vec::new();
+        self.objects.retain(|entity, _| {
+            let stays = *entity >= PLACED_MARK_ENTITY_BASE || stands(*entity);
+            if !stays {
+                gone.push(*entity);
+            }
+            stays
+        });
+        if gone.is_empty() {
+            return;
+        }
+        let spawned: Vec<u32> = self
+            .summoned
+            .iter()
+            .filter(|(_, summoned)| gone.contains(&summoned.owner))
+            .map(|(index, _)| *index)
+            .collect();
+        for index in spawned {
+            self.unsummon(index);
+        }
     }
 
     /// The objects that the slice of mob `owner` spawned.
@@ -443,13 +468,13 @@ impl Mobs {
             .collect()
     }
 
-    /// The creatures and the objects that `owner` spawned get the order `order`, which a clip of
-    /// its move calls or its tree gives.
+    /// The creatures and the objects that `owner` spawned get the order `order`, which its move, a
+    /// clip of its move or its tree gives.
     ///
     /// Observed: `FireOrder` stands 1.03 s into Isabella's `Attack_Call_Volley`, its CRC32 is the
     /// order that the tree of her cannons waits for, and retail (recording 857) showed their
     /// shots 1.08 s after the start of her move.
-    fn call(&mut self, owner: u64, order: u32) {
+    pub(super) fn call(&mut self, owner: u64, order: u32) {
         let summoned = self
             .summoned
             .iter()
@@ -486,11 +511,12 @@ mod tests {
     use std::sync::Arc;
 
     use nw_ai::build::Build;
-    use nw_ai::data::{AiData, Creature, OwnLauncher};
+    use nw_ai::data::{AiData, CageAction, CageCondition, Creature, FragmentLength, OwnLauncher};
     use nw_ai::keys::EngineKey;
     use nw_ai::node::{AssetRef, Gates, NodeId, NodeKind, ProjectileParams};
     use nw_ai::value::{CompareOp, Condition, ConditionGroup, Param, Value};
     use nw_content::tree_things::TREE_THINGS;
+    use nw_formats::mannequin::DeathActivity;
     use nw_formats::objectstream::lowercase_crc32;
 
     use super::super::mob_entity;
@@ -677,6 +703,76 @@ mod tests {
         assert_eq!(mobs.asset(minion), Some(MINION));
         assert_eq!(mobs.places(minion).map(|(_, spawn)| spawn), Some(PLACE));
         assert_eq!(mobs.living_minions().get(&MANAGER), Some(&1));
+
+        mobs.keep_objects(|entity| entity == MANAGER);
+        assert!(mobs.live_entities().contains(&minion), "its manager stands");
+        mobs.keep_objects(|_| false);
+        assert!(!mobs.live_entities().contains(&minion), "gone with it");
+        assert!(mobs.take_left().contains(&minion));
+    }
+
+    /// the death move of a caller orders `Despawn`, and the tree of what it called plays
+    /// `Minion_Despawn`, whose `Death` kills it. Retail: in 102 of 134 plays the caller had died,
+    /// lost its target or reset in the 3 s before, 186 of 199 plays ended with a dead mob
+    #[test]
+    fn a_despawn_order_of_the_caller_kills_the_mob_it_called() {
+        const DESPAWN: u32 = 3_967_816_091;
+        const DESPAWN_TASK: &str = "Minion_Despawn_CAGE_Task";
+        const DEATH_MOVE: &str = "Death";
+        const DESPAWN_S: f32 = 1.0;
+        const MINION: [u8; ASSET_ID_LEN] = [6; ASSET_ID_LEN];
+        let death = DeathActivity {
+            after_s: Some(0.0),
+            clears_credit: true,
+        };
+        let mut build = Build::default();
+        let length = FragmentLength::Seconds(DESPAWN_S);
+        let despawn = build.cage(DESPAWN_TASK, length, Vec::new());
+        let complete = build.node(NodeKind::CompleteOrder);
+        let despawn = build.sequence(&[despawn, complete]);
+        let despawn = on_order(&mut build, DESPAWN, despawn);
+        let idle = build.idle("Idle");
+        let root = build.selector(&[despawn, idle]);
+        let mut data = cannon_of(build, root);
+        let task = data.name_id(DESPAWN_TASK).expect("the task");
+        let action = data.grids[0].action(task).expect("its action") as usize;
+        let dies = CageAction {
+            action: data.intern(DEATH_MOVE),
+            orders: vec![(CageCondition::True, DESPAWN)],
+            ..data.cage_actions[action].clone()
+        };
+        let index = u32::try_from(data.cage_actions.len()).expect("action index");
+        data.grids[0].actions.push((dies.action, index));
+        data.grids[0].aliases = vec![(dies.action, dies.action)];
+        data.cage_actions.push(dies);
+        data.cage_actions[action].death = Some(death);
+        data.creatures.push(Creature {
+            asset: MINION,
+            archetype: 0,
+        });
+        let minions = SliceVitals::of([(lowercase_crc32(TEST_MOB), MINION, true)], HashMap::new());
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let mut mobs = mobs_of(ai.with_slice_vitals(minions), 0.0);
+        let caller = mob_entity(0);
+        let summon = Summon {
+            asset: MINION,
+            count: 1,
+            at: None,
+        };
+        mobs.summon(caller, summon, 0);
+        let called = mobs.live_entities().into_iter();
+        let called: Vec<u64> = called.filter(|mob| *mob != caller).collect();
+        let [called] = called[..] else {
+            panic!("one mob: {called:?}");
+        };
+        shots(&mut mobs, 0);
+        assert_eq!(mobs.take_own_deaths(), [], "no order yet");
+        mobs.call(called, DESPAWN);
+        shots(&mut mobs, 1_000);
+        assert_eq!(mobs.take_own_deaths(), [], "the order of another");
+        mobs.died(caller, 2_000);
+        shots(&mut mobs, 2_000);
+        assert_eq!(mobs.take_own_deaths(), [(called, death)]);
     }
 
     /// the marks of the vent manager of Tempest's Heart from its place (`m_minionSpawnerEntity`),

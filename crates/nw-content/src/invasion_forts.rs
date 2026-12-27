@@ -349,6 +349,15 @@ impl InvasionForts {
         self.table.groups.get(index)
     }
 
+    /// the pak paths of the slices that bring the mobs of a wave: a machine's group is the machine
+    /// itself, whose mob comes at its place
+    pub fn spawner_slices(&self) -> impl Iterator<Item = &str> {
+        let groups = self.table.groups.iter();
+        groups
+            .filter(|group| group.radius_m > 0.0)
+            .map(|group| group.slice.as_str())
+    }
+
     /// The vitals ids of every mob a wave may bring, each once.
     pub fn mob_vitals(&self) -> Vec<u32> {
         let mut vitals: Vec<u32> = self
@@ -468,6 +477,19 @@ mod tests {
         assert_eq!(forts.territories().collect::<Vec<_>>(), [16]);
         assert!(forts.fort(5).is_none());
         assert_eq!(forts.mob_vitals(), [3, 9]);
+    }
+
+    #[test]
+    fn a_machine_is_no_slice_that_brings_mobs() {
+        const RAIDERS: &str = "slices/spawners/invasion_ai_elitewave_raider.dynamicslice";
+        let mut table = table();
+        table.groups.push(WaveGroup {
+            slice: RAIDERS.to_owned(),
+            radius_m: 8.0,
+            ..WaveGroup::default()
+        });
+        let forts = parsed(&table).expect("table");
+        assert_eq!(forts.spawner_slices().collect::<Vec<_>>(), [RAIDERS]);
     }
 
     #[test]

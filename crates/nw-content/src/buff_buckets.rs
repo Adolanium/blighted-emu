@@ -33,8 +33,6 @@ const MAX_BUCKET_DEPTH: usize = 8;
 const LIST_SEPARATOR: char = ',';
 /// The potency of an entry without one, and of a spawn's buckets.
 pub(crate) const DEFAULT_POTENCY: f64 = 1.0;
-/// A maximum health that no buff changes.
-const UNCHANGED: f64 = 1.0;
 
 /// A status effect a bucket puts on a mob or a player.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,15 +50,6 @@ pub struct SpawnerBuckets {
     pub ids: Vec<String>,
     /// `m_overrideDefaultBuckets`: the buckets of the vitals row do not count.
     pub replaces_own: bool,
-}
-
-/// What the buckets of a spawn give its mob.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SpawnBuffs {
-    /// Its status effects.
-    pub effects: Vec<AppliedEffect>,
-    /// Its maximum health times this (the effects' `MaxHealthMod`).
-    pub health_factor: f64,
 }
 
 /// What an entry of a bucket names.
@@ -97,8 +86,6 @@ pub struct BuffBuckets {
     buckets: HashMap<String, Bucket>,
     /// The `StatusID` of each status effect, by its lowercase text.
     effects: HashMap<String, String>,
-    /// The `MaxHealthMod` of each status effect that has one, by lowercase id.
-    health_mods: HashMap<String, f64>,
     /// The bucket ids of each vitals row that has some, by vitals id.
     own: HashMap<u32, Vec<String>>,
 }
@@ -195,12 +182,6 @@ impl BuffBuckets {
             .flat_map(|table| &table.rows)
             .map(|row| (row.buff_bucket_id.to_lowercase(), row))
             .collect();
-        let status_rows = || {
-            tables
-                .status_effect_data
-                .iter()
-                .flat_map(|table| &table.rows)
-        };
         Self {
             buckets: rows
                 .iter()
@@ -210,11 +191,11 @@ impl BuffBuckets {
                     (id.clone(), bucket(row, probs))
                 })
                 .collect(),
-            effects: status_rows()
+            effects: tables
+                .status_effect_data
+                .iter()
+                .flat_map(|table| &table.rows)
                 .map(|row| (row.status_id.to_lowercase(), row.status_id.clone()))
-                .collect(),
-            health_mods: status_rows()
-                .filter_map(|row| Some((row.status_id.to_lowercase(), row.max_health_mod?)))
                 .collect(),
             own: own_buckets(tables),
         }
@@ -272,31 +253,23 @@ impl BuffBuckets {
         }
     }
 
-    /// The buffs of a new mob of vitals id `vitals_id` whose spawner gives `spawner`; `below`
-    /// rolls. `None` for a mob without a bucket.
+    /// The status effects of a new mob of vitals id `vitals_id` whose spawner gives `spawner`;
+    /// `below` rolls. None for a mob without a bucket.
     pub fn of_spawn(
         &self,
         vitals_id: u32,
         spawner: Option<&SpawnerBuckets>,
         below: &mut impl FnMut(u32) -> u32,
-    ) -> Option<SpawnBuffs> {
+    ) -> Vec<AppliedEffect> {
         let own = self
             .own
             .get(&vitals_id)
             .filter(|_| spawner.is_none_or(|spawner| !spawner.replaces_own));
-        let effects: Vec<AppliedEffect> = own
-            .into_iter()
+        own.into_iter()
             .flatten()
             .chain(spawner.into_iter().flat_map(|spawner| &spawner.ids))
             .flat_map(|id| self.resolve(id, DEFAULT_POTENCY, below))
-            .collect();
-        (!effects.is_empty()).then(|| SpawnBuffs {
-            health_factor: effects.iter().fold(UNCHANGED, |factor, effect| {
-                let health = self.health_mods.get(&effect.status_id.to_lowercase());
-                factor + health.copied().unwrap_or_default() * effect.potency
-            }),
-            effects,
-        })
+            .collect()
     }
 }
 
@@ -353,8 +326,7 @@ mod tests {
     }
 
     fn effect(id: &str) -> serde_json::Value {
-        let max_health = (id == HEALTH).then_some(0.25);
-        serde_json::json!({ "status_id": id, "max_health_mod": max_health })
+        serde_json::json!({ "status_id": id })
     }
 
     fn buckets() -> BuffBuckets {
@@ -393,28 +365,21 @@ mod tests {
         BuffBuckets::from_tables(&tables)
     }
 
-    /// The effects of the mob at 60 whose rolls are `rolls`, and its health factor.
-    fn rolled(spawner: Option<&SpawnerBuckets>, rolls: &[u32]) -> Option<(Vec<String>, f64)> {
+    /// The effects of the mob at 60 whose rolls are `rolls`.
+    fn rolled(spawner: Option<&SpawnerBuckets>, rolls: &[u32]) -> Vec<String> {
         let mut rolls = rolls.iter().copied();
-        let buffs = buckets().of_spawn(lowercase_crc32(ELITE_AT_60), spawner, &mut |below| {
+        let effects = buckets().of_spawn(lowercase_crc32(ELITE_AT_60), spawner, &mut |below| {
             let roll = rolls.next().expect("a roll");
             assert!(roll < below);
             roll
-        })?;
-        let ids = buffs.effects.into_iter().map(|effect| effect.status_id);
-        Some((ids.collect(), buffs.health_factor))
+        });
+        effects.into_iter().map(|effect| effect.status_id).collect()
     }
 
     #[test]
     fn a_level_row_rolls_the_buckets_of_its_base_row() {
-        assert_eq!(
-            rolled(None, &[19, 0]),
-            Some((vec![HEALTH.to_owned()], 1.25))
-        );
-        assert_eq!(
-            rolled(None, &[20, 90]),
-            Some((vec![ARMOR.to_owned(), POOL.to_owned()], 1.0))
-        );
+        assert_eq!(rolled(None, &[19, 0]), [HEALTH]);
+        assert_eq!(rolled(None, &[20, 90]), [ARMOR, POOL]);
     }
 
     #[test]
@@ -423,13 +388,13 @@ mod tests {
             ids: vec!["Pool".to_owned()],
             replaces_own: false,
         };
-        let (added, _) = rolled(Some(&spawner), &[0, 89, 100]).expect("buffs");
-        assert_eq!(added, [HEALTH, POOL]);
+        assert_eq!(rolled(Some(&spawner), &[0, 89, 100]), [HEALTH, POOL]);
         spawner.replaces_own = true;
-        assert_eq!(rolled(Some(&spawner), &[89]), None);
-        assert_eq!(
-            buckets().of_spawn(lowercase_crc32("Boar"), None, &mut |_| unreachable!()),
-            None
+        assert!(rolled(Some(&spawner), &[89]).is_empty());
+        assert!(
+            buckets()
+                .of_spawn(lowercase_crc32("Boar"), None, &mut |_| unreachable!())
+                .is_empty()
         );
     }
 }

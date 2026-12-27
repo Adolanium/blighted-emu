@@ -32,7 +32,7 @@ use nw_messages::projectile_state::ProjectileState;
 use nw_sim_core::Position;
 use nw_world::collision::Geometry;
 use nw_world::dungeon_scripts::Detector;
-use nw_world::effect_areas::{AreaRules, EffectArea};
+use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
 
 use super::arc_shot::{ArcFlight, ArcHit, FlyingShot, Shooter};
 use super::hit_shape::{PLAYER_CAPSULE, SweptShape, body_frame};
@@ -228,6 +228,9 @@ impl SimWorld {
                 initial_delay_ms: field.initial_delay_ms,
                 reapply_ms: field.reapply_ms,
             },
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
         }
     }
 
@@ -387,7 +390,11 @@ impl SimWorld {
             data.name(shot.launcher.shot.table).to_owned(),
             data.name(shot.launcher.shot.row).to_owned(),
         );
-        self.mob_area_hit(shot.mob, (player, at), (&table, &row), now_ms)
+        let blow = RowHit {
+            spares_downed: shot.launcher.shot.spares_downed,
+            ..RowHit::of(&table, &row)
+        };
+        self.mob_row_hit(shot.mob, (player, at), blow, now_ms)
     }
 
     /// The damage volume `hit` around `at` hurts the players and, by its filter, the structures
@@ -406,6 +413,7 @@ impl SimWorld {
         );
         let blow = RowHit {
             base_damage: hit.base_damage,
+            spares_downed: hit.spares_downed,
             ..RowHit::of(&table, &row)
         };
         if hit.structures {
@@ -536,6 +544,7 @@ mod tests {
                 table,
                 row,
                 row_index: 17,
+                spares_downed: false,
                 impact: (!hits.is_empty()).then(|| LauncherImpact {
                     asset: [2; 16],
                     ownership_component: Some(1),
@@ -566,6 +575,7 @@ mod tests {
             from_s: 0.0,
             until_s: 4.0,
             structures: true,
+            spares_downed: false,
         }
     }
 
