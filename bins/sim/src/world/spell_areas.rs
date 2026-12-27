@@ -2507,6 +2507,7 @@ pub(super) mod tests {
             },
             targets,
             plays: Some(plays),
+            boxed: false,
         };
         let areas = &mut content.effect_areas.spells;
         areas.insert(spell.to_lowercase(), vec![ground]);

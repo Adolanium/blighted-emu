@@ -65,7 +65,7 @@ use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_
 use nw_formats::rigid::{Rigid, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::collision::{Geometry, invert, transform_point};
+use crate::collision::{Affine, Geometry, compose, invert, transform_point};
 use crate::collision_index::{Bounds, shape_bounds};
 use crate::dungeon_scripts::Detector;
 use crate::level_script::{AREA_STATUS_EFFECT_TYPE, FIELD_DEPTH, SHAPE_HEIGHT_NAME, find};
@@ -190,6 +190,10 @@ pub struct EffectArea {
     /// Its volume: in the world for a level area, in the slice's own space for a spell's, and in
     /// the space of its entity for one that goes a way ([`AreaPlay::path`]).
     pub volume: Detector,
+    /// The box around its volume along the world's axes counts, not the volume itself: a slice
+    /// that stands turned has another box, so it is made where the area stands.
+    #[serde(default)]
+    pub boxed: bool,
     /// When it gives them.
     pub rules: AreaRules,
     /// Whom it takes.
@@ -201,9 +205,13 @@ pub struct EffectArea {
 }
 
 impl EffectArea {
-    /// Whether point `point` (in the volume's space) is inside it: a closed mesh (a polygon
-    /// prism, [`prism_mesh`]) by [`mesh_contains`], any other shape as a detector.
+    /// Whether point `point` (in the volume's space, which is the world's for a boxed one) is
+    /// inside it: a boxed one by its box, a closed mesh (a polygon prism, [`prism_mesh`]) by
+    /// [`mesh_contains`], any other shape as a detector.
     pub fn contains(&self, point: [f32; 3]) -> bool {
+        if self.boxed {
+            return self.bounds().holds(point);
+        }
         match &self.volume.shape {
             Geometry::Mesh { points, triangles } => {
                 invert(&self.volume.place).is_some_and(|inverse| {
@@ -222,13 +230,19 @@ impl EffectArea {
         shape_bounds(&self.volume.shape, &self.volume.place)
     }
 
+    /// The box around its volume placed by `place` (the world from the volume's space).
+    #[must_use]
+    pub fn bounds_at(&self, place: &Affine) -> Bounds {
+        shape_bounds(&self.volume.shape, &compose(place, &self.volume.place))
+    }
+
     /// The area placed by `place` (the world from the area's slice space).
     #[must_use]
-    pub fn placed(&self, place: &crate::collision::Affine) -> Self {
+    pub fn placed(&self, place: &Affine) -> Self {
         Self {
             volume: Detector {
                 shape: self.volume.shape.clone(),
-                place: crate::collision::compose(place, &self.volume.place),
+                place: compose(place, &self.volume.place),
             },
             ..self.clone()
         }
@@ -733,6 +747,7 @@ mod tests {
             },
             targets: AreaTargets::All,
             plays: None,
+            boxed: false,
         };
         let areas = EffectAreas {
             source: String::new(),
@@ -788,6 +803,7 @@ mod tests {
             rules: AreaRules::default(),
             targets: AreaTargets::All,
             plays: None,
+            boxed: false,
         };
         assert_eq!(area.centre(), [10.0, 20.0, 30.0]);
         let old: EffectAreas =
@@ -826,6 +842,7 @@ mod tests {
             rules: AreaRules::default(),
             targets: AreaTargets::All,
             plays: None,
+            boxed: false,
         };
         assert!(area.contains([2.0, 8.0, 1.0]), "in the upright arm");
         assert!(area.contains([8.0, 2.0, 12.0]), "in the flat arm");
@@ -864,6 +881,7 @@ mod tests {
             rules: AreaRules::default(),
             targets: AreaTargets::All,
             plays: None,
+            boxed: false,
         };
         let bounds = area.bounds();
         for inside in [
@@ -886,6 +904,37 @@ mod tests {
         });
         assert!(moved.bounds().holds([2.0, 8.0, LIFT_M + 1.0]));
         assert!(!moved.bounds().holds([2.0, 8.0, 1.0]));
+    }
+
+    /// a boxed area of a slice that stands turned: the box around it where it stands
+    #[test]
+    fn a_boxed_area_has_its_box_where_it_stands() {
+        const RADIUS_M: f32 = 5.0;
+        const HALF_TURN: f32 = std::f32::consts::FRAC_PI_8;
+        let area = |boxed: bool| EffectArea {
+            effects: vec!["ApplyCurseL1".to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Cylinder {
+                    from: [0.0, 0.0, -1.0],
+                    to: [0.0, 0.0, 1.0],
+                    radius: RADIUS_M,
+                },
+                place: IDENTITY_AFFINE,
+            },
+            rules: AreaRules::default(),
+            targets: AreaTargets::All,
+            plays: None,
+            boxed,
+        };
+        let turned =
+            crate::collision::place_of([0.0, 0.0, HALF_TURN.sin(), HALF_TURN.cos()], 1.0, [0.0; 3]);
+        let corner = [RADIUS_M - 0.1, RADIUS_M - 0.1, 0.0];
+        assert!(area(true).contains(corner) && !area(false).contains(corner));
+        let past = [RADIUS_M + 1.0, 0.0, 0.0];
+        assert!(!area(true).contains(past) && area(true).placed(&turned).contains(past));
+        assert!(area(true).bounds_at(&turned).holds(past));
+        assert!(!area(false).placed(&turned).contains(past));
     }
 
     #[test]

@@ -2497,6 +2497,7 @@ pub(in crate::world) mod tests {
             },
             targets: AreaTargets::All,
             plays: None,
+            boxed: false,
         };
         let mut content = content();
         content.effect_areas.slices = content

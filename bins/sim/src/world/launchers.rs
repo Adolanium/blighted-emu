@@ -230,6 +230,7 @@ impl SimWorld {
             },
             targets: AreaTargets::All,
             plays: None,
+            boxed: false,
         }
     }
 

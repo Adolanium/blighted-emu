@@ -1348,21 +1348,40 @@ pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
     }
 }
 
-/// The volume of the area `entity` of `script`, whose entities stand where `place_of` says: the
-/// engine shape of the entity that its detection volume names, else its own detection shape, else
-/// its own engine shape (a polygon prism too).
-///
-/// Observed (client `FUN_141733fb0`): a detection volume that names a shape entity drops its own
-/// query shape; `FUN_141711a80` then asks that entity for its shape. The saved query shape is only
-/// the box around it, sometimes an old one. Observed (retail, the players in and near the areas of
-/// the open world, at places that only one reading holds): with `m_enableLyShapeDetection` the
-/// shape itself counts (505 held in it, 2,235 not held in its box alone), without it the box
-/// around the shape along the world's axes (113 held there, 10 not).
+/// The volume of the area `entity` of `script`, whose entities stand where `place_of` says: its
+/// shape ([`shape_of_area`]), or the box around it when that is what counts.
 pub(crate) fn area_volume(
     script: &SliceScript,
     entity: &ScriptEntity,
     place_of: impl Fn(u64) -> Affine,
 ) -> Option<Detector> {
+    let (shape, boxed) = shape_of_area(script, entity, place_of)?;
+    Some(if boxed { box_around(&shape) } else { shape })
+}
+
+/// The shape of the area `entity` of `script`, whose entities stand where `place_of` says, and
+/// whether the box around it along the world's axes counts in its place: the engine shape of the
+/// entity that its detection volume names, else its own detection shape, else its own engine
+/// shape (a polygon prism too).
+///
+/// Observed (client `FUN_141733fb0`): a detection volume that names a shape entity drops its own
+/// query shape; `FUN_141711a80` then asks that entity for its shape. The saved query shape is only
+/// the box around it, sometimes an old one. Observed (client `FUN_14177e700`): the debug view
+/// draws each detection volume with its box along the world's axes.
+///
+/// Observed (retail, the players in and near the standing areas of all levels): with
+/// `m_enableLyShapeDetection` the shape itself counts (in its box alone 1 of 196 balls and 180 of
+/// 2,144 prisms held). Without it a ball stays a ball (30 of 1,422 held in the box alone); a
+/// turned box, cylinder or capsule counts as the box around its turned local box, a named shape
+/// (218 of 228 held) and an own one (27 of 28) alike. Observed (retail, the entry times that
+/// the server sends of the tutorial's volumes, 5 recordings): the arena's wall, 1 m thin and
+/// turned by 16 degrees, took the player 3.1 to 4.3 m before its middle, its box 3.8 m; the
+/// balls of 10 m took the player 9.3 to 10.4 m from theirs.
+pub(crate) fn shape_of_area(
+    script: &SliceScript,
+    entity: &ScriptEntity,
+    place_of: impl Fn(u64) -> Affine,
+) -> Option<(Detector, bool)> {
     let engine_shape = |of: &ScriptEntity| {
         let prism = of.prism.as_ref();
         let shape = of
@@ -1374,20 +1393,17 @@ pub(crate) fn area_volume(
             place: place_of(of.id),
         })
     };
-    let taken = entity
+    let named = entity
         .detection_shape_entity
         .and_then(|id| script.entity(id))
         .and_then(engine_shape);
-    if let Some(taken) = taken {
-        return Some(if entity.detects_exact_shape {
-            taken
-        } else {
-            box_around(&taken)
-        });
-    }
-    let own = entity.detection_shape.as_ref();
-    own.and_then(|(shape, offset)| detector_volume(shape, *offset, &place_of(entity.id)))
-        .or_else(|| engine_shape(entity))
+    let own = || {
+        let own = entity.detection_shape.as_ref();
+        own.and_then(|(shape, offset)| detector_volume(shape, *offset, &place_of(entity.id)))
+    };
+    let shape = named.or_else(own).or_else(|| engine_shape(entity))?;
+    let ball = matches!(shape.shape, Geometry::Sphere { .. });
+    Some((shape, !entity.detects_exact_shape && !ball))
 }
 
 /// The box around `volume` along the axes of its space.
@@ -3329,28 +3345,27 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_that_names_a_shape_entity_takes_that_shape_or_the_box_around_it() {
+    fn an_area_takes_the_shape_it_names_and_only_a_ball_or_an_exact_one_has_no_box() {
         const PIT: u64 = 1;
         const SHAPE: u64 = 2;
         const RADIUS_M: f32 = 4.0;
-        const OWN_RADIUS_M: f32 = 1.0;
+        const HALF_M: f32 = 1.0;
         const AT: [f32; 3] = [100.0, 200.0, 50.0];
-        let own_shape = named(
-            "element",
-            vec![value("m_radius", &OWN_RADIUS_M.to_be_bytes())],
-        );
-        let script = |shape_entity: Option<u64>, detects_exact_shape: bool| SliceScript {
+        // half of a turn of 45 degrees about the up axis
+        const HALF_TURN: f32 = std::f32::consts::FRAC_PI_8;
+        let own_shape = named("element", vec![value("m_radius", &HALF_M.to_be_bytes())]);
+        let script = |shape: Geometry, shape_entity: Option<u64>, exact: bool| SliceScript {
             entities: vec![
                 ScriptEntity {
                     id: PIT,
                     detection_shape: Some((own_shape.clone(), [0.0; 3])),
                     detection_shape_entity: shape_entity,
-                    detects_exact_shape,
+                    detects_exact_shape: exact,
                     ..ScriptEntity::default()
                 },
                 ScriptEntity {
                     id: SHAPE,
-                    shape: Some(Geometry::Sphere { radius: RADIUS_M }),
+                    shape: Some(shape),
                     ..ScriptEntity::default()
                 },
             ],
@@ -3358,20 +3373,30 @@ mod tests {
         let volume = |script: &SliceScript| {
             let place_of = |id: u64| {
                 let at = if id == SHAPE { AT } else { [0.0; 3] };
-                nw_world::collision::place_of([0.0, 0.0, 0.0, 1.0], 1.0, at)
+                let turn = [0.0, 0.0, HALF_TURN.sin(), HALF_TURN.cos()];
+                nw_world::collision::place_of(turn, 1.0, at)
             };
             area_volume(script, &script.entities[0], place_of).expect("a volume")
         };
         let holds =
             |volume: &Detector, side: f32| volume.contains([AT[0] + side, AT[1] + side, AT[2]]);
-        // in the box, not in the ball
-        let corner_m = RADIUS_M - 0.5;
-        let exact = volume(&script(Some(SHAPE), true));
-        assert_eq!(exact.shape, Geometry::Sphere { radius: RADIUS_M });
-        assert!(holds(&exact, 1.0) && !holds(&exact, corner_m));
-        let boxed = volume(&script(Some(SHAPE), false));
-        assert!(holds(&boxed, corner_m) && !holds(&boxed, RADIUS_M + 0.5));
-        let own = volume(&script(None, true));
+        let ball = Geometry::Sphere { radius: RADIUS_M };
+        for exact in [true, false] {
+            let volume = volume(&script(ball.clone(), Some(SHAPE), exact));
+            assert_eq!(volume.shape, ball, "a ball stays a ball");
+        }
+        // a pole along the x axis, turned by 45 degrees
+        let pole = Geometry::Box {
+            half_extents: [RADIUS_M, HALF_M, HALF_M],
+        };
+        let half_box_m = (RADIUS_M + HALF_M) * std::f32::consts::FRAC_1_SQRT_2;
+        let exact = volume(&script(pole.clone(), Some(SHAPE), true));
+        assert_eq!(exact.shape, pole);
+        assert!(holds(&exact, 2.0) && !exact.contains([AT[0] + 2.0, AT[1] - 2.0, AT[2]]));
+        let boxed = volume(&script(pole, Some(SHAPE), false));
+        assert!(boxed.contains([AT[0] + 2.0, AT[1] - 2.0, AT[2]]));
+        assert!(holds(&boxed, half_box_m - 0.1) && !holds(&boxed, half_box_m + 0.1));
+        let own = volume(&script(ball, None, true));
         assert!(own.contains([0.5, 0.0, 0.0]) && !holds(&own, 0.0));
     }
 

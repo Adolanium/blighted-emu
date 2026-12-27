@@ -51,7 +51,7 @@ use bevy_ecs::entity::Entity;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_formats::rigid::Rigid;
 use nw_sim_core::Position;
-use nw_world::collision::Affine;
+use nw_world::collision::{Affine, place_of};
 use nw_world::collision_index::{Bounds, BoxGrid};
 use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
 
@@ -365,11 +365,15 @@ impl SimWorld {
                     Some(plays) => plays.place_at(since_ms).map(|way| frame.then_local(&way)),
                     None => Some(frame),
                 };
-                let present: Vec<Entity> = if let Some(into) = place.map(|place| place.inverse()) {
-                    let bounds = area.bounds();
+                let present: Vec<Entity> = if let Some(place) = place {
+                    let bounds = area.bounds_at(&place_of(place.rotation, 1.0, place.translation));
+                    let into = place.inverse();
+                    let within = |at: [f32; 3]| {
+                        bounds.holds(at) && (area.boxed || area.contains(into.apply(at)))
+                    };
                     players
                         .iter()
-                        .filter(|(_, at)| holds(area, &bounds, into.apply([at.x, at.y, at.z])))
+                        .filter(|(_, at)| within([at.x, at.y, at.z]))
                         .map(|(entity, _)| *entity)
                         .filter(|entity| self.spell_area_takes(player, area.targets, *entity))
                         .collect()
@@ -710,6 +714,7 @@ mod tests {
                     rules: CORRUPTION,
                     targets: AreaTargets::All,
                     plays: None,
+                    boxed: false,
                 }],
             }],
         );
@@ -805,6 +810,7 @@ mod tests {
                     rules: CORRUPTION,
                     targets: AreaTargets::All,
                     plays: None,
+                    boxed: false,
                 }],
             );
         assert_eq!(
@@ -882,6 +888,7 @@ mod tests {
                 rules: CORRUPTION,
                 targets: AreaTargets::All,
                 plays: None,
+                boxed: false,
             }],
         );
         join(&mut world, PLAYER, 0.0);
@@ -1028,6 +1035,7 @@ mod tests {
                 rules,
                 targets: AreaTargets::All,
                 plays: None,
+                boxed: false,
             }
         };
         let make = || {

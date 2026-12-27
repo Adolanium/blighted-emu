@@ -13274,6 +13274,7 @@ pub(crate) mod tests {
                     },
                     targets: AreaTargets::All,
                     plays: None,
+                    boxed: false,
                 }],
             );
             join(&mut world, 1, PLAYER_X);

@@ -1808,6 +1808,7 @@ pub(super) mod tests {
             },
             targets: AreaTargets::All,
             plays: None,
+            boxed: false,
         };
         std::sync::Arc::make_mut(&mut world.content)
             .effect_areas

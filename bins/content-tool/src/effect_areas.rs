@@ -15,7 +15,7 @@
 //!   the spell itself, which gives it to those it hits.
 //!
 //! What stays out is counted with its reason ([`LeftOut`]). An area keeps its rules, whom it
-//! takes, and the volume of its detection entity ([`area_volume`]) in the world. For each
+//! takes, and the volume of its detection entity ([`shape_of_area`]) in the world. For each
 //! `SpellData` row with a `SpellPrefabPath`, the areas of its slice are kept in the slice's own
 //! space (the Fulgoris gas and spew pools), with their way when a timeline moves them. An area
 //! whose detection entity has no readable shape, or is not in the slice, is counted, not kept.
@@ -52,7 +52,7 @@ use crate::collision::{
     COLLISION_FILTERS_ENTRY, CollisionError, CollisionFilters, PLAYER_FILTER, PakIndex,
     level_slice_places,
 };
-use crate::dungeon_scripts::{affine_of, area_volume};
+use crate::dungeon_scripts::{affine_of, shape_of_area};
 use crate::spell_slices::prefab_slice;
 use crate::spell_volumes::{TimelineAssets, area_plays, rigid_of, timeline_paths};
 use crate::world::{WorldBuildError, stream_of};
@@ -273,15 +273,16 @@ fn areas_of(
             let back = rigid_of(&stands(entity.id)).inverse();
             place_of(back.rotation, 1.0, back.translation)
         });
-        let volume = area_volume(script, entity, |id| match &own_space {
+        let volume = shape_of_area(script, entity, |id| match &own_space {
             Some(own_space) => compose(own_space, &stands(id)),
             None => stands(id),
         });
         match volume {
-            Some(volume) => placed.push(EffectArea {
+            Some((volume, boxed)) => placed.push(EffectArea {
                 effects,
                 removes,
                 volume,
+                boxed,
                 rules: area.rules,
                 targets: area.targets,
                 plays: Some(play).filter(|play| *play != AreaPlay::default()),
