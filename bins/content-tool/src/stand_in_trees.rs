@@ -493,8 +493,9 @@ const BASEAI_LIST_MARKER: &str = "baseai_";
 /// Cleric that picked `InqCleric_Ignite_Loop_CAGE_Task` first stood in it for good).
 ///
 /// The last five are orders of an encounter, or the kill at the end of a longer move (Typhon's
-/// hungry howl, factor 99.99). Observed: in 175 recorded fights of 16 of the kinds
-/// that have them, one creature played one (`Attack_RelicRecall_Fail_NoVoice`, once).
+/// hungry howl, factor 99.99). Observed in the whole recordings: they come at a time of their own,
+/// never as a pick. `Lost_Thorpe` recalls his relic each 38 to 67 s (43 plays, middle 47 s), the
+/// howl ends five times, a victory follows the death of the target.
 /// `Attack_Sacrifice_Wipe` and `Victory_Wipe` have the factor 999 against every player near,
 /// `Spell_Consume` hits the caster's own side.
 const NON_ATTACK_TASK_MARKERS: [&str; 29] = [
