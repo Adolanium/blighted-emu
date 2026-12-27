@@ -7506,6 +7506,44 @@ pub(super) mod tests {
         }
     }
 
+    /// retail 3601: 75 poisons went on after their mob died or left, with the same armor share
+    #[test]
+    fn a_tick_lands_the_same_after_its_mob_left() {
+        const RAW: f64 = 100.0;
+        let (mut world, entity) = armored_fight();
+        let giver = world
+            .mobs
+            .spawn_gm(test_spawn(MOB_X), None, None)
+            .expect("a GM mob");
+        let tick = VitalsTick {
+            source: giver,
+            ..fire_tick(RAW, Some(DamageCategory::Elemental))
+        };
+        let here = tick_lands(&mut world, entity, tick);
+        assert!(here.1 < 1.0, "armor counts: {here:?}");
+        assert!(world.mobs.remove_gm(giver));
+        assert_eq!(tick_lands(&mut world, entity, tick), here);
+    }
+
+    /// the tick that takes the last health loses its armor share too
+    #[test]
+    fn armor_counts_on_the_tick_that_kills() {
+        const RAW: f64 = 100.0;
+        let tick = fire_tick(RAW, Some(DamageCategory::Elemental));
+        let (mut world, entity) = armored_fight();
+        let (through, share) = tick_lands(&mut world, entity, tick);
+        assert!(f64::from(through) < RAW);
+        for (spare, stands) in [(1, true), (0, false)] {
+            let (mut world, entity) = armored_fight();
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            let health = vitals.health.current();
+            vitals.health.take(health - through - spare);
+            assert_eq!(tick_lands(&mut world, entity, tick), (through, share));
+            let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+            assert_eq!(vitals.health.current() > 0, stands, "{spare} to spare");
+        }
+    }
+
     /// `tick` runs on player 1: the health it took, and the scale of its number.
     fn tick_lands(world: &mut SimWorld, entity: Entity, tick: VitalsTick) -> (u32, f64) {
         let health = |world: &SimWorld| {

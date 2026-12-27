@@ -159,6 +159,9 @@ pub(super) struct Application {
     /// row's factor and before armor ([`SimWorld::mob_plain_hit`]). 0: no hit applied it, and no
     /// armor takes its damage off.
     pub(super) hit_amount: f64,
+    /// It is the holder's own hit that a mob gives back: no armor takes its damage off
+    /// ([`SimWorld::run_mob_hit_taken`]).
+    pub(super) given_back: bool,
     /// The share the abilities of what applied it add to its time ([`super::standing`]).
     pub(super) time_share: f64,
     /// The cast that applied it.
@@ -176,6 +179,7 @@ impl Application {
             potency: PLAIN_POTENCY,
             duration_ms: None,
             hit_amount: 0.0,
+            given_back: false,
             time_share: 0.0,
             cast: None,
             record: None,
@@ -224,6 +228,8 @@ struct Held {
     /// When its next vitals change comes.
     next_tick_ms: Option<u64>,
     hit_amount: f64,
+    /// [`Application::given_back`]
+    given_back: bool,
     /// The cast that applied it last.
     cast: Option<CastOf>,
     /// The input record in which it is over ([`Application::record`]).
@@ -245,9 +251,22 @@ impl Held {
         Some(self.ends_ms?.saturating_add(late_ms))
     }
 
-    /// The armor that takes its damage off, when a hit gave it; `None` without a hit.
+    /// The armor that takes its damage off, when a hit gave it; `None` without a hit and for one
+    /// given back.
     fn armor_against(&self, rule: &StatusEffectRule) -> Option<DamageCategory> {
-        (self.hit_amount > 0.0).then_some(rule.damage_category)
+        (self.hit_amount > 0.0 && !self.given_back).then_some(rule.damage_category)
+    }
+
+    /// What it passes on to an effect it adds: its source, its cast and its hit. Observed (retail
+    /// 3601): the ticks of `AI_Thorpe_Burn` are 0.03 of 16,863, those of `AI_Thorpe_Burn_Apply`,
+    /// whose ticks add it, 0.115 of the same, with no other hit near
+    fn passed_on(&self) -> Application {
+        Application {
+            hit_amount: self.hit_amount,
+            given_back: self.given_back,
+            cast: self.cast,
+            ..Application::plain(self.source)
+        }
     }
 
     /// Whether it is over in the input record `counter` of the script that put it on.
@@ -272,8 +291,8 @@ struct Kept {
     runs_offline: bool,
 }
 
-/// An effect that another adds, by CRC-32, with what applied that one: its source and its cast.
-type FollowUp = (u32, u64, Option<CastOf>);
+/// An effect that another adds, by CRC-32, with what that one passes on ([`Held::passed_on`]).
+type FollowUp = (u32, Application);
 
 /// One vitals change of a holder's effect.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -606,7 +625,11 @@ impl StatusEffects {
                 }
                 held.source = application.source;
                 held.potency = application.potency;
-                held.hit_amount = application.hit_amount;
+                // Inferred: an area without a hit leaves that of the hit before it
+                if application.hit_amount > 0.0 {
+                    held.hit_amount = application.hit_amount;
+                    held.given_back = application.given_back;
+                }
                 held.cast = application.cast;
                 if rule.stack_duration || rule.refresh_duration {
                     held.ends_record = ends_record(held.ends_ms);
@@ -626,6 +649,7 @@ impl StatusEffects {
                     .tick_ms
                     .map(|_| now_ms.saturating_add(rule.first_tick_ms)),
                 hit_amount: application.hit_amount,
+                given_back: application.given_back,
                 cast: application.cast,
                 ends_record: ends_record(ends_ms),
                 hits_taken: 0,
@@ -634,16 +658,15 @@ impl StatusEffects {
         }
         self.changed = true;
         self.applied.push(crc);
-        let stacks_after = self.index(crc).map_or(0, |index| self.held[index].stacks);
+        let after = self.index(crc).map(|index| &self.held[index]);
+        let stacks_after = after.map_or(0, |held| held.stacks);
+        let passed_on = after.map(Held::passed_on);
         if let Some(on_stack) = &rule.on_stack
+            && let Some(passed_on) = passed_on
             && on_stack.reached(u32::from(stacks_before), u32::from(stacks_after))
         {
             for follow in &on_stack.effects {
-                let follow_up = Application {
-                    cast: application.cast,
-                    ..Application::plain(application.source)
-                };
-                self.add(rules, *follow, follow_up, now_ms);
+                self.add(rules, *follow, passed_on, now_ms);
             }
         }
         true
@@ -759,6 +782,7 @@ impl StatusEffects {
                 .tick_ms
                 .map(|_| now_ms.saturating_add(rule.first_tick_ms)),
             hit_amount: 0.0,
+            given_back: false,
             cast: None,
             ends_record: None,
             hits_taken: 0,
@@ -854,12 +878,16 @@ impl StatusEffects {
     /// effects follow, applied by `source` (Inferred: an action's `EffectsToRemoveOnExit`
     /// ends its effect as its time would). Nothing for an effect it does not hold.
     pub(super) fn end(&mut self, rules: &StatusEffectRules, crc: u32, source: u64, now_ms: u64) {
-        let Some(rule) = rules.get(crc).filter(|_| self.holds(crc)) else {
+        let (Some(rule), Some(index)) = (rules.get(crc), self.index(crc)) else {
             return;
+        };
+        let passed_on = Application {
+            source,
+            ..self.held[index].passed_on()
         };
         self.remove(crc);
         for follow in &rule.on_end {
-            self.add(rules, *follow, Application::plain(source), now_ms);
+            self.add(rules, *follow, passed_on, now_ms);
         }
     }
 
@@ -966,6 +994,7 @@ impl StatusEffects {
                     potency: held.potency,
                     duration_ms: held.ends_ms.map(|ends_ms| ends_ms.saturating_sub(now_ms)),
                     hit_amount: held.hit_amount,
+                    given_back: held.given_back,
                     ..Application::plain(giver)
                 };
                 std::iter::repeat_n((held.crc, application), usize::from(held.stacks))
@@ -1165,16 +1194,16 @@ impl StatusEffects {
         } else if life == Life::Dead {
             // The effects a death adds (`OnDeathStatusEffect`) come from the effects held at it,
             // and go on while the holder still counts as alive.
-            let added: Vec<(u32, u64)> = self
+            let added: Vec<FollowUp> = self
                 .held
                 .iter()
-                .filter_map(|held| Some((rules.get(held.crc)?, held.source)))
-                .flat_map(|(rule, source)| rule.on_death.iter().map(move |crc| (*crc, source)))
+                .filter_map(|held| Some((rules.get(held.crc)?, held.passed_on())))
+                .flat_map(|(rule, passed_on)| {
+                    rule.on_death.iter().map(move |crc| (*crc, passed_on))
+                })
                 .collect();
             self.remove_where(rules, |rule| rule.remove_on_death);
-            for (crc, source) in added {
-                self.add(rules, crc, Application::plain(source), now_ms);
-            }
+            self.add_follow_ups(rules, added, now_ms);
         } else if before == Life::DeathsDoor {
             self.remove_where(rules, |rule| rule.remove_on_deaths_door_revive);
         } else {
@@ -1221,6 +1250,7 @@ impl StatusEffects {
             let ends_ms = held.ends_ms;
             let effect = held.crc;
             let (source, origin, cast) = (held.source, held.origin, held.cast);
+            let passed_on = held.passed_on();
             let armor = held.armor_against(rule);
             let unpaid_ms = now_ms
                 .saturating_sub(LONGEST_PAID_STANDSTILL_MS)
@@ -1244,7 +1274,7 @@ impl StatusEffects {
                         cast,
                     });
                 }
-                follow_ups.extend(rule.on_tick.iter().map(|crc| (*crc, source, cast)));
+                follow_ups.extend(rule.on_tick.iter().map(|crc| (*crc, passed_on)));
                 next_ms = next_ms.saturating_add(every_ms);
             }
             self.held[index].next_tick_ms = Some(next_ms);
@@ -1324,8 +1354,8 @@ impl StatusEffects {
         self.held.retain(|held| {
             let over = over(held);
             if let Some(rule) = rules.get(held.crc).filter(|_| over) {
-                let (source, cast) = (held.source, held.cast);
-                follow_ups.extend(rule.on_end.iter().map(|follow| (*follow, source, cast)));
+                let passed_on = held.passed_on();
+                follow_ups.extend(rule.on_end.iter().map(|follow| (*follow, passed_on)));
             }
             !over
         });
@@ -1340,11 +1370,7 @@ impl StatusEffects {
         follow_ups: Vec<FollowUp>,
         now_ms: u64,
     ) {
-        for (crc, source, cast) in follow_ups {
-            let application = Application {
-                cast,
-                ..Application::plain(source)
-            };
+        for (crc, application) in follow_ups {
             self.add(rules, crc, application, now_ms);
         }
     }
@@ -2135,7 +2161,8 @@ impl SimWorld {
     }
 
     /// The effects a hit of `attacker` for `amount` puts on its target: those of the attack row
-    /// `row`, or `instead` of them. those of a mob take their share of its plain hit. Observed
+    /// `row`, or `instead` of them. those of a mob take their share of its plain hit, on a mob too
+    /// (Inferred). Observed
     /// (retail 3601): the ticks of a scorpion are 0.02 of the health and 0.04 of 4,853, its hits
     /// 0.6 and 0.35 of 4,853
     fn hit_effects(
@@ -3323,6 +3350,88 @@ mod tests {
             player.holds(crc(&rules, COOLDOWN)),
             "its end starts the cooldown"
         );
+    }
+
+    /// Inferred: a pool without a hit leaves the hit of the bite before it, and its armor.
+    #[test]
+    fn an_application_without_a_hit_keeps_the_hit_before_it() {
+        let rules = rules();
+        let bleed = crc(&rules, BLEED);
+        let mut held = StatusEffects::default();
+        for application in [hit_by(MOB), Application::plain(MOB)] {
+            assert!(held.add(&rules, bleed, application, START_MS));
+        }
+        let ticks = held.tick(&rules, START_MS, MAX_HEALTH);
+        let [tick] = ticks[..] else {
+            panic!("one tick: {ticks:?}");
+        };
+        let expected = -(0.015 * MAX_HEALTH + 0.05 * HIT);
+        assert!((tick.health - expected).abs() < 1e-9, "{}", tick.health);
+        assert_eq!(tick.armor, Some(DamageCategory::Physical));
+    }
+
+    /// Retail 3601: `AI_Thorpe_Burn` ticks with 0.03 of 16,863 and `AI_Thorpe_Burn_Apply`, whose
+    /// ticks add it, with 0.115 of the same, both less armor. The other ways to add one are
+    /// Inferred. Before, the added effect had no hit.
+    #[test]
+    fn an_effect_that_another_adds_keeps_its_hit() {
+        const APPLY: &str = "AI_Thorpe_Burn_Apply";
+        const BURN: &str = "AI_Thorpe_Burn";
+        const APPLY_MS: u64 = 1_000;
+        let adds = || Some(BURN.to_owned());
+        let applies = [
+            EffectSourceRow {
+                on_tick: adds(),
+                tick_s: Some(5.0),
+                ..row(APPLY)
+            },
+            EffectSourceRow {
+                on_end: adds(),
+                ..row(APPLY)
+            },
+            EffectSourceRow {
+                add_on_stack_size: Some(1),
+                add_on_stack_comparison: Some("GreaterThanOrEqual".to_owned()),
+                on_stack: adds(),
+                ..row(APPLY)
+            },
+            EffectSourceRow {
+                on_death: adds(),
+                remove_on_death: true,
+                ..row(APPLY)
+            },
+        ];
+        for apply in applies {
+            let dies = apply.on_death.is_some();
+            let rules = StatusEffectRules::build(StatusEffectSource {
+                effects: vec![
+                    EffectSourceRow {
+                        base_duration_s: Some(1.0),
+                        ..apply
+                    },
+                    EffectSourceRow {
+                        base_duration_s: Some(10.0),
+                        tick_s: Some(1.0),
+                        hit_share: Some(-0.03),
+                        ..row(BURN)
+                    },
+                ],
+                ..StatusEffectSource::default()
+            });
+            let mut held = StatusEffects::default();
+            assert!(held.add(&rules, crc(&rules, APPLY), hit_by(MOB), START_MS));
+            if dies {
+                held.set_life(&rules, Life::Dead, START_MS);
+            }
+            held.tick(&rules, START_MS + APPLY_MS, MAX_HEALTH);
+            let ticks = held.tick(&rules, START_MS + 2 * APPLY_MS, MAX_HEALTH);
+            let burn = crc(&rules, BURN);
+            let tick = ticks.iter().find(|tick| tick.effect == burn);
+            let tick = tick.expect("the burn ticks");
+            assert!((tick.health + 0.03 * HIT).abs() < 1e-9, "{}", tick.health);
+            assert_eq!(tick.source, MOB);
+            assert!(tick.armor.is_some());
+        }
     }
 
     /// `MoveSpeedMod` of the held effects (retail rows: `Musket_Sticky_Slow` -0.15,

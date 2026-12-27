@@ -987,6 +987,9 @@ pub struct Mobs {
     /// Mobs a tree spawned (`ExecuteSpawn`) by index; their indexes are of this sim's block
     /// ([`ExtraIndexes`]).
     summoned: FxHashMap<u32, Summoned>,
+    /// The levels of the personal, GM and summoned mobs that left, by spawn index: their poison,
+    /// shots and ground go on ([`Mobs::level`])
+    left_levels: FxHashMap<u32, u32>,
     /// The design overrides of each spawn of the spawn list (empty: none).
     overrides: Arc<[Option<SpawnAi>]>,
     /// The creatures' capsules ([`Mobs::capsule`]).
@@ -1446,6 +1449,7 @@ impl Mobs {
             area_groups: Vec::new(),
             area_group_vitals: Vec::new(),
             summoned: FxHashMap::default(),
+            left_levels: FxHashMap::default(),
             overrides: Arc::from([]),
             bodies: Arc::default(),
             extra: ExtraIndexes::of_block(combat.mob_id_block),
@@ -1991,10 +1995,12 @@ impl Mobs {
 
     /// Removes the GM mob `entity`; `false` when it is not one.
     pub fn remove_gm(&mut self, entity: u64) -> bool {
-        let Some(index) = spawn_index(entity).filter(|index| self.gm.remove(index).is_some())
+        let Some((index, spawn)) =
+            spawn_index(entity).and_then(|index| Some((index, self.gm.remove(&index)?)))
         else {
             return false;
         };
+        self.left_levels.insert(index, spawn.level);
         self.gm_ai.remove(&index);
         self.gm_assets.remove(&index);
         self.gm_buckets.remove(&index);
@@ -2047,8 +2053,9 @@ impl Mobs {
     /// Removes the personal mob `entity`.
     pub fn remove_personal(&mut self, entity: u64) {
         if let Some(index) = spawn_index(entity)
-            && self.personal.remove(&index).is_some()
+            && let Some(personal) = self.personal.remove(&index)
         {
+            self.left_levels.insert(index, personal.spawn.level);
             self.live.remove(&index);
             self.awake.remove(&index);
             self.leaves(entity);
@@ -2490,9 +2497,13 @@ impl Mobs {
             .map_or(default_scale, |pace| pace.hit_scale)
     }
 
-    /// The level of mob `entity`, when it lives here.
+    /// The level of mob `entity`, when it lives here or did. Observed (retail 3601): 75 poisons
+    /// went on after their mob died or left, with the same armor share (`0.7428` before and after)
     pub fn level(&self, entity: u64) -> Option<u32> {
-        self.spawn_of(spawn_index(entity)?).map(|spawn| spawn.level)
+        let index = spawn_index(entity)?;
+        self.spawn_of(index)
+            .map(|spawn| spawn.level)
+            .or_else(|| self.left_levels.get(&index).copied())
     }
 
     /// the level of mob `entity` when it stands above the one its own row gives
@@ -2671,7 +2682,8 @@ impl Mobs {
 
     /// Removes summoned mob `index` for good.
     fn unsummon(&mut self, index: u32) {
-        if self.summoned.remove(&index).is_some() {
+        if let Some(summoned) = self.summoned.remove(&index) {
+            self.left_levels.insert(index, summoned.spawn.level);
             self.live.remove(&index);
             self.awake.remove(&index);
             self.invulnerable.remove(&index);

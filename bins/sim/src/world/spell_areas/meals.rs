@@ -364,20 +364,35 @@ mod tests {
     }
 
     /// Retail: a slice with a `SpellComponent` gives its effects the hit of its caster (the cloud),
-    /// one without does not.
+    /// one without does not, whatever its spell.
     #[test]
-    fn a_cloud_knows_the_hit_of_its_vampire() {
+    fn a_slice_with_a_spell_component_knows_the_hit_of_its_caster() {
         let mut world = meal_world();
         give(&mut world, vampire(), GREEN_TICK);
         give(&mut world, called_bag(), CALLED);
         run(&mut world);
-        let hit = |spell: &str| {
+        let hit = |spell: &str, slices: &SpellSlices| {
             let area = world.spell_areas.iter().find(|area| area.spell.id == spell);
-            area.map(|area| area.slice_hit_amount(&world.content.spell_slices))
+            area.map(|area| area.slice_hit_amount(slices))
         };
-        assert_eq!(hit(CLOUD), world.mob_plain_hit(vampire()));
-        assert!(hit(CLOUD).expect("a cloud") > 0.0);
-        assert_eq!(hit(BAG_THING), Some(0.0));
+        for (spell, caster) in [(CLOUD, vampire()), (BAG_THING, called_bag())] {
+            let slices = |component: Option<u64>| {
+                let slice = serde_json::json!({ "spells": [{
+                    "spell": lowercase_crc32(spell),
+                    "asset": "552ab0d903bd59d38dfb285e58c84c4b",
+                    "spell_component": component,
+                    "ownership_component": null,
+                    "position_component": null,
+                    "members": [],
+                    "unfilled": [],
+                }]});
+                SpellSlices::parse(&slice.to_string()).expect("slices")
+            };
+            let caster_hit = world.mob_plain_hit(caster);
+            assert!(caster_hit.is_some_and(|hit| hit > 0.0));
+            assert_eq!(hit(spell, &slices(Some(1))), caster_hit, "{spell}");
+            assert_eq!(hit(spell, &slices(None)), Some(0.0), "{spell}");
+        }
     }
 
     /// Puts the players 1 to 6 at `away_m` from the vampire, along a line, and gives it its arc.

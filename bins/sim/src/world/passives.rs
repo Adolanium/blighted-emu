@@ -2087,25 +2087,21 @@ impl SimWorld {
 
     /// Runs the abilities of the effects mob `mob` holds that the landed hit of player
     /// `attacker` (damage row `row`, `amount` dealt) fires at `now_ms` ([`Self::fired_of_mob`]):
-    /// their effects on the mob and on the attacker (an effect on the attacker takes `amount`
-    /// as its hit: the heal of `HealthModifierDamageBased`), the mob effects they end, and
-    /// their cooldowns. Their hit changes ran before the hit ([`Self::mob_taken_scale`]).
+    /// their effects on the mob and on the attacker, the mob effects they end, and their
+    /// cooldowns. Their hit changes ran before the hit ([`Self::mob_taken_scale`]). An effect on the
+    /// attacker is the mob's and takes `amount` as its hit. Observed (retail 3601 of a thorny
+    /// boar): the player hit it for 227.0, its thorns took 0.2 of that times 0.88, a resistance,
+    /// without armor
     pub(super) fn run_mob_hit_taken(
         &mut self,
         (mob, attacker): (u64, Entity),
         (row, amount): (Option<RowKey>, u32),
         now_ms: u64,
     ) {
-        let Some(number) = self
-            .world
-            .get::<Player>(attacker)
-            .map(|player| player.number)
-        else {
-            return;
-        };
         let hit = Application {
             hit_amount: f64::from(amount),
-            ..Application::plain(number)
+            given_back: true,
+            ..Application::plain(mob)
         };
         self.run_of_mob(
             (mob, Some(MobEventSide::Player(attacker))),
@@ -2118,17 +2114,15 @@ impl SimWorld {
     /// Runs the abilities of the effects mob `mob` holds that the landed hit of mob `attacker`
     /// (damage row `row`, `amount` dealt) fires at `now_ms`: a vampire that eats of a coloured
     /// meatbag gets its colour (`AI_Meatbag_Green_Consumed`: `OnHitTaken`, `DamageTableRow`
-    /// `Consume_Meatbag`, `OtherApplyStatusEffect` `AI_Upyr_ConsumedGreenMeatbag`).
+    /// `Consume_Meatbag`, `OtherApplyStatusEffect` `AI_Upyr_ConsumedGreenMeatbag`). None of these
+    /// effects takes a share of the hit.
     pub(super) fn run_mob_hit_by_mob(
         &mut self,
         (mob, attacker): (u64, u64),
         (row, amount): (RowKey, u32),
         now_ms: u64,
     ) {
-        let hit = Application {
-            hit_amount: f64::from(amount),
-            ..Application::plain(attacker)
-        };
+        let hit = Application::plain(attacker);
         self.run_of_mob(
             (mob, Some(MobEventSide::Mob(attacker))),
             &[Trigger::HitTaken],
@@ -2778,6 +2772,39 @@ pub(super) mod tests {
             assert!(tick > 0);
             assert_eq!(before - health(&world), tick, "a hit of {dealt}");
         }
+    }
+
+    /// Retail (a thorny boar): the player hit it for 227.0 and its thorns took 0.2 of that, times a
+    /// resistance, without armor. Before, the thorns were the player's own.
+    #[test]
+    fn thorns_are_the_mob_s_and_take_a_share_of_the_player_s_hit_without_armor() {
+        const THORNS: &str = "AI_HercyneBoar_ReturnDmg";
+        const DEALT: u32 = 200;
+        let ability = row(serde_json::json!({
+            "ability_id": "Test_Thorns", "on_hit_taken": true,
+            "other_apply_status_effect": THORNS,
+        }));
+        let effect = EffectSourceRow {
+            base_duration_s: Some(20.0),
+            tick_s: Some(1.0),
+            hit_share: Some(-0.2),
+            ..effect_row(THORNS)
+        };
+        let mut world = fighting_mob(ability, Vec::new(), vec![effect]);
+        let entity = world.player_by_number(1).expect("player");
+        world.run_mob_hit_taken((mob_entity(0), entity), (None, DEALT), FIGHT_MS + TICK_MS);
+        let rules = world.content.status_effects.clone();
+        let server_ms = world.server_ms;
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let ticks = player
+            .status_effects
+            .tick(&rules, server_ms, f64::from(DEALT));
+        let [tick] = ticks[..] else {
+            panic!("one tick: {ticks:?}");
+        };
+        assert_eq!(tick.source, mob_entity(0));
+        assert!((tick.health + 40.0).abs() < 1e-9, "{}", tick.health);
+        assert_eq!(tick.armor, None);
     }
 
     /// Retail: an aura comes at the first target of a fight, and again only for a target after the
