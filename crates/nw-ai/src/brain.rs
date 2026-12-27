@@ -523,7 +523,7 @@ struct TreeRun {
     /// The plan made now reads the entry conditions of running nodes too: a watched fact changed.
     anew: bool,
     /// The last ring of the evaluation clock ([`Ctx::clock_rings`]).
-    evaluated_ms: Option<u64>,
+    evaluated_ms: Deadline,
     /// The last plan made found nothing to do: the next one waits for the clock or a fact. Not
     /// set during a hit reaction ([`Ctx::reacting`]).
     planless: bool,
@@ -541,7 +541,7 @@ impl TreeRun {
             motion: None,
             watched: Vec::new(),
             anew: false,
-            evaluated_ms: None,
+            evaluated_ms: Deadline::of(None),
             planless: false,
             plans_from_ms: 0,
         }
@@ -566,7 +566,9 @@ pub struct Brain {
     /// and share the mob's facts, tags and cooldowns. Observed in the client:
     /// `BehaviorTreeComponent` keeps one instance for each entry of `m_behaviorTreeAssets`
     /// (`FUN_14260ea90`) and gives all of them one context (`FUN_1426040a0`).
-    trees: Vec<TreeRun>,
+    ///
+    /// a boxed slice: most mobs have one tree, a collected `Vec` keeps room for four
+    trees: Box<[TreeRun]>,
     /// The tree that plans and runs now (index in `trees`).
     running: usize,
     rng: Rng48,
@@ -912,7 +914,7 @@ impl Brain {
             + self.delayed_tags.capacity() * size_of::<DelayedTag>()
             + self.entered_tags.capacity() * size_of::<EnteredTag>()
             + self.cooldown_times.capacity() * size_of::<(NameId, f64, f64)>()
-            + self.trees.capacity() * size_of::<TreeRun>()
+            + self.trees.len() * size_of::<TreeRun>()
             + self.trees.iter().map(TreeRun::heap_bytes).sum::<usize>()
     }
 
@@ -1102,7 +1104,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
     /// The first ring falls anywhere in the first period, as each retail mob has its own phase.
     fn clock_rings(&mut self) -> bool {
         let every = f64::from(self.arch.auto_evaluation_s.unwrap_or(EVALUATION_S));
-        let last = match self.tree().evaluated_ms {
+        let last = match self.tree().evaluated_ms.get() {
             Some(last) => last,
             None => {
                 let mut phase = self.brain.rng;
@@ -1110,7 +1112,7 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             }
         };
         let rings = self.now.saturating_sub(last) >= ms_of(every);
-        self.tree_mut().evaluated_ms = Some(if rings { self.now } else { last });
+        self.tree_mut().evaluated_ms = Deadline(if rings { self.now } else { last });
         rings
     }
 
