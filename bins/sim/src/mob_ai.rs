@@ -4566,7 +4566,7 @@ impl TreeMind {
     /// first of its grid whose tests hold starts. A move starts once for each time its tests come
     /// to hold (Observed: retail mobs played each at most once in a fight for each share it names;
     /// ours: `Kneeling_Start` of the Palatine guards also waits for a `Phase2` that the encounter
-    /// sets).
+    /// sets). A stun holds the start back; a move that plays goes on in it.
     fn run_own_moves(
         &mut self,
         ai: &MobAi,
@@ -4597,6 +4597,9 @@ impl TreeMind {
         self.state
             .own_moves_done
             .retain(|action| ready.contains(action));
+        if held.is_some_and(|held| !held.control.may_fight()) {
+            return;
+        }
         let next = ready
             .into_iter()
             .find(|action| !self.state.own_moves_done.contains(action));
@@ -5310,9 +5313,7 @@ impl TreeMind {
             }
         }
         self.end_stun(ai, now_ms, around.held);
-        if control.may_fight() {
-            self.run_own_moves(ai, *at, now_ms, around.held, &mut thought);
-        }
+        self.run_own_moves(ai, *at, now_ms, around.held, &mut thought);
         let had = self.state.target;
         let passive = self.passive(ai);
         let perceived = self.state.perceive(ai, *at, passive, around);
@@ -10554,10 +10555,13 @@ mod tests {
     /// retail fights, once in each).
     #[test]
     fn a_mob_plays_its_own_move_once_as_its_health_comes_down_to_the_share_it_names() {
-        use nw_ai::data::{CageCondition, EffectActivity, TagActivity, TagCase, TagEffect};
+        use nw_ai::data::{
+            CageCondition, EffectActivity, ProcWindow, TagActivity, TagCase, TagEffect,
+        };
         use nw_formats::mannequin::ValueCompare;
 
         use super::test_support::{test_ai_with, test_stagger_ai_data};
+        const MARKER_S: (f32, f32) = (0.5, 0.8);
         const SHARE: f32 = 0.66;
         const HEALED: f32 = 1.0;
         const LENGTH_S: f32 = 2.0;
@@ -10575,6 +10579,11 @@ mod tests {
             name("Empowered"),
             name("SoldierEmpowerAbsorb"),
         );
+        let (marker, marked) = (name("EmpowerMarker"), name("EmpowerMarked"));
+        let (clip, param) = (
+            name_in(&mut data, NAMED_CLIP),
+            name_in(&mut data, NAMED_CLIP_NAME),
+        );
         let index = u32::try_from(data.cage_actions.len()).expect("action index");
         let mut cage = data.cage_actions[0].clone();
         cage.action = own;
@@ -10584,7 +10593,13 @@ mod tests {
             tags: Vec::new(),
             frag_tags: Vec::new(),
             length: FragmentLength::Seconds(LENGTH_S),
-            windows: Vec::new(),
+            windows: vec![ProcWindow {
+                kind: clip,
+                start_s: MARKER_S.0,
+                end_s: Some(MARKER_S.1),
+                params: vec![(param, marker)],
+                shapes: Vec::new(),
+            }],
             root_motion: None,
         }];
         cage.activation = Some(CageCondition::HealthShare {
@@ -10605,11 +10620,16 @@ mod tests {
             )],
         }];
         cage.own_move = true;
-        cage.effects = vec![EffectActivity {
-            condition: CageCondition::True,
+        cage.effects = [
+            (CageCondition::True, effect),
+            (CageCondition::Marker(marker), marked),
+        ]
+        .map(|(condition, effect)| EffectActivity {
+            condition,
             on_enter: vec![(effect, true)],
             on_exit: vec![(effect, false)],
-        }];
+        })
+        .to_vec();
         data.cage_actions.push(cage);
         let grid = data.archetypes[0].grid.expect("a grid") as usize;
         data.grids[grid].actions.push((own, index));
@@ -10663,14 +10683,22 @@ mod tests {
         };
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
         mind.state.reaction_action = Some(0);
-        let in_stun = Surroundings {
+        let in_stun = |now_ms| Surroundings {
             held: Some(&stunned),
-            ..around(STARTS_MS, SHARE)
+            ..around(now_ms, SHARE)
         };
-        mind.step(&ai, &mut at, &in_stun);
+        mind.step(&ai, &mut at, &in_stun(STARTS_MS - 1));
         assert_eq!(mind.engine_fragment(), None, "stunned");
-        mind.step(&ai, &mut at, &around(STARTS_MS + 1, SHARE));
+        mind.step(&ai, &mut at, &around(STARTS_MS, SHARE));
         assert_eq!(mind.engine_fragment(), Some(own), "free again");
+        assert_eq!(mind.take_status_changes(), [(effect, true)]);
+
+        // a move that plays goes on in a stun, with its markers
+        mind.step(&ai, &mut at, &in_stun(STARTS_MS + 600));
+        assert_eq!(mind.engine_fragment(), Some(own), "it plays on");
+        assert_eq!(mind.take_status_changes(), [(marked, true)]);
+        mind.step(&ai, &mut at, &in_stun(STARTS_MS + 900));
+        assert_eq!(mind.take_status_changes(), [(marked, false)]);
     }
 
     /// One retail guard sequence: the attacker's weapon, its blocked hits (seconds after the
