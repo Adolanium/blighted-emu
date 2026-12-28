@@ -1622,9 +1622,10 @@ impl DungeonRun {
             .then(|| run.server_time(stage.started_ms))
     }
 
-    /// The encounter events that the running intro stages (a name that holds
-    /// [`INTRO_STAGE_MARK`]) of the encounter that spawned mob `mob` wait for, each with its
-    /// stage's start: what the boss sends at the end of its intro.
+    /// The encounter events that the running intro stages of the encounter that spawned mob `mob`
+    /// wait for, each with its stage's start: what the boss sends at the end of its intro. The name
+    /// of the stage or of the event holds [`INTRO_STAGE_MARK`] (Medusa's `Setup 1 - Play` waits for
+    /// `Intro_Complete`).
     pub(super) fn awaited_intro_events(&self, mob: u64) -> Vec<(String, u64)> {
         let Some((encounter, run)) = self.encounter_of_mob(mob) else {
             return Vec::new();
@@ -1633,16 +1634,16 @@ impl DungeonRun {
             .stages
             .iter()
             .zip(&run.stages)
-            .filter(|(stage, state)| {
-                state.status == StageStatus::Running
-                    && stage.name.to_lowercase().contains(INTRO_STAGE_MARK)
-            })
+            .filter(|(_, state)| state.status == StageStatus::Running)
             .flat_map(|(stage, state)| {
+                let is_intro = |name: &str| name.to_lowercase().contains(INTRO_STAGE_MARK);
                 stage
                     .objectives
                     .iter()
                     .filter_map(move |objective| match &objective.kind {
-                        ObjectiveSpec::EncounterEvent { event } => {
+                        ObjectiveSpec::EncounterEvent { event }
+                            if is_intro(&stage.name) || is_intro(event) =>
+                        {
                             Some((event.clone(), run.server_time(state.started_ms)))
                         }
                         _ => None,
@@ -4398,6 +4399,7 @@ impl SimWorld {
         events.extend(self.linked_bosses.take_events());
         events.extend(self.palatine_fights.take_events());
         events.extend(self.relic_fights.take_events());
+        self.show_bars_of_intro_ends(&events);
         if !self.instance_sim {
             self.tick_world_events(events, now_ms);
             return;

@@ -3655,6 +3655,7 @@ impl SimWorld {
         self.tick_events(now_ms);
         groups.play(PlayGroup::Quests);
         self.tick_boss_fights(now_ms);
+        self.tick_boss_intros(now_ms);
         self.tick_linked_bosses(now_ms);
         self.tick_palatine_fight(now_ms);
         self.tick_relic_fight(now_ms);

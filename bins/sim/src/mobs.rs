@@ -7692,6 +7692,7 @@ pub(crate) mod tests {
 /// `content-tool ai-data` first).
 #[cfg(all(test, feature = "local-data"))]
 mod retail_tests {
+    mod boss_bars;
     mod called_beetle;
     mod comeback_replay;
     mod deaths_door;
