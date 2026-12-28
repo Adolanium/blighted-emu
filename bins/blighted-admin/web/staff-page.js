@@ -8,6 +8,7 @@ import {
   worldAuditUrl,
 } from '/web/staff.js';
 import { RANK_NAMES } from '/web/gm.js';
+import { iconUrl } from '/web/gear.js';
 
 const ME_URL = '/api/auth/me';
 const LOGOUT_URL = '/api/auth/logout';
@@ -34,6 +35,21 @@ function say(text) {
 function cell(text) {
   const td = document.createElement('td');
   td.textContent = text;
+  return td;
+}
+
+/** The cell of an economy change, with the item's icon before it. */
+function changeCell(view) {
+  const td = cell(economyChange(view.row, view.item_name));
+  const url = iconUrl(view);
+  if (url) {
+    const image = document.createElement('img');
+    image.src = url;
+    image.alt = '';
+    image.className = 'row-icon';
+    image.loading = 'lazy';
+    td.prepend(image);
+  }
   return td;
 }
 
@@ -179,7 +195,7 @@ async function loadEconomy() {
       cell(when(view.row.at_unix_ms)),
       cell(view.rolled_back ? `${view.row.kind} (rolled back)` : view.row.kind),
       cell(mine ? 'this one' : view.row.character),
-      cell(economyChange(view.row)),
+      changeCell(view),
       cell(view.row.other ?? ''),
     );
     return tr;

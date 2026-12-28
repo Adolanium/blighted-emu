@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  MANY_SLOTS, PER_PAGE, RARITY_NAMES, familiesOf, gearFilters, givePlayers, iconUrl, itemFacts, itemStats, itemsUrl, pageLabel,
-  rarityName, slotsFilled, slotsWarning,
+  MANY_SLOTS, PER_PAGE, RARITY_NAMES, familiesOf, gearFilters, heldFacts, heldGroups, iconUrl, itemFacts, itemStats,
+  itemsUrl, pageLabel, playerChoices, playerItemsUrl, rarityName, removeQuestion, removeRequest, removeResult, slotName,
+  slotsFilled, slotsWarning, withPresence,
 } from './gear.js';
 
 const SWORD = {
@@ -84,15 +85,76 @@ test('the page line counts from 1', () => {
   assert.equal(pageLabel({ page: 0, pages: 1, total: 1 }), 'Page 1 of 1 · 1 item');
 });
 
-test('the players to give to are sorted by name, bots only when asked', () => {
-  const view = {
-    players: [
-      { entity: 3, name: 'Zulu', sim: 'sim-1', bot: false },
-      { entity: 1, name: 'Bot1', sim: 'sim-2', bot: true },
-      { entity: 2, name: 'Alpha', sim: 'sim-1' },
-    ],
-  };
-  assert.deepEqual(givePlayers(view, false).map((player) => player.entity), [2, 3]);
-  assert.deepEqual(givePlayers(view, true).map((player) => player.name), ['Alpha', 'Bot1', 'Zulu']);
-  assert.deepEqual(givePlayers({}, true), []);
+const VIEW = {
+  players: [
+    { entity: 1, name: 'Bot1', sim: 'sim-a', bot: true },
+    { entity: 2, name: 'Zulu', sim: 'sim-a', bot: false },
+    { entity: 3, name: 'Alpha', sim: 'sim-b', bot: false },
+  ],
+};
+
+test('the players to pick from are those in the game first, by name, bots only when asked', () => {
+  const names = (choices) => choices.map((choice) => choice.name);
+  assert.deepEqual(names(playerChoices(VIEW, [], '', false)), ['Alpha', 'Zulu']);
+  assert.deepEqual(names(playerChoices(VIEW, [], '', true)), ['Alpha', 'Bot1', 'Zulu']);
+  assert.deepEqual(names(playerChoices(VIEW, [], ' zu ', false)), ['Zulu']);
+  assert.deepEqual(playerChoices({}, [], '', true), []);
+  const characters = [
+    { character: 'c-offline', name: 'Away' },
+    { character: 'c-zulu', name: 'zulu' },
+    { character: 'c-bot', name: 'Bot1' },
+  ];
+  const choices = playerChoices(VIEW, characters, '', false);
+  assert.deepEqual(names(choices), ['Alpha', 'zulu', 'Away'], 'a known bot is left out');
+  assert.deepEqual(choices[1], { name: 'zulu', character: 'c-zulu', entity: 2, sim: 'sim-a', online: true });
+  assert.deepEqual(choices[2], { name: 'Away', character: 'c-offline', online: false });
+});
+
+test('a picked player follows the live view', () => {
+  const picked = { name: 'alpha', character: 'c-alpha', online: false };
+  assert.deepEqual(withPresence(picked, VIEW), { ...picked, entity: 3, sim: 'sim-b', online: true });
+  assert.equal(withPresence({ name: 'Zulu', entity: 2, online: true }, {}).online, false);
+});
+
+test('a request names the character where the site knows it, else the entity', () => {
+  assert.equal(playerItemsUrl({ name: 'Zulu', entity: 2 }), '/api/gm/player-items?entity=2');
+  assert.equal(playerItemsUrl({ name: 'Zulu', entity: 2, character: 'c-zulu' }), '/api/gm/player-items?character=c-zulu');
+});
+
+const HELD = [
+  { place: { Bag: 1 }, item: 'PotionHealthT1', name: 'Potion', quantity: 5, tier: 1, gear_score: null, locked: false },
+  { place: { Worn: 24 }, item: '1hSwordT2', name: 'Iron Sword', quantity: 1, tier: 2, gear_score: 590, locked: true },
+  { place: { Bag: 0 }, item: 'OreT1', name: 'Iron Ore', quantity: 40, tier: null, gear_score: null, locked: false },
+  { place: { Worn: 0 }, item: 'HatT1', name: 'Hat', quantity: 1, tier: 1, gear_score: 100, locked: false },
+];
+
+test('the held stacks are the worn ones in slot order and the bag by name', () => {
+  const all = heldGroups(HELD, '');
+  assert.deepEqual(all.worn.map((item) => item.name), ['Hat', 'Iron Sword']);
+  assert.deepEqual(all.bag.map((item) => item.name), ['Iron Ore', 'Potion']);
+  const iron = heldGroups(HELD, ' IRON ');
+  assert.deepEqual([iron.worn.length, iron.bag.length], [1, 1]);
+  assert.equal(heldGroups(HELD, 'potionhealth').bag.length, 1);
+});
+
+test('a held stack shows its slot, tier, gear score, count and lock', () => {
+  assert.equal(slotName({ Worn: 24 }), 'Weapon 1');
+  assert.equal(slotName({ Worn: 41 }), 'Worn');
+  assert.equal(slotName({ Bag: 0 }), '');
+  assert.equal(heldFacts(HELD[1]), 'Weapon 1 · Tier 2 · Gear score 590 · ×1 · Locked');
+  assert.equal(heldFacts(HELD[2]), '×40');
+});
+
+test('a remove takes from one stack, asks first and says what it did', () => {
+  const choice = { name: 'Zulu', entity: 2 };
+  assert.deepEqual(removeRequest(choice, HELD[2], '10').request, {
+    entity: 2, item: 'OreT1', stack: { place: { Bag: 0 }, quantity: 10 },
+  });
+  for (const bad of ['0', '41', '', 'all', '1.5']) {
+    assert.ok(removeRequest(choice, HELD[2], bad).error, bad);
+  }
+  assert.equal(removeQuestion(HELD[2], 10, 'Zulu'), 'Remove 10 × Iron Ore from Zulu?');
+  assert.equal(removeQuestion(HELD[1], 1, 'Zulu'), 'Remove 1 × Iron Sword from Zulu (worn: Weapon 1)?');
+  assert.equal(removeResult({ ok: true, text: 'done' }, 10, HELD[2], 'Zulu'), 'Removed 10 × Iron Ore from Zulu.');
+  assert.equal(removeResult({ ok: false, text: 'failed: the bag is full' }, 1, HELD[2], 'Zulu'), 'Not removed: the bag is full');
 });

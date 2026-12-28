@@ -13,16 +13,21 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
-use nw_bus::{AdminAction, AdminCommand, AdminReply, BusId, LayerId, Point, RunningEvent};
+use nw_bus::{
+    AdminAction, AdminCommand, AdminReply, BusId, LayerId, Point, RunningEvent, STACK_CHANGED,
+    StackTake,
+};
 use nw_db::AdminRank;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::access::session::Actor;
+use crate::gm::gear::{Holder, ItemsAt, saved_place};
 use crate::gm::{Commands, SendError};
 use crate::live::lock;
 use crate::server::AppState;
+use crate::staff::Staff;
 
 /// `POST`: moves a player to a point.
 pub const TELEPORT_ROUTE: &str = "/api/gm/teleport";
@@ -48,7 +53,7 @@ pub const STOP_EVENT_ROUTE: &str = "/api/gm/stop-event";
 pub const EVENTS_ROUTE: &str = "/api/gm/events";
 /// `POST`: starts a quest for a player.
 pub const START_QUEST_ROUTE: &str = "/api/gm/start-quest";
-/// `POST`: takes an item from a player.
+/// `POST`: takes an item from a player ([`TakeRequest`]).
 pub const TAKE_ITEM_ROUTE: &str = "/api/gm/take-item";
 /// `POST`: spawns GM mobs at a point.
 pub const SPAWN_ROUTE: &str = "/api/gm/spawn";
@@ -237,6 +242,20 @@ pub struct ItemRequest {
     /// How many (give only; default 1).
     #[serde(default)]
     pub quantity: Option<u32>,
+}
+
+/// Items to take from a player.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TakeRequest {
+    /// The player.
+    #[serde(flatten)]
+    pub holder: Holder,
+    /// The item id.
+    pub item: String,
+    /// The one stack to take from, and how many; `None` takes every stack of the item, worn or
+    /// in the bag (only from a player in the game).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<StackTake>,
 }
 
 /// Experience points for a player.
@@ -460,6 +479,7 @@ pub(crate) fn answer(reply: Result<AdminReply, SendError>) -> (StatusCode, Strin
             (StatusCode::OK, format!("{} events running", running.len()))
         }
         Ok(AdminReply::Lines { lines }) => (StatusCode::OK, lines.join("\n")),
+        Ok(AdminReply::Items { items }) => (StatusCode::OK, format!("{} item stacks", items.len())),
         Ok(AdminReply::Place { at, .. }) => {
             (StatusCode::OK, format!("{}, {}, {}", at.x, at.y, at.z))
         }
@@ -932,26 +952,61 @@ async fn events(State(state): State<AppState>, Extension(actor): Extension<Actor
 async fn take_item(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
-    Json(request): Json<ItemRequest>,
+    Json(request): Json<TakeRequest>,
 ) -> Response {
     let gm = gm(
         &state,
         &actor,
         "take_item",
-        player(request.entity),
+        request.holder.target(),
         &request,
     );
     if let Some(refused) = gm.refused(GM_RANK).await {
         return refused;
     }
-    gm.send(
-        Owner::Player(request.entity),
-        AdminAction::TakeItem {
-            entity: request.entity,
-            item: request.item.clone(),
-        },
-    )
-    .await
+    match request.holder.locate(&state).await {
+        Ok(ItemsAt::Game(entity)) => {
+            gm.send(
+                Owner::Player(entity),
+                AdminAction::TakeItem {
+                    entity,
+                    item: request.item.clone(),
+                    stack: request.stack,
+                },
+            )
+            .await
+        }
+        Ok(ItemsAt::Saved(staff, character)) => {
+            let (status, result) = take_saved(staff, character, &request).await;
+            gm.audit(&result).await;
+            (status, result).into_response()
+        }
+        Err(response) => {
+            gm.audit(&format!("refused: {}", response.status())).await;
+            response
+        }
+    }
+}
+
+/// The take of `request` from the saved items of `character`, and its answer.
+async fn take_saved(staff: &Staff, character: Uuid, request: &TakeRequest) -> (StatusCode, String) {
+    let Some(StackTake { place, quantity }) = request.stack else {
+        return (
+            StatusCode::CONFLICT,
+            "the character is not in the game: remove one stack at a time".to_owned(),
+        );
+    };
+    match staff
+        .take_saved_stack(character, saved_place(place), &request.item, quantity)
+        .await
+    {
+        Ok(true) => (StatusCode::OK, "done".to_owned()),
+        Ok(false) => (StatusCode::CONFLICT, STACK_CHANGED.to_owned()),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed: {error}"),
+        ),
+    }
 }
 
 async fn spawn(

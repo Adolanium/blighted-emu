@@ -192,11 +192,12 @@ export function coinsText(hundredths) {
   return `${sign}${(Math.abs(hundredths) / HUNDREDTHS).toFixed(2)}`;
 }
 
-/** What an economy row changed for its character: coins and the item count. */
-export function economyChange(row) {
+/** What an economy row changed for its character: coins and the item count, by `itemName`
+ * where the game names the item. */
+export function economyChange(row, itemName) {
   const parts = [];
   if (row.coins !== 0) parts.push(`${coinsText(row.coins)} coins`);
-  if (row.item && row.quantity !== 0) parts.push(`${row.quantity > 0 ? '+' : ''}${row.quantity} ${row.item}`);
+  if (row.item && row.quantity !== 0) parts.push(`${row.quantity > 0 ? '+' : ''}${row.quantity} ${itemName ?? row.item}`);
   return parts.join(', ') || 'nothing';
 }
 

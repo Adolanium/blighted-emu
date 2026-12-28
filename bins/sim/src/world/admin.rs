@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use crate::mobs::ring;
 use bevy_ecs::component::Component;
-use nw_bus::{AdminAction, AdminCommand, AdminReply, ConnectionRef, ITEM_INDEX_PREFIX, Point};
+use nw_bus::{
+    AdminAction, AdminCommand, AdminReply, ConnectionRef, ITEM_INDEX_PREFIX, Point, STACK_CHANGED,
+    StackTake,
+};
 use nw_content::perks::RarityScales;
 use nw_content::starter::KitItem;
 use nw_formats::objectstream::lowercase_crc32;
@@ -71,7 +74,12 @@ impl SimWorld {
                 item,
                 quantity,
             } => self.give_item(*entity, item, *quantity),
-            AdminAction::TakeItem { entity, item } => self.admin_take_item(*entity, item),
+            AdminAction::TakeItem {
+                entity,
+                item,
+                stack,
+            } => self.admin_take_item(*entity, item, *stack),
+            AdminAction::ListItems { entity } => self.admin_list_items(*entity),
             AdminAction::GearUp { entity } => self.gear_up(*entity),
             AdminAction::WearItem {
                 entity,
@@ -556,13 +564,55 @@ impl SimWorld {
         }
     }
 
+    /// The items a player wears and carries.
+    fn admin_list_items(&mut self, entity: u64) -> AdminReply {
+        let Some(target) = self.player_by_number(entity) else {
+            return AdminReply::NotMine;
+        };
+        let gear = self
+            .world
+            .get::<Player>(target)
+            .and_then(|player| player.gear.as_ref());
+        match gear {
+            Some(gear) => AdminReply::Items {
+                items: gear.carried(),
+            },
+            None => AdminReply::Failed {
+                reason: NO_BAG.to_owned(),
+            },
+        }
+    }
+
     /// `!take <item id>` removes every stack of the item, worn or in the bag. `!take #<item index>`
-    /// removes only the first bag stack of the item: a worn one and the other stacks stay.
-    fn admin_take_item(&mut self, entity: u64, item_id: &str) -> AdminReply {
+    /// removes only the first bag stack of the item: a worn one and the other stacks stay. With
+    /// `stack` (the admin tool's remove), that many of the item leave that one stack.
+    fn admin_take_item(
+        &mut self,
+        entity: u64,
+        item_id: &str,
+        stack: Option<StackTake>,
+    ) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
         let time_ns = unix_ns(self.server_ms);
+        if let Some(StackTake { place, quantity }) = stack {
+            let taken = self
+                .world
+                .get_mut::<Player>(target)
+                .is_some_and(|mut player| {
+                    player.gear.as_mut().is_some_and(|gear| {
+                        gear.take_at(place, item_id, quantity, time_ns, ItemReason::GmGive)
+                    })
+                });
+            return if taken {
+                AdminReply::Done
+            } else {
+                AdminReply::Failed {
+                    reason: STACK_CHANGED.to_owned(),
+                }
+            };
+        }
         let one_bag_stack = item_id.starts_with(ITEM_INDEX_PREFIX);
         let named = if one_bag_stack {
             self.named_item(item_id).map(|item| item.item_id.clone())
@@ -723,7 +773,10 @@ fn take_first_bag_stack(gear: &mut Gear, item_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use nw_bus::{AdminAction, AdminCommand, AdminReply, Point};
+    use nw_bus::{
+        AdminAction, AdminCommand, AdminReply, CarriedItem, ItemPlace, Point, STACK_CHANGED,
+        StackTake,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -1361,6 +1414,7 @@ mod tests {
             command(AdminAction::TakeItem {
                 entity: PLAYER,
                 item,
+                stack: None,
             })
         };
         assert!(
@@ -1414,6 +1468,77 @@ mod tests {
             AdminReply::Done
         );
         assert_eq!(held(&world), (None, 0), "taken by its id, the worn one too");
+    }
+
+    #[test]
+    fn a_gm_reads_the_items_and_takes_from_one_stack() {
+        use crate::player_content::PlayerContent;
+        use crate::world::gear::tests::{POTION, SWORD, kits, starter_gear};
+
+        const GIVEN: u32 = 5;
+        const TAKEN: u32 = 2;
+        let mut world = admitted();
+        world.content = Arc::new(PlayerContent {
+            kits: kits(),
+            ..PlayerContent::default()
+        });
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").gear = starter_gear();
+        let potion = command(AdminAction::GiveItem {
+            entity: PLAYER,
+            item: POTION.to_owned(),
+            quantity: GIVEN,
+        });
+        assert_eq!(world.admin(&potion, NOW), AdminReply::Done);
+        let listed = |world: &mut SimWorld| {
+            let list = command(AdminAction::ListItems { entity: PLAYER });
+            let AdminReply::Items { items } = world.admin(&list, NOW) else {
+                panic!("no item list");
+            };
+            items
+        };
+        let take = |item: &str, place, quantity| {
+            command(AdminAction::TakeItem {
+                entity: PLAYER,
+                item: item.to_owned(),
+                stack: Some(StackTake { place, quantity }),
+            })
+        };
+        let changed = AdminReply::Failed {
+            reason: STACK_CHANGED.to_owned(),
+        };
+        let carried = |items: &[CarriedItem], id: &str| {
+            items
+                .iter()
+                .find(|item| item.item_id == id)
+                .map(|item| (item.place, item.quantity))
+        };
+        let (bag, held) = carried(&listed(&mut world), POTION).expect("the potions");
+        assert_eq!(
+            world.admin(&take(POTION, bag, held + 1), NOW),
+            changed,
+            "no more than the stack holds"
+        );
+        assert_eq!(world.admin(&take(SWORD, bag, TAKEN), NOW), changed);
+        assert_eq!(
+            world.admin(&take(&POTION.to_ascii_uppercase(), bag, TAKEN), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(
+            carried(&listed(&mut world), POTION),
+            Some((bag, held - TAKEN))
+        );
+        let (worn, _) = carried(&listed(&mut world), SWORD).expect("the kit sword");
+        assert!(matches!(worn, ItemPlace::Worn(_)));
+        assert_eq!(world.admin(&take(SWORD, worn, 1), NOW), AdminReply::Done);
+        assert_eq!(carried(&listed(&mut world), SWORD), None);
+        assert_eq!(world.admin(&take(SWORD, worn, 1), NOW), changed);
+        let gear = world
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .expect("gear");
+        assert_eq!(gear.main_weapon(), None, "the sword left the hand");
     }
 
     #[test]

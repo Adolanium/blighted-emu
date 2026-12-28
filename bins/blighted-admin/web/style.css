@@ -1031,6 +1031,25 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .gear-icon { width: 48px; height: 48px; background: var(--gm-row); }
 .gear-icon img { width: 100%; height: 100%; object-fit: contain; }
 .gear-pager { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.gear-icon:empty { display: flex; align-items: center; justify-content: center; }
+.gear-icon:empty::after { content: 'no icon'; font-size: 10px; color: var(--gm-mute); }
+.player-choices { max-height: 220px; margin-top: 8px; }
+.game .player-choices li { display: block; padding: 0; }
+.game .player-choice { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; width: 100%; padding: 5px 8px; font: 14px var(--font-body); letter-spacing: 0; text-transform: none; border-color: transparent; }
+.game .player-choice[aria-pressed="true"] { border-color: var(--gm-gold); }
+.player-choice small { color: var(--gm-mute); }
+.game .player-choice[aria-pressed="true"] small, .game .gear-item[aria-pressed="true"] small { color: inherit; }
+.game .gear-form .bots-toggle input { width: auto; }
+.game .gear-form input#held-text { flex: 1; }
+.row-icon { width: 24px; height: 24px; margin-right: 6px; vertical-align: middle; object-fit: contain; }
+.held-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.held-scroll h3 { margin: 12px 0 6px; }
+.held-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 6px; overflow: visible; }
+.game .held-items .held-item { display: grid; grid-template-columns: 48px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 6px 8px; border: 1px solid var(--gm-row); }
+.held-item b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.held-item small { display: block; color: var(--gm-mute); }
+.held-actions { display: flex; align-items: center; gap: 6px; }
+.game .held-actions input { width: 76px; font: 14px var(--font-body); color: var(--gm-ink); background: transparent; border: 1px solid var(--gm-edge); border-radius: 0; padding: 4px 6px; }
 
 /* Settings: a card per folder the site reads, and the folder picker under them. */
 .settings-board { display: flex; flex-direction: column; gap: 14px; padding: 22px; height: 100%; min-height: 0; overflow-y: auto; }
