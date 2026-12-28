@@ -5437,6 +5437,10 @@
               "proof": "tests"
             },
             {
+              "check": "A title earned during play keeps the player's social component address when the account update finishes outside the world thread (2026-12-29, tests only).",
+              "proof": "tests"
+            },
+            {
               "check": "Live check with the game client.",
               "proof": "none"
             },

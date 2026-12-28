@@ -8,9 +8,9 @@ use std::collections::HashMap;
 
 use nw_bus::ConnectionRef;
 use nw_content::titles::{TitleProgress, TitleScope};
-use nw_messages::social::SocialFacet;
 use nw_messages::{
-    ClientOptionMsg, FULL_CULL_LIMIT_PERCENT, PlayerDataView, ServerMessage, TitlesUnlockMsg,
+    ClientOptionMsg, FULL_CULL_LIMIT_PERCENT, FacetHeader, PlayerDataView, ServerMessage,
+    TitlesUnlockMsg,
 };
 use uuid::Uuid;
 
@@ -85,8 +85,9 @@ impl EarnedTitles {
 pub struct TitleNews {
     /// The player's client.
     pub connection: ConnectionRef,
-    /// The player's entity number.
-    pub player: u64,
+    /// Resolve the target in the player's world. The account lookup runs outside
+    /// its IdRealm and cannot reconstruct the same header from a player number.
+    pub(super) header: FacetHeader,
     /// The titles.
     pub earned: EarnedTitles,
 }
@@ -98,12 +99,10 @@ impl TitleNews {
     pub fn announcement(&self, added: Vec<u32>) -> Option<ServerMessage> {
         let mut titles = added;
         titles.extend(&self.earned.character_titles);
-        (!titles.is_empty()).then(|| {
-            ServerMessage::TitlesUnlock(TitlesUnlockMsg {
-                header: SocialFacet::Social.header(self.player),
-                titles,
-            })
-        })
+        (!titles.is_empty()).then_some(ServerMessage::TitlesUnlock(TitlesUnlockMsg {
+            header: self.header,
+            titles,
+        }))
     }
 }
 
@@ -206,7 +205,7 @@ mod tests {
 
     use nw_content::titles::{TitleRequirement, TitleRules};
     use nw_formats::objectstream::lowercase_crc32;
-    use nw_messages::FacetHeader;
+    use nw_messages::social::SocialFacet;
 
     use super::*;
     use crate::player_content::PlayerContent;
@@ -287,7 +286,7 @@ mod tests {
         const OWN_TITLE: u32 = 8;
         let news = |account: &[u32], character_titles: &[u32]| TitleNews {
             connection: connection(PLAYER),
-            player: PLAYER,
+            header: SocialFacet::Social.header(PLAYER),
             earned: EarnedTitles {
                 character: Uuid::from_u128(1),
                 account: account.to_vec(),

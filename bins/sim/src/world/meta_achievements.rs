@@ -20,6 +20,7 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::meta_achievements::{MetaKind, MetaRule};
 use nw_content::progression::WEAPON_MASTERY_RANK_TABLE;
+use nw_messages::social::SocialFacet;
 use nw_messages::{
     FacetHeader, MetaAchievementProgressMsg, MetaAchievementRequest, MetaAchievementSummaryMsg,
     MetaProgress, MetaProgressChangedMsg, PendingMetaAchievementsMsg, ServerMessage,
@@ -185,7 +186,7 @@ impl SimWorld {
                 known.extend(earned.all());
                 self.title_news.push(TitleNews {
                     connection: player.connection.clone(),
-                    player: player.number,
+                    header: SocialFacet::Social.header(player.number),
                     earned,
                 });
             }
@@ -543,6 +544,31 @@ mod tests {
     }
 
     #[test]
+    fn title_unlock_targets_the_player_even_outside_the_world_thread() {
+        // Observed in the 25810808 client log, 2026-12-28 19:58:56.535 UTC:
+        // RMIDispatch could not find the target of SocialComponentClientFacet_OnTitlesUnlock
+        // (3585). The account had already received the title.
+        use nw_messages::entity_ids::IdRealm;
+
+        let (news, target) = IdRealm::default().enter(|| {
+            let mut world = world();
+            world.tick_meta_achievements();
+            for _ in 0..2 {
+                kill(&mut world);
+                world.tick_meta_achievements();
+            }
+            let news = world.take_title_news().pop().expect("new title");
+            (news, SocialFacet::Social.header(PLAYER))
+        });
+        let Some(ServerMessage::TitlesUnlock(message)) =
+            news.announcement(news.earned.account.clone())
+        else {
+            panic!("missing title unlock");
+        };
+        assert_eq!(message.header, target);
+    }
+
+    #[test]
     fn a_title_earned_in_play_is_news_once_and_not_again_after_a_relog() {
         let title = lowercase_crc32("PlayerTitle_Killer");
         let mut world = world();
@@ -554,7 +580,7 @@ mod tests {
         world.tick_meta_achievements();
         let news = world.take_title_news();
         assert_eq!(news.len(), 1);
-        assert_eq!(news[0].player, PLAYER);
+        assert_eq!(news[0].header, SocialFacet::Social.header(PLAYER));
         assert_eq!(news[0].earned.account, [title]);
         kill(&mut world);
         world.tick_meta_achievements();
