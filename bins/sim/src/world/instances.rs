@@ -37,7 +37,7 @@ use nw_messages::{
     LevelInfoChangedMsg, LevelSpec, PLAYER_ARENA_FACET, PlayerArenaState, ServerMessage,
     items::FIRST_VERSION,
 };
-use nw_sim_core::Position;
+use nw_sim_core::{Position, StartBeach};
 use uuid::Uuid;
 
 use super::catacombs::{CatacombRun, open_run};
@@ -587,6 +587,17 @@ impl SimWorld {
         server_time: u64,
     ) -> Result<LevelInfoChangedMsg, getrandom::Error> {
         let level = self.arrival_level();
+        // A player from the tutorial is in its start beach's area (Observed: retail named area
+        // 0x2333 at the Windsward beach, `own/newchar-retail-2026-09-18` 448.481 s).
+        if !level.private && offer.enters_from == Some(EntersFrom::Tutorial) {
+            let beach = StartBeach::nearest(Position::from(offer.position));
+            return Ok(LevelInfoChangedMsg::open_world_in(
+                client_context,
+                server_time,
+                self.entry_phase(level)?,
+                beach.area(),
+            ));
+        }
         if !level.private && offer.progression.arena.stay.is_some() {
             let point = offer.position;
             return Ok(LevelInfoChangedMsg::open_world_at(

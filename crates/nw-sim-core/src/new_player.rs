@@ -3,6 +3,9 @@
 //! character starts in the private tutorial level, walks to its exit, and enters the open world
 //! at the beach start.
 
+use nw_messages::{MONARCHS_BLUFFS_BEACH_AREA, WINDSWARD_BEACH_AREA};
+use serde::{Deserialize, Serialize};
+
 use crate::movement::Position;
 
 /// The world-file folder name of the tutorial level (`FTUE_V2` on the client).
@@ -44,8 +47,8 @@ pub const TUTORIAL_EXIT_RADIUS_M: f32 = 20.0;
 
 /// A beach where a new character enters the open world after the tutorial. Retail has two
 /// (Observed: the Soul Survivor capture enters at Monarch's Bluffs with `12_getoffbeach`; the
-/// newchar capture of 2026-09-18 enters at Windsward with `06_getoffbeach` at 448.481 s). How
-/// retail picks one for a character is Unknown.
+/// newchar capture of 2026-09-18 enters at Windsward with `06_getoffbeach` at 448.481 s). Retail
+/// picks one by the player's friends and the players on each ([`choose_start_beach`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StartBeach {
     /// The beach south of Monarch's Bluffs.
@@ -74,6 +77,16 @@ impl StartBeach {
                 y: 2310.47,
                 z: 40.17,
             },
+        }
+    }
+
+    /// The phasing area of the beach (the `starterbeach` area of `Territories`, 9009 and 9011):
+    /// the area the level change from the tutorial names, and the sector retail's beach pick
+    /// counts players in (beach note A.3, A.4).
+    pub const fn area(self) -> u32 {
+        match self {
+            Self::MonarchsBluffs => MONARCHS_BLUFFS_BEACH_AREA,
+            Self::Windsward => WINDSWARD_BEACH_AREA,
         }
     }
 
@@ -132,6 +145,45 @@ impl StartBeach {
     }
 }
 
+/// What a start beach holds for a player who leaves the tutorial: the input of
+/// [`choose_start_beach`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeachLoad {
+    /// The player's friends on the beach.
+    pub friends: u32,
+    /// The players on the beach.
+    pub players: u32,
+}
+
+/// The place in `shuffled` (the candidate beaches in a random order) of the beach a player who
+/// leaves the tutorial goes to; `None` when there is no candidate.
+///
+/// Retail's rule (Observed, client `FUN_1445b2320`, `PhaseSelectionHandler::RequestBeachSelection`,
+/// beach note A.3): the beach with the most of the player's friends wins, the first in the
+/// shuffled order on a tie; when no beach has a friend, the beach with the fewest players wins,
+/// the first on a tie. Two parts are our own choice, as retail's are Unknown: retail takes a
+/// per-beach value of its server-only `BEACH` config off each player count, which is not used
+/// here; and retail gives no beach for a player with no friends at all (its caller's fallback is
+/// not in the function), which gets the fewest-players beach here too.
+pub fn choose_start_beach(shuffled: &[BeachLoad]) -> Option<usize> {
+    let most_friends = shuffled.iter().enumerate().fold(
+        None,
+        |best: Option<(usize, u32)>, (at, load)| match best {
+            _ if load.friends == 0 => best,
+            Some((_, friends)) if load.friends <= friends => best,
+            _ => Some((at, load.friends)),
+        },
+    );
+    let fewest_players = shuffled.iter().enumerate().fold(
+        None,
+        |best: Option<(usize, u32)>, (at, load)| match best {
+            Some((_, players)) if load.players >= players => best,
+            _ => Some((at, load.players)),
+        },
+    );
+    most_friends.or(fewest_players).map(|(at, _)| at)
+}
+
 /// Whether `position` is at the tutorial's exit.
 pub fn at_tutorial_exit(position: Position) -> bool {
     let (dx, dy) = (position.x - TUTORIAL_EXIT.x, position.y - TUTORIAL_EXIT.y);
@@ -154,6 +206,55 @@ mod tests {
             ..TUTORIAL_EXIT
         }));
         assert!(!at_tutorial_exit(TUTORIAL_START));
+    }
+
+    #[test]
+    fn the_beach_with_the_most_friends_wins_then_the_one_with_the_fewest_players() {
+        const BUSY_BEACH_PLAYERS: u32 = 40;
+        const QUIET_BEACH_PLAYERS: u32 = 3;
+        let busy_with_friend = BeachLoad {
+            friends: 1,
+            players: BUSY_BEACH_PLAYERS,
+        };
+        let quiet = BeachLoad {
+            friends: 0,
+            players: QUIET_BEACH_PLAYERS,
+        };
+        assert_eq!(choose_start_beach(&[quiet, busy_with_friend]), Some(1));
+        assert_eq!(
+            choose_start_beach(&[
+                BeachLoad {
+                    friends: 2,
+                    ..quiet
+                },
+                busy_with_friend
+            ]),
+            Some(0),
+            "more friends win over more players"
+        );
+        let busy = BeachLoad {
+            friends: 0,
+            ..busy_with_friend
+        };
+        assert_eq!(
+            choose_start_beach(&[busy, quiet]),
+            Some(1),
+            "no friends: fewest players"
+        );
+        assert_eq!(choose_start_beach(&[quiet, busy]), Some(0));
+        assert_eq!(
+            choose_start_beach(&[busy_with_friend, busy_with_friend]),
+            Some(0),
+            "a tie goes to the first in the shuffled order"
+        );
+        assert_eq!(choose_start_beach(&[quiet, quiet]), Some(0));
+        assert_eq!(choose_start_beach(&[]), None);
+    }
+
+    #[test]
+    fn each_beach_names_its_retail_area() {
+        assert_eq!(StartBeach::MonarchsBluffs.area(), 0x2331);
+        assert_eq!(StartBeach::Windsward.area(), 0x2333);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use nw_bus::{
     AccountBalances, Admit, BusId, CarriedItem, CellTable, ConnectionRef, EntersFrom, Ghost,
     GhostName, HandoffMotion, HandoffOffer, ItemPlace, LayerId, ListVersions, MOB_STATES,
     MissionTake, MobGhost, OwnStream, PlayerGhost, PlayerInventory, PlayerLayer, PlayerProgression,
-    PlayerQuests, Point, QuestRun, ScriptLogLine, SimSlot, SnapMob, SnapPlayer,
+    PlayerQuests, Point, QuestRun, ScriptLogLine, SimSlot, SnapMob, SnapPlayer, StartBeachSpot,
 };
 use nw_common::logging::PLAY_TARGET;
 use nw_content::equip_load::EquipLoads;
@@ -236,6 +236,7 @@ mod spell_walkers;
 mod staff;
 mod stamina;
 mod standing;
+mod start_beaches;
 mod stated_solids;
 mod status_effects;
 mod storage_search;
@@ -286,6 +287,8 @@ pub(crate) use quest_walk::{Outcome, QuestWalk};
 use replica::{RemoteCandidate, Replica, ReplicaSource};
 use slots::Slots;
 use stamina::Stamina;
+use start_beaches::BeachReady;
+pub(crate) use start_beaches::START_BEACH_ANSWER_WAIT_MS;
 use tutorial_flow::{LevelStep, PlayerAt};
 use tutorial_view::{TUTORIAL_ENTITY_BASE, TutorialView};
 
@@ -1984,6 +1987,8 @@ pub struct SimWorld {
     arena_matches: arena_match::ArenaMatches,
     /// The company names and crests read from the world database ([`company_looks`]).
     company_looks: company_looks::CompanyLooks,
+    /// The start beach picks of the players that leave the tutorial ([`start_beaches`]).
+    start_beach_asks: start_beaches::StartBeachAsks,
     /// The players that left lately, for the recap of a player they still kill.
     gone_killers: attack::GoneKillers,
     /// The matchmaking queue calls for the director since the last tick ([`queue`]).
@@ -2275,6 +2280,7 @@ impl SimWorld {
             duels: duel::Duels::default(),
             arena_matches: arena_match::ArenaMatches::default(),
             company_looks: company_looks::CompanyLooks::default(),
+            start_beach_asks: start_beaches::StartBeachAsks::default(),
             gone_killers: attack::GoneKillers::default(),
             queue_calls: Vec::new(),
             mob_shots: Vec::new(),
@@ -5718,36 +5724,42 @@ impl SimWorld {
 
     /// The tutorial players at the exit or whose client asked to leave, handed to the open-world
     /// sim that owns the start of their beach with the level change (new-player-start note). The
-    /// beach is the config's (`start_beach`), else one of the beaches with a known sim, each
-    /// with the same chance (retail's pick: Unknown). Only a player whose client has spawned
-    /// leaves; without a known open-world sim everyone stays.
+    /// beach is the config's (`start_beach`), else the one of the beaches with a known sim that
+    /// retail's rule picks by the player's friends and the players there ([`start_beaches`]).
+    /// Only a player whose client has spawned leaves; without a known open-world sim everyone
+    /// stays.
     fn tutorial_exits(&mut self, now_ms: u64) -> Vec<HandoffStart> {
         let table = self.applied_table.clone();
         let only = self.settings.start_beach;
         // The open beaches for a player of `layer`: on its own layer, else on the next closest.
-        let beaches_of = |layer: &PlayerLayer| -> Vec<(StartBeach, SimSlot)> {
+        let beaches_of = |layer: &PlayerLayer| -> Vec<(StartBeach, StartBeachSpot, SimSlot)> {
             StartBeach::ALL
                 .into_iter()
                 .filter(|beach| only.is_none_or(|only| only == *beach))
                 .filter_map(|beach| {
-                    let sim = layer::way_back(table.as_deref(), layer, beach.start())?;
-                    Some((beach, sim))
+                    let (layer, sim) = table
+                        .as_deref()?
+                        .way_back(layer, Point::from(beach.start()))?;
+                    let spot = StartBeachSpot {
+                        area: beach.area(),
+                        layer,
+                    };
+                    Some((beach, spot, sim.clone()))
                 })
                 .collect()
         };
-        let dice = &mut self.dice;
-        let tutorials = &self.tutorials;
-        let kits = &self.content.kits;
-        let time_ns = unix_ns(self.server_ms);
-        let mut query = self
+        let mut present = HashSet::new();
+        let mut leaving = Vec::new();
+        for (player, body, vitals) in self
             .world
-            .query::<(&mut Player, &Body, &Vitals, Has<admin::GodMode>)>();
-        let mut starts = Vec::new();
-        for (mut player, body, vitals, god_mode) in query.iter_mut(&mut self.world) {
+            .query::<(&Player, &Body, &Vitals)>()
+            .iter(&self.world)
+        {
+            present.insert(player.number);
             // With the quest running, the client asks to leave after the last video; without
             // it, the exit area ends the tutorial.
-            let at_exit =
-                !tutorials.contains_key(&player.number) && at_tutorial_exit(body.motion.position());
+            let at_exit = !self.tutorials.contains_key(&player.number)
+                && at_tutorial_exit(body.motion.position());
             let leaves = player.leave_at_ms.is_some_and(|at| now_ms >= at);
             if player.frozen
                 || now_ms < player.no_handoff_before_ms
@@ -5758,9 +5770,36 @@ impl SimWorld {
                 continue;
             }
             let beaches = beaches_of(&player.layer);
-            if beaches.is_empty() {
-                continue;
+            if !beaches.is_empty() {
+                leaving.push((player.number, player.character, beaches));
             }
+        }
+        self.keep_start_beach_picks(&present);
+        // The friends and players of each beach; with one beach there is nothing to pick.
+        let mut picks = HashMap::new();
+        for (number, character, beaches) in leaving {
+            let ready = if beaches.len() > 1 {
+                let spots: Vec<StartBeachSpot> = beaches.iter().map(|(_, spot, _)| *spot).collect();
+                self.start_beach_loads(number, character, &spots, now_ms)
+            } else {
+                BeachReady::Ready(None)
+            };
+            picks.insert(number, (beaches, ready));
+        }
+        let dice = &mut self.dice;
+        let tutorials = &self.tutorials;
+        let kits = &self.content.kits;
+        let time_ns = unix_ns(self.server_ms);
+        let mut query = self
+            .world
+            .query::<(&mut Player, &Body, &Vitals, Has<admin::GodMode>)>();
+        let mut starts = Vec::new();
+        let mut picked = Vec::new();
+        for (mut player, body, vitals, god_mode) in query.iter_mut(&mut self.world) {
+            let Some((beaches, ready)) = picks.remove(&player.number) else {
+                continue;
+            };
+            let leaves = player.leave_at_ms.is_some_and(|at| now_ms >= at);
             // The empty phasing goes first and the handoff a while later: sent in the same tick,
             // the open world's level change reached the client before it, and the client dropped
             // it (facets note; retail 6310 at 654271 ms, the level change at 654344 ms).
@@ -5785,15 +5824,17 @@ impl SimWorld {
                     Some(_) => {}
                 }
             }
-            // Two beaches at most.
-            let roll = dice.below(u32::try_from(beaches.len()).unwrap_or(u32::MAX));
-            let Some((beach, target)) = usize::try_from(roll)
-                .ok()
-                .and_then(|at| beaches.get(at))
-                .cloned()
+            let BeachReady::Ready(loads) = ready else {
+                continue;
+            };
+            let Some((beach, _, target)) =
+                start_beaches::pick_start_beach(dice, beaches.len(), loads.as_deref())
+                    .and_then(|at| beaches.get(at))
+                    .cloned()
             else {
                 continue;
             };
+            picked.push(player.number);
             player.frozen = true;
             // The player leaves without the tutorial's sword, with its class's bag gear: a run
             // that skipped the beach bag (a skip of the tutorial) gets it here.
@@ -5833,6 +5874,9 @@ impl SimWorld {
                     god_mode,
                 ),
             });
+        }
+        for number in picked {
+            self.start_beach_picked(number);
         }
         starts
     }
@@ -12145,16 +12189,21 @@ pub(crate) mod tests {
     }
 
     /// Retail has two start beaches (newchar capture of 2026-09-18: `06_getoffbeach` at the
-    /// Windsward beach). The exit hands a player to the beach the config names, with no beach
-    /// named the players go to both, and the open world starts the quest of the beach a player
-    /// arrives on.
+    /// Windsward beach). The exit hands a player to the beach the config names; with no beach
+    /// named, to the beach of its friends, else to the one with fewer players, and without the
+    /// social service's answer the players go to both. The open world starts the quest of the
+    /// beach a player arrives on, and its level change names that beach's area.
     #[test]
     fn the_tutorial_exit_puts_a_player_on_a_start_beach_with_its_quest() {
         use crate::objectives::{TaskBook, TaskRow};
         use crate::player_content::{ObjectiveRow, QuestBook};
+        use nw_bus::StartBeachLoads;
+        use nw_sim_core::BeachLoad;
         const PLAYERS: u64 = 16;
         const ITEM: &str = "NeverHeld";
-        let exits = |beach: Option<StartBeach>| {
+        const BUSY_PLAYERS: u32 = 40;
+        const QUIET_PLAYERS: u32 = 2;
+        let exits = |beach: Option<StartBeach>, answer: Option<StartBeachLoads>| {
             let mut tutorial_settings = settings(MANY, PLAYERS as u32);
             tutorial_settings.level = TUTORIAL_LEVEL;
             tutorial_settings.start_beach = beach;
@@ -12172,10 +12221,57 @@ pub(crate) mod tests {
             for number in 1..=PLAYERS {
                 tutorial.heard_from(&connection(number));
             }
-            tick(&mut tutorial, card_at + 33).handoffs
+            let first = tick(&mut tutorial, card_at + 33).handoffs;
+            if !first.is_empty() {
+                return first;
+            }
+            let asks = tutorial.take_start_beach_asks();
+            assert_eq!(asks.len(), PLAYERS as usize, "one query for each player");
+            for (number, query) in asks {
+                let beaches: Vec<u32> = query.beaches.iter().map(|spot| spot.area).collect();
+                assert_eq!(
+                    beaches,
+                    [
+                        StartBeach::MonarchsBluffs.area(),
+                        StartBeach::Windsward.area()
+                    ]
+                );
+                tutorial.start_beaches_found(number, answer.clone());
+            }
+            tick(&mut tutorial, card_at + 33 + START_BEACH_ANSWER_WAIT_MS).handoffs
         };
         let windsward = Point::from(StartBeach::Windsward.start());
-        let named = exits(Some(StartBeach::Windsward));
+        let monarchs_bluffs = Point::from(StartBeach::MonarchsBluffs.start());
+        let answer = |monarchs_bluffs: BeachLoad, windsward: BeachLoad| {
+            Some(StartBeachLoads {
+                loads: vec![monarchs_bluffs, windsward],
+            })
+        };
+        let quiet = BeachLoad {
+            friends: 0,
+            players: QUIET_PLAYERS,
+        };
+        let busy = BeachLoad {
+            friends: 0,
+            players: BUSY_PLAYERS,
+        };
+        let to_friends = exits(None, answer(quiet, BeachLoad { friends: 1, ..busy }));
+        assert_eq!(to_friends.len(), PLAYERS as usize);
+        assert!(
+            to_friends
+                .iter()
+                .all(|start| start.offer.position == windsward),
+            "the friend's beach"
+        );
+        let to_quiet = exits(None, answer(quiet, busy));
+        assert_eq!(to_quiet.len(), PLAYERS as usize);
+        assert!(
+            to_quiet
+                .iter()
+                .all(|start| start.offer.position == monarchs_bluffs),
+            "the beach with fewer players"
+        );
+        let named = exits(Some(StartBeach::Windsward), None);
         assert_eq!(named.len(), PLAYERS as usize);
         for start in &named {
             assert_eq!(start.offer.position, windsward);
@@ -12185,7 +12281,7 @@ pub(crate) mod tests {
                 "the owner of the Windsward start"
             );
         }
-        let random = exits(None);
+        let random = exits(None, None);
         assert_eq!(random.len(), PLAYERS as usize);
         for beach in StartBeach::ALL {
             assert!(
@@ -12228,8 +12324,16 @@ pub(crate) mod tests {
         );
         open.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         let offer = &named[0].offer;
-        open.take(offer, NOW + OWN_CARD_DELAY_MS, SERVER_TIME)
-            .expect("take");
+        let level_change = open
+            .take(offer, NOW + OWN_CARD_DELAY_MS, SERVER_TIME)
+            .expect("take")
+            .expect("the level change");
+        let areas: Vec<u32> = level_info_in(&level_change)
+            .phasing
+            .iter()
+            .map(|entry| entry.key_id)
+            .collect();
+        assert_eq!(areas, [StartBeach::Windsward.area()], "the Windsward area");
         let running: Vec<&str> = open
             .quests_of_player(offer.entity)
             .iter()

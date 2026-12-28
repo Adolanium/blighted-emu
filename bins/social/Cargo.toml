@@ -20,6 +20,7 @@ nw-login.workspace = true
 nw-messages.workspace = true
 nw-oodle.workspace = true
 nw-social.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true

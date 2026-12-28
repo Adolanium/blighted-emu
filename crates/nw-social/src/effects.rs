@@ -64,6 +64,13 @@ pub enum Effect {
         /// The character.
         character: Uuid,
     },
+    /// Read the Steam friend list of the Steam account `steam_id` of a player that came online;
+    /// the answer comes back with `SocialWorld::steam_friends_found`. A service without a Steam
+    /// web key reads none.
+    FindSteamFriends {
+        /// The Steam account.
+        steam_id: u64,
+    },
     /// Move a player's coins through its sim; the answer comes back with
     /// `SocialWorld::coins_moved` and the same ticket.
     MoveCoins {

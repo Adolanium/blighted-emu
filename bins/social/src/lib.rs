@@ -6,3 +6,4 @@
 pub mod config;
 pub mod lists;
 pub mod run;
+pub mod steam_friends;

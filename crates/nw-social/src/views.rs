@@ -189,6 +189,7 @@ impl SocialWorld {
             | Effect::TownProjectAnswered { .. }
             | Effect::CompanyAnswered { .. }
             | Effect::FindAccount { .. }
+            | Effect::FindSteamFriends { .. }
             | Effect::Report(_)
             | Effect::Deliver { .. }
             | Effect::MoveCoins { .. }

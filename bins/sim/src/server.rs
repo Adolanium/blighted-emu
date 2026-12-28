@@ -31,7 +31,10 @@ use nw_bus::{
     Publisher, Release, ReleaseReply, ScriptLog, SimHeartbeat, SimInput, SimSlot, SimSnapshot,
     snapshot_parts, split_batches, subject,
 };
-use nw_bus::{CoinTransfer, LeaveReason, SocialBatch, SocialDeliveries, SocialInput};
+use nw_bus::{
+    CoinTransfer, LeaveReason, SocialBatch, SocialDeliveries, SocialInput, StartBeachLoads,
+    StartBeachQuery,
+};
 use nw_bus::{GhostAssembly, ghost_parts};
 use nw_bus::{ItemLookState, ItemState};
 use nw_bus::{QueueCall, QueueNews};
@@ -113,7 +116,7 @@ use crate::world::economy::{EconomyResult, run_job};
 use crate::world::send_now;
 use crate::world::{
     Departure, DepletedNode, Elsewhere, GmChat, HandoffEnd, HandoffStart, MoveError, Outgoing,
-    SimWorld, WorldError, WorldSettings, answer_lines,
+    START_BEACH_ANSWER_WAIT_MS, SimWorld, WorldError, WorldSettings, answer_lines,
 };
 use crate::world_scope;
 use crate::worlds::WorldGround;
@@ -625,6 +628,8 @@ struct Loop {
     map_jobs: JoinSet<MapDone>,
     /// The company reads of the capture the flag participants that run.
     company_reads: JoinSet<Result<Vec<CompanyListing>, nw_db::DbError>>,
+    /// The social service's answers to the start beach queries, by player number.
+    start_beach_asks: JoinSet<(u64, Option<StartBeachLoads>)>,
     /// The expedition requests that wait for the director.
     instance_link: InstanceLink,
     handoff_results: mpsc::Sender<HandoffResult>,
@@ -731,6 +736,7 @@ pub async fn serve(
         clock_jobs: JoinSet::new(),
         map_jobs: JoinSet::new(),
         company_reads: JoinSet::new(),
+        start_beach_asks: JoinSet::new(),
         instance_link: InstanceLink::default(),
         handoff_results,
         started: Instant::now(),
@@ -889,6 +895,10 @@ pub async fn serve(
                 Ok(Ok(listings)) => state.world.companies_read(&listings),
                 Ok(Err(error)) => tracing::warn!(%error, "company read failed"),
                 Err(error) => tracing::error!(%error, "company read task failed"),
+            }),
+            Some(done) = state.start_beach_asks.join_next() => times.time(LoopPart::Jobs, || match done {
+                Ok((number, answer)) => state.world.start_beaches_found(number, answer),
+                Err(error) => tracing::error!(%error, "start beach query task failed"),
             }),
             Some(done) = state.territory_jobs.join_next() => times.time(LoopPart::Jobs, || match done {
                 Ok(done) => state.world.territories_done(done),
@@ -1512,6 +1522,30 @@ impl Loop {
             let (db, layer) = (self.db.clone(), self.settings.world.layer);
             self.territory_jobs
                 .spawn(async move { job.run(&db, layer).await });
+        }
+    }
+
+    /// Asks the social service for the start beach loads of the players that leave the
+    /// tutorial (`world::start_beaches`), each in its own task; a query without an answer in
+    /// time gives `None`.
+    fn run_start_beach_asks(&mut self) {
+        let subject = subject::social_start_beaches(self.settings.world_id);
+        let timeout = Duration::from_millis(START_BEACH_ANSWER_WAIT_MS);
+        for (number, query) in self.world.take_start_beach_asks() {
+            let bus = self.bus.clone();
+            let subject = subject.clone();
+            self.start_beach_asks.spawn(async move {
+                let answer = bus
+                    .request::<StartBeachQuery, StartBeachLoads>(subject, &query, timeout)
+                    .await;
+                match answer {
+                    Ok(loads) => (number, Some(loads)),
+                    Err(error) => {
+                        tracing::warn!(player = number, %error, "start beach query not answered");
+                        (number, None)
+                    }
+                }
+            });
         }
     }
 
@@ -2156,6 +2190,7 @@ impl Loop {
         self.run_clock_jobs(now_ms);
         self.run_map_jobs(now_ms);
         self.run_company_reads();
+        self.run_start_beach_asks();
         self.run_store_grants();
         self.run_afk_removals();
         if !output.script_log.is_empty() {

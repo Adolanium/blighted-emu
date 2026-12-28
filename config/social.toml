@@ -37,6 +37,10 @@ coin_timeout_ms = 2000
 # out, it is 5000. This is our own value: a change reaches the world in a few seconds, and each
 # read is small.
 privacy_poll_ms = 5000
+# The environment variable that holds your Steam web key (its name starts with NW_SECRET_). With
+# it, a new character leaves the tutorial onto the start beach with the most of its Steam friends;
+# left out, only in-game friends count. Players without Steam play either way.
+# steam_web_key_env = "NW_SECRET_STEAM_WEB_KEY"
 # The address of the Prometheus metrics page. Keep it on an address that only your servers can
 # reach.
 metrics_listen = "127.0.0.1:9111"

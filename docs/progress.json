@@ -5169,7 +5169,15 @@
               "proof": "bots"
             },
             {
-              "check": "A new character leaves the tutorial onto one of the two retail start beaches (2026-11-30, tests only): Monarch's Bluffs with `12_getoffbeach` or Windsward with `06_getoffbeach`, at the retail start place of each. The server picks at random; the `start_beach` key of `config/sim.toml` names one. How retail picks is not known. Not seen with a game client yet.",
+              "check": "A new character leaves the tutorial onto one of the two retail start beaches (2026-11-30, tests only): Monarch's Bluffs with `12_getoffbeach` or Windsward with `06_getoffbeach`, at the retail start place of each. The `start_beach` key of `config/sim.toml` names one. Not seen with a game client yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "The start beach is picked as retail's client code picks it (2026-12-28, tests only): the beach with the most of the player's friends, else the one with fewer players, a tie at random. Friends are Steam friends (with a Steam web key in `config/social.toml`) and the in-game friends of every character of the account; a player without Steam gets the same pick by in-game friends and players. Retail's per-beach player offset is not known and not used. Not seen with a game client yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "The level change from the tutorial names the area of the beach the player lands on (2026-12-28, tests only): 0x2333 at Windsward, as retail, where it was always the Monarch's Bluffs area before. Not seen with a game client yet.",
               "proof": "tests"
             },
             {
@@ -8043,6 +8051,7 @@
     }
   ],
   "nextSteps": [
+    "**Start beach pick (2026-12-28):** a live check with two players: a new character must land on the beach of its friend, and the Windsward beach must have no \"You cannot access this area\" message. The Steam part needs a Steam web key for the social service. A capture of the client message that sends its Steam friends (6657, never recorded) would show whether retail gets the list from the client.",
     "**Capture list from the play of 2026-12-28 (no proof yet, no change made):** the client leaves the ice gauntlet Ice Storm aim, a sprint start with the ice gauntlet and a longsword attack end one or more records before the server; the client does not move itself in a flail Blast right after Defensive Strike or in the sword leap near a mob. A client trace that writes the values the script reads for each record is needed. The upper body flinch take-overs after mob hits are the client's own (`FUN_14486c3b0`).",
     "**Play check of the fix batch of 2026-12-27 (tests ran, not played).**\n\n- Mobs: lions hit only when they are close, damage taken at level 70, gorillas and lions land where they pounce.\n- Weapons: hammer Q and R damage numbers, ability cooldown timers, the splitting grenade.\n- Quests: the mount quest at level 20, the hunt reward, the event goal text, the glyph lock page.\n- Network: the network warning pop-up, rollbacks at the water's edge and after an admin teleport.",
     "**Play check of the big join of 2026-12-27 (tests ran, not played).**\n\n- Mobs: they turn, walk and run in that order, hit only where the swing is, stay on bridges and on the ground, and go home or die when they can not get home.\n- Bosses: each one starts again after a wipe, calls its helpers one time, and its ground areas, beams and thrown shots hurt only where you see them.\n- Players: hold a hit without a jump back, dodge with a shield, step off ledges and small drops, swim in and out of water, drink and eat on a mount.\n- Dungeons and trials: gates, fog walls, kill pits and the downed state.",
@@ -8083,6 +8092,7 @@
     "**Target lock pick on retail:** our first lock takes the nearest mob inside a small circle around the crosshair, as the client code does (`FUN_142c8b350`). Check it on retail: stand near 2 mobs close together, aim at the farther one, lock."
   ],
   "done": [
+    "**Start beach pick (2026-12-28):** a new character now leaves the tutorial onto the beach with the most of its friends (Steam and in-game), else the one with fewer players, as the retail client code does; the level change names the Windsward area at Windsward. Tests only.",
     "**Fix batch and input time (2026-12-27):** fixes for damage of mobs at high level, lions and gorillas, hammer damage numbers, cooldown timers, the splitting grenade, the mount quest, the hunt reward, a glyph page and rollbacks; a player state now takes the time at which the input arrived. Tests only; not played live yet.",
     "**Boss and dungeon fights (2026-12-27):** raid and boss fights got their missing parts: helpers, breakable weak points, pools and mines, stages with rising water and lava, the relic of Lost Thorpe, fight marks and a fresh start after a lost fight. Tests only; not played live yet.",
     "**Mobs and combat (2026-12-27):** swings and shots meet the posed bodies of mobs; grit, dodge and effect limits work as on retail; creatures carry areas, leave things behind their shots and use gates and bridges. Tests only; not played live yet.",

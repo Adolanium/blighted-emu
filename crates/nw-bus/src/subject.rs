@@ -66,6 +66,12 @@ pub fn social_companions(world: Uuid) -> String {
     format!("nw.{world}.social.companions")
 }
 
+/// Tutorial sim to the social service, request/reply: the friends and the players on each start
+/// beach of a player who leaves the tutorial.
+pub fn social_start_beaches(world: Uuid) -> String {
+    format!("nw.{world}.social.start-beaches")
+}
+
 /// Sim to sim: what a block that moved from the sender to the receiver holds.
 pub fn sim_block(world: Uuid, sim: &BusId) -> String {
     format!("nw.{world}.sim.{sim}.block")
@@ -292,6 +298,10 @@ mod tests {
             format!("{prefix}.sim.inst-1.instance")
         );
         assert_eq!(social_group(world), format!("{prefix}.social.group"));
+        assert_eq!(
+            social_start_beaches(world),
+            format!("{prefix}.social.start-beaches")
+        );
         assert_eq!(director_queue(world), format!("{prefix}.director.queue"));
         assert_eq!(sim_queue(world, &sim), format!("{prefix}.sim.inst-1.queue"));
     }

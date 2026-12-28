@@ -109,9 +109,13 @@ const OPEN_WORLD_RESERVED: u64 = 0;
 const AREA_KEY_TYPE: u8 = 1;
 /// `keyType` of a background grid cell entry.
 const GRID_KEY_TYPE: u8 = 2;
-/// The area of the start beach (open-world note: retail sent it after the tutorial exit, 654279
-/// ms; the client showed "You cannot access this area" at the beach with our key 0).
-const START_BEACH_AREA: u32 = 0x2331;
+/// The area of the Monarch's Bluffs start beach (open-world note: retail sent it after the
+/// tutorial exit, 654279 ms; the client showed "You cannot access this area" at the beach with our
+/// key 0). A login to the open world names it too.
+pub const MONARCHS_BLUFFS_BEACH_AREA: u32 = 0x2331;
+/// The area of the Windsward start beach (Observed: the level change after the tutorial of
+/// `own/newchar-retail-2026-09-18`, 448.481 s, named it).
+pub const WINDSWARD_BEACH_AREA: u32 = 0x2333;
 /// The width of one phasing grid cell, metres (packet catalog 1635 spec: the open world is 48 x 41
 /// cells of 256 m).
 const PHASING_CELL_M: f32 = 256.0;
@@ -142,11 +146,6 @@ impl PhasingEntry {
     /// Whether the entry is for the whole private instance the player is in.
     pub const fn is_instance(&self) -> bool {
         self.key_type == INSTANCE_KEY_TYPE
-    }
-
-    /// The start beach's area entry in `phase_id`.
-    pub const fn start_beach(phase_id: u64) -> Self {
-        Self::area(START_BEACH_AREA, phase_id)
     }
 
     /// The entry of the phasing area `area` (its `TerritoryID`) in `phase_id`.
@@ -270,12 +269,24 @@ impl LevelInfoChangedMsg {
     /// The open-world message: one phasing entry that places the player in `phase_id` of the
     /// whole-world area, with the given client-context id and instance stamp.
     pub fn open_world(client_context: u8, instance: u64, phase_id: u64) -> Self {
+        Self::open_world_in(
+            client_context,
+            instance,
+            phase_id,
+            MONARCHS_BLUFFS_BEACH_AREA,
+        )
+    }
+
+    /// The open-world message whose one phasing entry places the player in `phase_id` of the
+    /// area `area`: the start beach a player enters from the tutorial (Observed: retail named
+    /// [`MONARCHS_BLUFFS_BEACH_AREA`] or [`WINDSWARD_BEACH_AREA`] by the beach).
+    pub fn open_world_in(client_context: u8, instance: u64, phase_id: u64, area: u32) -> Self {
         Self {
             level: OPEN_WORLD_LEVEL,
             reserved: OPEN_WORLD_RESERVED,
             client_context,
             instance,
-            phasing: vec![PhasingEntry::start_beach(phase_id)],
+            phasing: vec![PhasingEntry::area(area, phase_id)],
         }
     }
 
@@ -462,7 +473,7 @@ mod tests {
         // The retail beach spot (7305, 3093): cell x 20 (7168-7424, east half: and 21), cell y 12
         // (3088-3344, south half: and 11).
         /// Two phasing areas of the level: the start beach and Monarch's Bluffs settlement.
-        const AREAS: [u32; 2] = [START_BEACH_AREA, 30_155];
+        const AREAS: [u32; 2] = [MONARCHS_BLUFFS_BEACH_AREA, 30_155];
         let entries = PhasingEntry::open_world(&OPEN_WORLD_LEVEL, 7305.0, 3093.0, 1, &AREAS);
         let keys: Vec<(u8, u32)> = entries
             .iter()
@@ -471,7 +482,7 @@ mod tests {
         assert_eq!(
             keys,
             [
-                (AREA_KEY_TYPE, START_BEACH_AREA),
+                (AREA_KEY_TYPE, MONARCHS_BLUFFS_BEACH_AREA),
                 (AREA_KEY_TYPE, 30_155),
                 (GRID_KEY_TYPE, (11 << 16) | 20),
                 (GRID_KEY_TYPE, (11 << 16) | 21),

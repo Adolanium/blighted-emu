@@ -19,7 +19,7 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use nw_bus::{
     Bus, BusError, BusId, CoinReply, CompanionsQuery, GroupAnswer, GroupQuery, Incoming, Publisher,
     ReportProofAnswer, ReportProofQuery, SimHeartbeat, SocialBatch, SocialDeliveries,
-    heartbeat_silence, subject,
+    StartBeachQuery, heartbeat_silence, subject,
 };
 use nw_common::logging::{LoggingError, init_logging};
 use nw_common::time::unix_ms;
@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use crate::config::{SocialConfig, SocialConfigError, load_social_config};
 use crate::lists::{profanity_filter, saved_icons};
+use crate::steam_friends::{SteamFriendsApi, SteamFriendsError};
 
 /// Deliveries that may wait for NATS.
 const OUTPUT_QUEUE: usize = 1024;
@@ -112,6 +113,9 @@ pub enum RunError {
     /// The Prometheus listener could not start.
     #[error("metrics listener failed: {0}")]
     Metrics(String),
+    /// The Steam web API client could not start.
+    #[error(transparent)]
+    SteamFriends(#[from] SteamFriendsError),
 }
 
 /// The answer of a coin move, a treasury change or a refused company, back to the loop.
@@ -136,6 +140,8 @@ enum Outcome {
     ProjectStarted(u64, Option<nw_db::ProjectStarted>),
     /// Whether the database cancelled a town project; `None` when it failed.
     ProjectCancelled(u64, Option<bool>),
+    /// The Steam friend list of a Steam account.
+    SteamFriends(u64, std::collections::BTreeSet<u64>),
 }
 
 /// One job of the store task.
@@ -200,6 +206,11 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
             })
         })
         .transpose()?;
+    let steam = config
+        .steam_web_key_env
+        .as_deref()
+        .map(|name| SteamFriendsApi::new(secret(name)?).map_err(RunError::from))
+        .transpose()?;
     let _log_flush = init_logging(&config.log_filter)?;
     let filter = profanity_filter(&config.game_dir)?;
     tracing::info!(words = filter.len(), "profanity lists read");
@@ -222,7 +233,7 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         .enable_all()
         .build()
         .map_err(RunError::Runtime)?
-        .block_on(serve_async(config, password, rules, filter))
+        .block_on(serve_async(config, password, rules, filter, steam))
 }
 
 async fn serve_async(
@@ -230,6 +241,7 @@ async fn serve_async(
     password: String,
     rules: SocialRules,
     filter: nw_social::ProfanityFilter,
+    steam: Option<SteamFriendsApi>,
 ) -> Result<(), RunError> {
     let db = nw_db::connect(&config.world_database, &password)
         .await
@@ -255,7 +267,10 @@ async fn serve_async(
     };
     tracing::info!(world = %config.world_id, "serving");
     let privacy = privacy_database(&config)?;
-    serve_loop(&config, world, bus, db, privacy, shutdown).await
+    if steam.is_none() {
+        tracing::info!("no Steam web key: the start beach pick counts in-game friends only");
+    }
+    serve_loop(&config, world, bus, db, privacy, steam, shutdown).await
 }
 
 /// The global database of the privacy settings, when configured. Lazy: a global database that is
@@ -382,6 +397,8 @@ struct Loop {
     outcomes: mpsc::UnboundedSender<Outcome>,
     coin_timeout: Duration,
     sims: HashMap<BusId, Instant>,
+    /// Steam's web API, when the community gave a key.
+    steam: Option<SteamFriendsApi>,
 }
 
 async fn serve_loop(
@@ -390,6 +407,7 @@ async fn serve_loop(
     bus: Bus,
     db: PgPool,
     privacy: Option<PgPool>,
+    steam: Option<SteamFriendsApi>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), RunError> {
     let mut inputs = bus
@@ -403,6 +421,9 @@ async fn serve_loop(
         .await?;
     let mut companion_queries = bus
         .subscribe::<CompanionsQuery>(subject::social_companions(config.world_id))
+        .await?;
+    let mut start_beach_queries = bus
+        .subscribe::<StartBeachQuery>(subject::social_start_beaches(config.world_id))
         .await?;
     bus.flush().await?;
     let (stores, store_jobs) = mpsc::channel(STORE_QUEUE);
@@ -429,6 +450,7 @@ async fn serve_loop(
         outcomes,
         coin_timeout: Duration::from_millis(config.coin_timeout_ms),
         sims: HashMap::new(),
+        steam,
     };
     let mut flush = tokio::time::interval(FLUSH);
     let mut check = tokio::time::interval(interval);
@@ -461,6 +483,13 @@ async fn serve_loop(
                     state.answer(query, answer);
                 }
                 Err(error) => tracing::warn!(%error, "bad companions query"),
+            },
+            Some(query) = start_beach_queries.next() => match query {
+                Ok(query) => {
+                    let answer = state.world.start_beach_loads(&query.message);
+                    state.answer(query, answer);
+                }
+                Err(error) => tracing::warn!(%error, "bad start beach query"),
             },
             Some(beat) = beats.next() => match beat {
                 Ok(beat) => {
@@ -510,6 +539,10 @@ async fn serve_loop(
                     Outcome::ProjectCancelled(ticket, cancelled) => {
                         state.world.town_project_cancelled(ticket, cancelled, unix_ms())
                     }
+                    Outcome::SteamFriends(steam_id, friends) => {
+                        state.world.steam_friends_found(steam_id, friends);
+                        Vec::new()
+                    }
                 };
                 state.apply(effects).await;
             }
@@ -548,6 +581,24 @@ fn group_answer(world: &SocialWorld, query: &GroupQuery) -> GroupAnswer {
 }
 
 impl Loop {
+    /// Reads the Steam friend list of `steam_id` in its own task, when the community gave a
+    /// Steam web key; a list Steam does not give keeps the last one.
+    fn find_steam_friends(&self, steam_id: u64) {
+        let Some(steam) = self.steam.clone() else {
+            return;
+        };
+        let outcomes = self.outcomes.clone();
+        tokio::spawn(async move {
+            match steam.friends_of(steam_id).await {
+                Ok(friends) => {
+                    // The loop may have stopped; then nobody needs the list.
+                    let _ = outcomes.send(Outcome::SteamFriends(steam_id, friends));
+                }
+                Err(error) => tracing::warn!(%error, "steam friend list not read"),
+            }
+        });
+    }
+
     /// Answers the director's `query` without holding the loop.
     fn answer<Q, A>(&self, query: Incoming<Q>, answer: A)
     where
@@ -641,6 +692,7 @@ impl Loop {
                 Effect::FindAccount { character } => {
                     self.queue_store(StoreJob::FindAccount(character)).await;
                 }
+                Effect::FindSteamFriends { steam_id } => self.find_steam_friends(steam_id),
                 Effect::DeclareWar { ticket, request } => {
                     self.queue_store(StoreJob::Declare { ticket, request })
                         .await;

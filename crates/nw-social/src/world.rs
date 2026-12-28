@@ -276,6 +276,9 @@ pub struct SocialWorld {
     pub(crate) group_finder_lobbies: HashMap<Uuid, crate::group_finder::GroupFinderLobby>,
     /// Characters subscribed to Group Finder application updates (`5355`).
     pub(crate) group_finder_subscribers: BTreeSet<Uuid>,
+    /// The Steam friend list of each Steam account, as Steam last gave it
+    /// ([`crate::start_beaches`]); kept for the service's run.
+    pub(crate) steam_friends: HashMap<u64, BTreeSet<u64>>,
 }
 
 impl SocialWorld {
@@ -418,6 +421,7 @@ impl SocialWorld {
             project_cancels: HashMap::new(),
             group_finder_lobbies: HashMap::new(),
             group_finder_subscribers: BTreeSet::new(),
+            steam_friends: HashMap::new(),
         }
     }
 
@@ -528,6 +532,7 @@ impl SocialWorld {
         };
         let came_online = person.online.is_none();
         person.steam_id = player.steam_id.or(person.steam_id);
+        let steam_id = person.steam_id;
         let (east, north) = (
             player.position[0] - person.moved_at[0],
             player.position[1] - person.moved_at[1],
@@ -553,6 +558,9 @@ impl SocialWorld {
             self.touch(character);
         }
         if came_online {
+            if let Some(steam_id) = steam_id {
+                self.out.push(Effect::FindSteamFriends { steam_id });
+            }
             metrics::gauge!(METRIC_ONLINE).set(self.online_count() as f64);
             self.tell_watchers(character, ONLINE_STATE_ONLINE);
             self.pay_debts(character);

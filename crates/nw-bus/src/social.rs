@@ -33,9 +33,15 @@
 //! - For a player report, the service asks the sims of the reporter and of the reported player
 //!   for the player's place and its last refused actions ([`ReportProofQuery`] on
 //!   [`crate::subject::sim_report_proof`], request/reply).
+//! - The tutorial sim asks the service for the friends and the players on each start beach of a
+//!   player who leaves the tutorial ([`StartBeachQuery`] on [`crate::subject::social_start_beaches`],
+//!   request/reply), and sends the player to the beach that [`nw_sim_core::choose_start_beach`]
+//!   picks.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use nw_sim_core::BeachLoad;
 
 use crate::id::BusId;
 use crate::layer::LayerId;
@@ -56,6 +62,32 @@ pub enum SocialFacetKind {
     Guilds,
     /// `VoiceChatComponent`.
     VoiceChat,
+}
+
+/// One start beach a player who leaves the tutorial may go to: the beach's area on the layer
+/// whose sim would take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBeachSpot {
+    /// The beach's phasing area (`nw_sim_core::StartBeach::area`).
+    pub area: u32,
+    /// The layer.
+    pub layer: LayerId,
+}
+
+/// The tutorial sim asks the social service what each of `beaches` holds for `character`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBeachQuery {
+    /// The character that leaves the tutorial.
+    pub character: Uuid,
+    /// The candidate beaches.
+    pub beaches: Vec<StartBeachSpot>,
+}
+
+/// The answer to [`StartBeachQuery`]: the load of each of its beaches, in its order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBeachLoads {
+    /// The loads.
+    pub loads: Vec<BeachLoad>,
 }
 
 /// What the service knows of an online player from its sim.

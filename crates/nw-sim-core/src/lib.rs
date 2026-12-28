@@ -57,8 +57,8 @@ pub use movement::{
     MoveLimitsError, MoveRefusal, NoGround, Position,
 };
 pub use new_player::{
-    StartBeach, TUTORIAL_EXIT, TUTORIAL_EXIT_RADIUS_M, TUTORIAL_FOLDER, TUTORIAL_START,
-    TUTORIAL_START_FLOOR, at_tutorial_exit,
+    BeachLoad, StartBeach, TUTORIAL_EXIT, TUTORIAL_EXIT_RADIUS_M, TUTORIAL_FOLDER, TUTORIAL_START,
+    TUTORIAL_START_FLOOR, at_tutorial_exit, choose_start_beach,
 };
 pub use standing_solids::{StandingGround, StandingSolids};
 pub use steering::{Mover, Steering, turn_toward, yaw_gap, yaw_toward};

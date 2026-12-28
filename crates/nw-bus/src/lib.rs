@@ -68,6 +68,6 @@ pub use social::{
     PlayerVitals, RaidEntityDelivery, RaidEntityView, RaidInviteAnswer, RaidSpec, ReportPlace,
     ReportProofAnswer, ReportProofQuery, ReportRefusal, SocialBatch, SocialDeliveries,
     SocialDelivery, SocialFacetKind, SocialHeader, SocialInput, SocialPlayer, SocialStateKind,
-    TownProjectAnswer, TownProjectBuff, TownProjectCancel, TownProjectStart, UpkeepAnswer,
-    UpkeepPayment,
+    StartBeachLoads, StartBeachQuery, StartBeachSpot, TownProjectAnswer, TownProjectBuff,
+    TownProjectCancel, TownProjectStart, UpkeepAnswer, UpkeepPayment,
 };

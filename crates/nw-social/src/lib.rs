@@ -19,6 +19,7 @@ pub mod privacy;
 pub mod profanity;
 mod raids;
 mod reports;
+mod start_beaches;
 mod territory_news;
 pub mod throttle;
 mod town_projects;
