@@ -5,7 +5,7 @@
       "features": [
         {
           "name": "Project setup and checks (M0)",
-          "proof": "live",
+          "proof": "tests",
           "checks": [
             {
               "check": "Build, lint, tests, licence policy, Docker infrastructure.",
@@ -145,7 +145,7 @@
         },
         {
           "name": "Client patch",
-          "proof": "live",
+          "proof": "tests",
           "checks": [
             {
               "check": "Cert bypass.",
@@ -242,7 +242,7 @@
               "proof": "none"
             },
             {
-              "check": "The open-world sim is ready again a few seconds after a restart (live 2026-11-14, game VM): it joined the world 6.7 s after the world director started, as before 2026-11-13 (7.5 s). Since the 2026-11-13 build, the quest object scan of the sim's start tested every capital of the level for each quest point (59 s), the world refused the client's own rejoin while the sim loaded, and the client closed. The client's rejoin after a restart is not seen again yet.",
+              "check": "The open-world sim is ready again a few seconds after a restart (live 2026-11-14, test server): it joined the world 6.7 s after the world director started, as before 2026-11-13 (7.5 s). Since the 2026-11-13 build, the quest object scan of the sim's start tested every capital of the level for each quest point (59 s), the world refused the client's own rejoin while the sim loaded, and the client closed. The client's rejoin after a restart is not seen again yet.",
               "proof": "live"
             },
             {
@@ -284,7 +284,7 @@
               "proof": "none"
             },
             {
-              "check": "Server logs stay under a size cap on the PC and the game VM (2026-12-09, tests): an hourly timer compresses old log sets, deletes the oldest over 4 GB (the three newest stay), rolls a running log over 2 GB and compresses idle client traces.",
+              "check": "Server logs stay under a size cap on both test setups (2026-12-09, tests): an hourly timer compresses old log sets, deletes the oldest over 4 GB (the three newest stay), rolls a running log over 2 GB and compresses idle client traces.",
               "proof": "tests"
             }
           ]
@@ -364,7 +364,7 @@
               "proof": "bots"
             },
             {
-              "check": "One sim with 110 bots on the PC (30 hunt, 30 gather, 50 swarm) keeps its ticks (bots, 2026-11-15). Before: 282 of 323 ticks late in 20 s, 44.6 ms a tick, the mob part 36.6 ms, most gathers unanswered. Three fixes: an effect area is tested by its box before its mesh, the open-world sim uses every core, and mob way searches run on threads of their own (one search that finds no way took up to 325 ms inside a tick). After: 7 of 598 ticks late in the same 20 s, 14.6 ms a tick, the mob part 1.2 ms, every gather answered, 31 mobs killed (12 before).",
+              "check": "One sim with 110 bots on the test machine (30 hunt, 30 gather, 50 swarm) keeps its ticks (bots, 2026-11-15). Before: 282 of 323 ticks late in 20 s, 44.6 ms a tick, the mob part 36.6 ms, most gathers unanswered. Three fixes: an effect area is tested by its box before its mesh, the open-world sim uses every core, and mob way searches run on threads of their own (one search that finds no way took up to 325 ms inside a tick). After: 7 of 598 ticks late in the same 20 s, 14.6 ms a tick, the mob part 1.2 ms, every gather answered, 31 mobs killed (12 before).",
               "proof": "bots"
             },
             {
@@ -376,7 +376,7 @@
               "proof": "bots"
             },
             {
-              "check": "PC freezes are much shorter (2026-11-23, bots): log lines are written by their own thread, the largest debug lines are gone, one instance sim starts at a time, and builds run at the lowest priority (`scripts/cargo-low.sh`). One 4 s stall still came, during a build and an instance start together; after it, ticks stayed within about 1 s over 7 hours of bot runs and builds.",
+              "check": "Machine freezes are much shorter (2026-11-23, bots): log lines are written by their own thread, the largest debug lines are gone, one instance sim starts at a time, and builds run at the lowest priority (`scripts/cargo-low.sh`). One 4 s stall still came, during a build and an instance start together; after it, ticks stayed within about 1 s over 7 hours of bot runs and builds.",
               "proof": "bots"
             },
             {
@@ -416,7 +416,7 @@
               "proof": "tests"
             },
             {
-              "check": "Faults of the first VM bot run in retail mode are fixed in the bots (2026-11-30, tests only). A duel stopped at its `!god off`, which takes help away and is no help; an activity's leading game master lines and teleports now count as its setup. A walk that got stuck went on with the next act, so a gather went out from far away and the server refused it (status 2, out of reach); now a walk stuck more than the gather reach (15 m) short fails its step. The way search follows the mobs' floor lines, which miss solids the player capsule meets: the walker now tries 16 directions with copies of its own body and walks the best one, and searches at most once a second (before, a closed way asked for a search every frame). With real level data, the walker now leaves four places where the bots had stood still and ends three walks of 419 to 1205 m that had stopped. The bot loop read one datagram a pass; it now reads every datagram that came (Inferred cause of the \"reliable frame sent 10 times without an ack\" drops after stuck walks). A cast was held 6.6 to 6.9 s on the server for a 1.5 s hold of the bot, and each cast fell on land: the held key now goes in every frame and the release in one. In retail mode a kill step fights the placed mobs instead of a `!spawn`.",
+              "check": "Faults of the first test server bot run in retail mode are fixed in the bots (2026-11-30, tests only). A duel stopped at its `!god off`, which takes help away and is no help; an activity's leading game master lines and teleports now count as its setup. A walk that got stuck went on with the next act, so a gather went out from far away and the server refused it (status 2, out of reach); now a walk stuck more than the gather reach (15 m) short fails its step. The way search follows the mobs' floor lines, which miss solids the player capsule meets: the walker now tries 16 directions with copies of its own body and walks the best one, and searches at most once a second (before, a closed way asked for a search every frame). With real level data, the walker now leaves four places where the bots had stood still and ends three walks of 419 to 1205 m that had stopped. The bot loop read one datagram a pass; it now reads every datagram that came (Inferred cause of the \"reliable frame sent 10 times without an ack\" drops after stuck walks). A cast was held 6.6 to 6.9 s on the server for a 1.5 s hold of the bot, and each cast fell on land: the held key now goes in every frame and the release in one. In retail mode a kill step fights the placed mobs instead of a `!spawn`.",
               "proof": "tests"
             },
             {
@@ -424,11 +424,11 @@
               "proof": "none"
             },
             {
-              "check": "Bot fixes of the second VM run (2026-11-30, tests only): a teleport's landing is the first own state that moved the body (before, the state before the move was read, and each finding named the place of the teleport before); a lone bot does not play a quest whose instance needs a group (`NotEnoughMembers`, the game mode's `MinGroupSize`) and says so; a war, invasion or social check of the same accounts keeps the company that its bots made in an earlier run.",
+              "check": "Bot fixes of the second test server run (2026-11-30, tests only): a teleport's landing is the first own state that moved the body (before, the state before the move was read, and each finding named the place of the teleport before); a lone bot does not play a quest whose instance needs a group (`NotEnoughMembers`, the game mode's `MinGroupSize`) and says so; a war, invasion or social check of the same accounts keeps the company that its bots made in an earlier run.",
               "proof": "tests"
             },
             {
-              "check": "Long walks by the roads (2026-11-30, tests only, real level data). A walk goes straight first; one that does not get nearer takes a route over the level's land on a 4 m grid in which the road cells cost a fifth of other land (the road map of the client's road share), and walks it point by point. The real-level test ends 5 walks of 419 to 1,450 m, among them `99A_MSQ_11_02B_cinematicTrigger` (9269.0 3922.0 105.0). Not done: four places of the VM run (for example the town hall of Monarch's Bluffs at 7259.6 3732.4 z 115.5, and a body at 7246.3 5448.6 that moves in no direction; a stuck walk now asks for an unstuck once) and walks to an upper floor (`12A_MSQ_04_MeetPayne`: the walk ends 13.7 m under the trigger).",
+              "check": "Long walks by the roads (2026-11-30, tests only, real level data). A walk goes straight first; one that does not get nearer takes a route over the level's land on a 4 m grid in which the road cells cost a fifth of other land (the road map of the client's road share), and walks it point by point. The real-level test ends 5 walks of 419 to 1,450 m, among them `99A_MSQ_11_02B_cinematicTrigger` (9269.0 3922.0 105.0). Not done: four places of the test server run (for example the town hall of Monarch's Bluffs at 7259.6 3732.4 z 115.5, and a body at 7246.3 5448.6 that moves in no direction; a stuck walk now asks for an unstuck once) and walks to an upper floor (`12A_MSQ_04_MeetPayne`: the walk ends 13.7 m under the trigger).",
               "proof": "tests"
             },
             {
@@ -440,7 +440,7 @@
               "proof": "tests"
             },
             {
-              "check": "The sim takes every waiting input batch each loop round, up to 64 (2026-11-30, tests only). Bug: it took one batch a round, and with ticks over 33 ms (half the ticks of the VM bot run of 2026-11-30) that was about one batch a tick, while the gateways send one each 10 ms. The inputs waited up to 30 minutes: a bot's records were still read 30 minutes after its program ended, GM lines got no answer, and a leave waited behind the old records, so the next login of the character was refused as \"already in the world\". An input record costs about 10 us of one core on the real open world (100 players: 98,569 records a second), so the input path itself is not the limit.",
+              "check": "The sim takes every waiting input batch each loop round, up to 64 (2026-11-30, tests only). Bug: it took one batch a round, and with ticks over 33 ms (half the ticks of the test server bot run of 2026-11-30) that was about one batch a tick, while the gateways send one each 10 ms. The inputs waited up to 30 minutes: a bot's records were still read 30 minutes after its program ended, GM lines got no answer, and a leave waited behind the old records, so the next login of the character was refused as \"already in the world\". An input record costs about 10 us of one core on the real open world (100 players: 98,569 records a second), so the input path itself is not the limit.",
               "proof": "tests"
             },
             {
@@ -452,7 +452,7 @@
               "proof": "tests"
             },
             {
-              "check": "Numbers by loop part (2026-12-10, bots: 30 hunt bots and a player on the PC stack with four open world sims, 14 minutes): the busiest sim (22 players) was busy 35 % of the time; player input took 19.6 % (0.52 ms per input, 379 inputs a second), the tick 14 % (4.7 ms a tick, 8 late ticks), the half tick 1.4 %; handoffs, ghosts, saves and jobs stayed under 0.1 %. With one sim and 31 players: busy 41.5 %, input 21.8 % (0.59 ms per input). Inferred: at about 0.5 ms an input, input alone fills the loop near 110 players on a sim.",
+              "check": "Numbers by loop part (2026-12-10, bots: 30 hunt bots and a player on the test setup with four open world sims, 14 minutes): the busiest sim (22 players) was busy 35 % of the time; player input took 19.6 % (0.52 ms per input, 379 inputs a second), the tick 14 % (4.7 ms a tick, 8 late ticks), the half tick 1.4 %; handoffs, ghosts, saves and jobs stayed under 0.1 %. With one sim and 31 players: busy 41.5 %, input 21.8 % (0.59 ms per input). Inferred: at about 0.5 ms an input, input alone fills the loop near 110 players on a sim.",
               "proof": "bots"
             },
             {
@@ -746,7 +746,7 @@
               "proof": "tests"
             },
             {
-              "check": "`!gearup` gives only a weapon that can attack (2026-11-28, bots). Bug: a destroyer got the two-handed axe and hammer with the highest gear score, two mob weapons whose stance has no attack, and landed no hit in two story passes. Now, of a kind that has a weapon with a light attack, only such a weapon is taken; a kind with none (tools, shields) takes its best item. A character that already wears a weapon with no attack gets one that attacks. Bots on the PC: a new destroyer ended 29 story quests with hits, and an old destroyer that wore the mob axe (0 hits before) landed 8 hits and ended its quest.",
+              "check": "`!gearup` gives only a weapon that can attack (2026-11-28, bots). Bug: a destroyer got the two-handed axe and hammer with the highest gear score, two mob weapons whose stance has no attack, and landed no hit in two story passes. Now, of a kind that has a weapon with a light attack, only such a weapon is taken; a kind with none (tools, shields) takes its best item. A character that already wears a weapon with no attack gets one that attacks. Bots on the test machine: a new destroyer ended 29 story quests with hits, and an old destroyer that wore the mob axe (0 hits before) landed 8 hits and ended its quest.",
               "proof": "bots"
             },
             {
@@ -782,19 +782,19 @@
               "proof": "tests"
             },
             {
-              "check": "The play log (2026-12-11): each sim also writes what players do (logins and leaves, quest steps, interactions, attacks and abilities, deaths, refused moves and each player's place at every save) to one small file a day, kept 30 days, so that faults of players who sent no report can be found. Tests only until the game VM writes it.",
+              "check": "The play log (2026-12-11): each sim also writes what players do (logins and leaves, quest steps, interactions, attacks and abilities, deaths, refused moves and each player's place at every save) to one small file a day, kept 30 days, so that faults of players who sent no report can be found. Tests only until the test server writes it.",
               "proof": "tests"
             },
             {
-              "check": "The play log writes one line per interaction press (2026-12-17, tests): before, a held interaction wrote one line for every input the client sent while it was held, so the game VM's play logs filled with the same line.",
+              "check": "The play log writes one line per interaction press (2026-12-17, tests): before, a held interaction wrote one line for every input the client sent while it was held, so the test server's play logs filled with the same line.",
               "proof": "tests"
             },
             {
-              "check": "The admin Gear page (2026-12-11, tests): every item the game servers can give (the sim's item index: weapons, armour, jewellery, tools, potions and food, recipes, resources, ammunition, dyes, quest and event items, housing items) with its English name, trading group, tier, gear score, rarity, stack size and icon; search by name or id, filters by category, family, tier, rarity and gear score, 60 to a page; pick a player in the game, a quantity, and Give through the GM give route (game master rank, audited). `just item-icons` writes the icons from the install. Not yet tried on the PC stack.",
+              "check": "The admin Gear page (2026-12-11, tests): every item the game servers can give (the sim's item index: weapons, armour, jewellery, tools, potions and food, recipes, resources, ammunition, dyes, quest and event items, housing items) with its English name, trading group, tier, gear score, rarity, stack size and icon; search by name or id, filters by category, family, tier, rarity and gear score, 60 to a page; pick a player in the game, a quantity, and Give through the GM give route (game master rank, audited). `just item-icons` writes the icons from the install. Not yet tried on the test setup.",
               "proof": "tests"
             },
             {
-              "check": "The admin Gear page names an item's icon only when the icon file is on that host (2026-12-13, tests): before, a host without the icon folder answered each icon with a not found, and a page of them looked like a scan to the outside firewall, which blocked a game master for a day. The deploy now copies the icon folder and the map tiles to the game VM.",
+              "check": "The admin Gear page names an item's icon only when the icon file is on that host (2026-12-13, tests): before, a host without the icon folder answered each icon with a not found, and a page of them looked like a scan to the outside firewall, which blocked a game master for a day. The icon folder and the map tiles are now copied with the server files.",
               "proof": "tests"
             },
             {
@@ -806,7 +806,7 @@
               "proof": "tests"
             },
             {
-              "check": "Players in an instance show on the admin site (2026-12-19, tests only; owner reports 2026-12-13 and 2026-12-19). Cause: the instance sims the director starts got no admin snapshot interval, so they sent no snapshot and the site never saw their players (game VM, quest trial on `inst-3`). The director now starts each instance sim with the snapshot interval of the open-map sims (from their heartbeats). The Live and GM pages list every player of every sim, dead ones too, with the sim and the game mode of its instance (`inst-3 · QuestGawain`); the server standings name each instance sim with its game mode and players, and mark a sim with players but no snapshots. Players of an instance on another level are listed, not drawn on the world map.",
+              "check": "Players in an instance show on the admin site (2026-12-19, tests only; owner reports 2026-12-13 and 2026-12-19). Cause: the instance sims the director starts got no admin snapshot interval, so they sent no snapshot and the site never saw their players (test server, quest trial on `inst-3`). The director now starts each instance sim with the snapshot interval of the open-map sims (from their heartbeats). The Live and GM pages list every player of every sim, dead ones too, with the sim and the game mode of its instance (`inst-3 · QuestGawain`); the server standings name each instance sim with its game mode and players, and mark a sim with players but no snapshots. Players of an instance on another level are listed, not drawn on the world map.",
               "proof": "tests"
             },
             {
@@ -814,7 +814,7 @@
               "proof": "tests"
             },
             {
-              "check": "\"All characters\" reads its pages from the server, 25 at a time, with the count of every character the search finds (2026-12-19, tests only). Before, a search read the first 500 only: the PC world has about 40,000 characters, most of them bots, so most were never in the list.",
+              "check": "\"All characters\" reads its pages from the server, 25 at a time, with the count of every character the search finds (2026-12-19, tests only). Before, a search read the first 500 only: the test world has about 40,000 characters, most of them bots, so most were never in the list.",
               "proof": "tests"
             },
             {
@@ -1064,7 +1064,7 @@
               "proof": "tests"
             },
             {
-              "check": "The design merge makes a level or bundle with no design change a hard link to its retail file, not a copy. A second merge with no change leaves no temporary file and keeps the links and the made times; on the PC content folder two merges in a row did this (2026-11-16).",
+              "check": "The design merge makes a level or bundle with no design change a hard link to its retail file, not a copy. A second merge with no change leaves no temporary file and keeps the links and the made times; on the test machine content folder two merges in a row did this (2026-11-16).",
               "proof": "live"
             },
             {
@@ -1076,15 +1076,15 @@
               "proof": "tests"
             },
             {
-              "check": "`content-tool content migrate` moves an old flat folder: renames only, a merged file equal to its retail file becomes a hard link, and a run after a half-done run finishes the job. On the PC and the game VM all 123 files moved and `content status` shows all of them ok; the PC folder went from 3.0 GB to 2.3 GB (2026-11-16). Each moved file keeps its own file time, so a file older than its inputs stays old after the move (tests).",
+              "check": "`content-tool content migrate` moves an old flat folder: renames only, a merged file equal to its retail file becomes a hard link, and a run after a half-done run finishes the job. On both test setups all 123 files moved and `content status` shows all of them ok; the PC folder went from 3.0 GB to 2.3 GB (2026-11-16). Each moved file keeps its own file time, so a file older than its inputs stays old after the move (tests).",
               "proof": "live"
             },
             {
-              "check": "On the game VM the servers, the admin site agent and the status reporter start with the new layout with no new warning or error, and the reporter's status and leaderboards reports are accepted by the website (2026-11-16). A VM-only director config kept the removed `content_dir` key until 2026-11-16, so the director did not start and logins waited in the queue; the key is gone and the director runs.",
+              "check": "On the test server the servers, the admin site agent and the status reporter start with the new layout with no new warning or error, and the reporter's status and leaderboards reports are accepted by the website (2026-11-16). A test-server-only director config kept the removed `content_dir` key until 2026-11-16, so the director did not start and logins waited in the queue; the key is gone and the director runs.",
               "proof": "live"
             },
             {
-              "check": "A player logs in and plays on the game VM after the change, and an admin site Apply with a design file merges into the new layout.",
+              "check": "A player logs in and plays on the test server after the change, and an admin site Apply with a design file merges into the new layout.",
               "proof": "none"
             },
             {
@@ -1117,6 +1117,32 @@
             },
             {
               "check": "Live check of a server that runs on tables built only from the install: the tutorial, one breach, one invasion, one war, one expedition and one Outpost Rush match.",
+              "proof": "none"
+            }
+          ]
+        },
+        {
+          "name": "Test bots",
+          "proof": "tests",
+          "checks": [
+            {
+              "check": "The light bot `client-bot` logs in as the client does: it sends keys, the view and the camera, the server moves its body, and it uses no server program. 100 bots logged in from one program and each moved from its keys (2026-12-09).",
+              "proof": "bots"
+            },
+            {
+              "check": "The light bot plays the tutorial.",
+              "proof": "bots"
+            },
+            {
+              "check": "Its other activities (quests, gear, trade, houses, dungeons, player fights, wars) are not proven.",
+              "proof": "none"
+            },
+            {
+              "check": "At death's door the bot presses the give up key and asks to respawn after the server tells the death; it leaves a quest that killed it three times, goes round a wall it hit three times, stops when it hops at one place, and plays parts of the Catacombs, Outpost Rush and the gorgon raid (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: a bot wears the gear of its build, spends its points and fights with its abilities.",
               "proof": "none"
             }
           ]
@@ -1277,7 +1303,7 @@
               "proof": "none"
             },
             {
-              "check": "A body no longer walks into the terrain at a rise higher than the automatic step-up (2026-11-30, tests only). Bug: it took the step's ground-plane move at its old height, so a player on a steep slope stood under the terrain (VM 2026-11-30 05:46:18: 1.05 m under it at 8213.9 4979.8). A structure that low is still passed as before (the beach rocks of the retail captures). The real-level walk up that slope did not repeat the finding, so the fix is Inferred from the code and a test of a terrain step.",
+              "check": "A body no longer walks into the terrain at a rise higher than the automatic step-up (2026-11-30, tests only). Bug: it took the step's ground-plane move at its old height, so a player on a steep slope stood under the terrain (test server 2026-11-30 05:46:18: 1.05 m under it at 8213.9 4979.8). A structure that low is still passed as before (the beach rocks of the retail captures). The real-level walk up that slope did not repeat the finding, so the fix is Inferred from the code and a test of a terrain step.",
               "proof": "tests"
             },
             {
@@ -1373,8 +1399,8 @@
               "proof": "tests"
             },
             {
-              "check": "Players run the client's compiled Slayer script on the server (the CAGE action lists are for mobs and NPCs only). Not yet proven by a live test.",
-              "proof": "none"
+              "check": "Players run the client's compiled Slayer script on the server (the CAGE action lists are for mobs and NPCs only). Proven in play (2026-12-23): movement got much better with the switch.",
+              "proof": "live"
             },
             {
               "check": "A standing player gets the client's stand and then its run when a move key is held.",
@@ -1453,7 +1479,7 @@
               "proof": "none"
             },
             {
-              "check": "Authoritative movement and locomotion sync fixes from live traces (2026-12-05, tests and offline replay): sheathed and drawn Sprint_180 turns (slayer turn_180 + 11-tick root-motion curve, including across brief <=6 tick Nav_Stop gaps and sheathed 3-tick Nav_Stop + 1-tick Strafe CanTransition floor), 2D velocity turning (42/84/25 m/s^2) and reversal angle threshold (dot < -0.85), mid-dodge steering (0.10/tick from 0.167 s), post-dodge reversal braking (25 m/s^2), sheathed post-dodge camera-yaw 20 m/s^2 2D velocity blend and post-dodge/post-landing Sprint yaw snap, fast-dodge 0.500 s end with zero-speed no-key stop and back-dodge-to-forward sprint velocity reset, actionlist jump press/hold bits ((6,7)/(6,27)), mid-dodge jump block, JumpDelayTimer (0.20 s / 6 ticks), mid-air steering (100 deg/s yaw + liftoff/key blend), 30-deg Land_Sprint angle guard, post-step airborne/lifted read for zero-lag landing, dodge clearing active weapon-unsheathe layer 1, 6-record JUMP_LIFT_RECORDS, Exhausted slayer tag (1360/1296), weapon-swap Sprint timer preservation, Prone-to-Stand 23-record settle and prone yaw turning (0.20/tick), BackNav dodge.none entries across all stances, and Ice Storm tick-0 Aim idle / Incinerate 633 ms loop 3707 / Flame Thrower-to-Incinerate L1 clear & Nav_Stop stand fixes.",
+              "check": "Authoritative movement and locomotion sync fixes from live traces (2026-12-05, tests and offline replay): sheathed and drawn Sprint_180 turns (slayer turn_180 + 11-tick root-motion curve, including across brief <=6 tick Nav_Stop gaps and sheathed 3-tick Nav_Stop + 1-tick Strafe CanTransition floor), 2D velocity turning (42/84/25 m/s^2) and reversal angle threshold (`dot < -0.85`), mid-dodge steering (0.10/tick from 0.167 s), post-dodge reversal braking (25 m/s^2), sheathed post-dodge camera-yaw 20 m/s^2 2D velocity blend and post-dodge/post-landing Sprint yaw snap, fast-dodge 0.500 s end with zero-speed no-key stop and back-dodge-to-forward sprint velocity reset, actionlist jump press/hold bits ((6,7)/(6,27)), mid-dodge jump block, JumpDelayTimer (0.20 s / 6 ticks), mid-air steering (100 deg/s yaw + liftoff/key blend), 30-deg Land_Sprint angle guard, post-step airborne/lifted read for zero-lag landing, dodge clearing active weapon-unsheathe layer 1, 6-record JUMP_LIFT_RECORDS, Exhausted slayer tag (1360/1296), weapon-swap Sprint timer preservation, Prone-to-Stand 23-record settle and prone yaw turning (0.20/tick), BackNav dodge.none entries across all stances, and Ice Storm tick-0 Aim idle / Incinerate 633 ms loop 3707 / Flame Thrower-to-Incinerate L1 clear & Nav_Stop stand fixes.",
               "proof": "tests"
             },
             {
@@ -1469,7 +1495,7 @@
               "proof": "tests"
             },
             {
-              "check": "Bow aimed shot after a release (2026-12-05, tests and offline replay): when the attack key is not held, the reload now returns the upper body to the bow aim hold instead of the draw, as the game's action list does. The live replay measurement no longer counts normal own-state echoes as new animation starts. The newest replay still scores worse than the deployed live sim: open aim-layer, hatchet, musket, stairs, ability, and bind-warning defects remain. Not yet played live.",
+              "check": "Bow aimed shot after a release (2026-12-05, tests and offline replay): when the attack key is not held, the reload now returns the upper body to the bow aim hold instead of the draw, as the game's action list does. The live replay measurement no longer counts normal own-state echoes as new animation starts. The newest replay still scores worse than the live sim: open aim-layer, hatchet, musket, stairs, ability, and bind-warning defects remain. Not yet played live.",
               "proof": "tests"
             },
             {
@@ -1609,7 +1635,7 @@
               "proof": "tests"
             },
             {
-              "check": "The upper-body slot's rest starts again when the body starts an attack, a dodge, an ability, an emote or a gather, and keeps its start through runs, sprints, stops and idle, as retail (2026-12-16, retail bot; a retail count of every own state, 97 to 99.9 % for each of these). Hatchet window: missing 39-42 -> 22-23; sword: 55-57 -> 31-36.",
+              "check": "The upper-body slot's rest starts again when the body starts an attack, a dodge, an ability, an emote or a gather, and keeps its start through runs, sprints, stops and idle, as retail (2026-12-16, retail bot; a retail count of every own state, 97 to 99.9 % for each of these). Hatchet window: missing 39-42 to 22-23; sword: 55-57 to 31-36.",
               "proof": "bots"
             },
             {
@@ -1733,11 +1759,11 @@
               "proof": "tests"
             },
             {
-              "check": "A game pad's stick pulled back at a sprint plays the 180-degree sprint turn, as the keys do (2026-12-14, tests only). The game's stick test measures the stick against the body's own way. The server measured it against the way other players see, which a pad turns to the stick at once, so in a VM test the turn never played for a pad (none of 2,415 records with a tilted stick). A pad's record now reads the server body's own way. The keys are not changed.",
+              "check": "A game pad's stick pulled back at a sprint plays the 180-degree sprint turn, as the keys do (2026-12-14, tests only). The game's stick test measures the stick against the body's own way. The server measured it against the way other players see, which a pad turns to the stick at once, so in a test server play the turn never played for a pad (none of 2,415 records with a tilted stick). A pad's record now reads the server body's own way. The keys are not changed.",
               "proof": "tests"
             },
             {
-              "check": "A game pad's stick turns the run at the keys' turn rates (2026-12-14, tests only). Before, a stick turn changed the server's velocity in one record (136 degrees in a VM test).",
+              "check": "A game pad's stick turns the run at the keys' turn rates (2026-12-14, tests only). Before, a stick turn changed the server's velocity in one record (136 degrees in a test server play).",
               "proof": "tests"
             },
             {
@@ -1749,7 +1775,7 @@
               "proof": "tests"
             },
             {
-              "check": "A game pad's charged heavy attack sends retail's state and sequence (the rapier, 2026-12-14, a VM test against 10 retail keyboard heavies after a charge). Open: the server's lunge runs about one record behind retail's (about 0.3 m during the lunge), with keys and with a pad.",
+              "check": "A game pad's charged heavy attack sends retail's state and sequence (the rapier, 2026-12-14, a test server play against 10 retail keyboard heavies after a charge). Open: the server's lunge runs about one record behind retail's (about 0.3 m during the lunge), with keys and with a pad.",
               "proof": "none"
             },
             {
@@ -1869,7 +1895,7 @@
               "proof": "tests"
             },
             {
-              "check": "The sim's debug log names each change of the capsule sizes that fit where a player stands, with its place (2026-12-17, test). The inventory and storage (`Inventory_UI`, `ResizeType` `Default`) and a gather (`Gather`, `Crouch`) start only where their capsule fits. A Discord report (16 Dec, a self-hosted server on d762cdde): the inventory and storage closed at once and no gather started, on flat ground too, while moving worked; the same build works on the PC. The cause on that server needs its debug log.",
+              "check": "The sim's debug log names each change of the capsule sizes that fit where a player stands, with its place (2026-12-17, test). The inventory and storage (`Inventory_UI`, `ResizeType` `Default`) and a gather (`Gather`, `Crouch`) start only where their capsule fits. A Discord report (16 Dec, a self-hosted server on d762cdde): the inventory and storage closed at once and no gather started, on flat ground too, while moving worked; the same build works on the test machine. The cause on that server needs its debug log.",
               "proof": "tests"
             },
             {
@@ -2099,6 +2125,14 @@
             {
               "check": "The player's script keeps running when its target drops out of a record (2026-12-27, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "Open items of this list that are dated before 2026-12-22 were found in the earlier player code of the server. Players now run the client's own script; these items have not been checked again.",
+              "proof": "none"
+            },
+            {
+              "check": "A fall starts when the ground under the body ends, and a turning animation turns the body as in the client, so the first step after opposite sprint keys speeds up right (2026-12-27, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -2227,7 +2261,7 @@
               "proof": "live"
             },
             {
-              "check": "Other players' states go unreliable on channel 1 as retail's (on the VM since 2026-11-19, not checked live yet; the PC stack scripts still set `NW_RELIABLE_BUNDLES=1`): before, the VM stack scripts started the sims with NW_RELIABLE_BUNDLES=1, so a lost datagram held every later state about 230 ms until its resend (34 holds in a 2.5 min client trace).",
+              "check": "Other players' states go unreliable on channel 1 as retail's (on the test server since 2026-11-19, not checked live yet; the test setup scripts still set `NW_RELIABLE_BUNDLES=1`): before, the test server stack scripts started the sims with NW_RELIABLE_BUNDLES=1, so a lost datagram held every later state about 230 ms until its resend (34 holds in a 2.5 min client trace).",
               "proof": "none"
             },
             {
@@ -2500,7 +2534,7 @@
               "proof": "tests"
             },
             {
-              "check": "A controller's attack (the right trigger of any pad) starts an attack (tests only, 2026-11-17): the trigger shows the attack key held but no press, so the first held record since the key's release is the press. Live before the fix, a controller player's attacks started nothing (94 releases, 5 presses); the mouse of the same laptop hit. Live after that deploy, a controller player's swings still hit no mob: the server's body of a pad player did not walk (see Own movement). Live after the stick fix, a controller player killed a boar with light attacks; one charged heavy attack missed a boar 3.1 to 3.4 m straight ahead (Unknown: whether retail's reaches). Whether the other pad keys (heavy attack, dodge, block, abilities) arrive is not checked.",
+              "check": "A controller's attack (the right trigger of any pad) starts an attack (tests only, 2026-11-17): the trigger shows the attack key held but no press, so the first held record since the key's release is the press. Live before the fix, a controller player's attacks started nothing (94 releases, 5 presses); the mouse of the same laptop hit. Live after that update, a controller player's swings still hit no mob: the server's body of a pad player did not walk (see Own movement). Live after the stick fix, a controller player killed a boar with light attacks; one charged heavy attack missed a boar 3.1 to 3.4 m straight ahead (Unknown: whether retail's reaches). Whether the other pad keys (heavy attack, dodge, block, abilities) arrive is not checked.",
               "proof": "tests"
             },
             {
@@ -2589,6 +2623,22 @@
             },
             {
               "check": "An area hit names a body part that the mob has (2026-12-27, tests, not played): the client draws the damage number at that part. Before, hammer area hits on a lion named the torso it does not have, and showed no number.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open items of this list that are dated before 2026-12-22 were found in the earlier player code of the server. Players now run the client's own script; these items have not been checked again.",
+              "proof": "none"
+            },
+            {
+              "check": "Swings and shots meet the hit parts of a mob where its pose shows them, and each part follows its own animation clip (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Grit works as on retail: a hit that grit holds gives no reaction, no push and no knockdown; only a guard break gets through. A level 10 hit still shakes a small flinch, and the length of a light stagger is right (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Some hits land in a dodge and on an immune mob, as the game data says; other burns, poisons and siege areas miss there. The Immune text goes to the attacker and names the target (2026-12-27, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -2784,7 +2834,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open: Meteor Shower and Ice Storm (their shot actions are reached by no parsed fragment transition) and the Ice Pylon (needs its placed pylon). The bow's Penetrating Shot hits only the first mob (retail pierces; the data field that turns piercing on is Unknown), and Splinter Shot's splinters are not built (source Unknown).",
+              "check": "Open: Meteor Shower (its shot action was reached by no parsed fragment transition in the earlier player code; not checked since players run the client's script). The bow's Penetrating Shot hits only the first mob (retail pierces; the data field that turns piercing on is Unknown), and Splinter Shot's splinters are not built (source Unknown).",
               "proof": "none"
             },
             {
@@ -2824,12 +2874,8 @@
               "proof": "tests"
             },
             {
-              "check": "A shot that meets the top of a body is a head shot: crit damage and the `Headshot` flag, never `Crit` (retail: 346 head shots).",
+              "check": "A head shot is decided when the shot lands, by the part of the mob's posed body that the shot touches first: crit damage and the `Headshot` flag, never `Crit` (2026-12-27, tests, not played).",
               "proof": "tests"
-            },
-            {
-              "check": "Where the head starts on each creature is Inferred (the top 15 % of its body).",
-              "proof": "none"
             },
             {
               "check": "Spell entities use the component numbers of their own slice (tests only, 2026-11-11): each slice numbers its states its own way (the upgraded Flail Slam: position 2, spell state 4). The server sent the spell state on component 1 for every slice, so 194 of 1,109 spells sent it to the wrong component, and the Flail Slam crashed the client. The table now keeps the spell, ownership and position components per slice, and a slice with a state the captures give no bytes for (54 spells: vitals or animation) spawns no entity.",
@@ -2904,7 +2950,7 @@
               "proof": "tests"
             },
             {
-              "check": "An aimed bow shot draws on the press and shoots on the release, never on a hold (live 2026-11-17: all 7 bow shots after the deploy hit the boar; retail: 4,885 bow shots of 42 ledgers). Live before the fix, the hold shot 0.23 s after the press and the next presses were dropped for 1.8 s.",
+              "check": "An aimed bow shot draws on the press and shoots on the release, never on a hold (live 2026-11-17: all 7 bow shots after the update hit the boar; retail: 4,885 bow shots of 42 ledgers). Live before the fix, the hold shot 0.23 s after the press and the next presses were dropped for 1.8 s.",
               "proof": "live"
             },
             {
@@ -2956,7 +3002,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open: Ice Pylon is not built (the server casts only its regen spell; the pylon and its shots do not exist). The void gauntlet has no block animation: no retail capture holds one. Flame Thrower was checked against the client data: it is a toggle (the key again, the block key or empty mana ends it), and the server does that.",
+              "check": "Open: the void gauntlet has no block animation: no retail capture holds one. Flame Thrower was checked against the client data: it is a toggle (the key again, the block key or empty mana ends it), and the server does that.",
               "proof": "none"
             },
             {
@@ -3188,11 +3234,11 @@
               "proof": "tests"
             },
             {
-              "check": "An ice gauntlet heavy plays out to its end; a held key after it charges no light cast, only a new press charges before its end (2026-12-11, tests). Game VM 2026-12-11: a light cast came after each held heavy.",
+              "check": "An ice gauntlet heavy plays out to its end; a held key after it charges no light cast, only a new press charges before its end (2026-12-11, tests). Test server 2026-12-11: a light cast came after each held heavy.",
               "proof": "tests"
             },
             {
-              "check": "The keys move the body through a great axe Whirlwind, as on the client (2026-12-11, tests). Game VM 2026-12-11: the client moved about 3 m through the spin, the server not, and pulled the player back.",
+              "check": "The keys move the body through a great axe Whirlwind, as on the client (2026-12-11, tests). Test server 2026-12-11: the client moved about 3 m through the spin, the server not, and pulled the player back.",
               "proof": "tests"
             },
             {
@@ -3290,6 +3336,22 @@
             {
               "check": "The cooldown perks of worn gear cut the ability cooldowns as in the client (2026-12-27, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "Open items of this list that are dated before 2026-12-22 were found in the earlier player code of the server. Players now run the client's own script; these items have not been checked again.",
+              "proof": "none"
+            },
+            {
+              "check": "A shot meets a mob when it lands: it flies and hits the first thing on its way, where that thing is then, and a lobbed shot stops where its arc meets something (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "The Ice Pylon stands and shoots, its frost reaches friends, and ice ground gives frost one time (2026-12-22 and 2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "The third arrow of Rapid Shot, the shapes of a dagger ability and of a heart rune, and the range of the shrapnel upgrade follow the game data (2026-12-27, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -3322,8 +3384,8 @@
               "proof": "none"
             },
             {
-              "check": "Passive ability triggers apply and remove effects since 2026-11-09 (code only: the trigger and effect parse has tests, the sim side has none).",
-              "proof": "code"
+              "check": "Passive ability triggers apply and remove their effects (2026-11-09, tests, not seen live).",
+              "proof": "tests"
             },
             {
               "check": "Reward bonus columns (tests only, 2026-11-11): held effects raise tradeskill, weapon mastery, standing, faction and azoth gains by their share (a gather token doubles Skinning, a weapon token doubles both masteries, a territory token doubles standing, as retail with the boost tokens), gathering yield and luck, crafting luck, and give their loot tags.",
@@ -3350,19 +3412,19 @@
               "proof": "tests"
             },
             {
-              "check": "Armor and resistances count on the burn, poison or bleed that a creature's hit gives, and its size comes from the creature's plain hit (built 2026-12-27, not played). An effect that no hit gave takes no armor, as on retail. It stays right when the creature is gone, and thorns give back a share of the player's own hit.",
-              "proof": "code"
+              "check": "Armor and resistances count on the burn, poison or bleed that a creature's hit gives, and its size comes from the creature's plain hit (2026-12-27, tests, not played). An effect that no hit gave takes no armor, as on retail. It stays right when the creature is gone, and thorns give back a share of the player's own hit.",
+              "proof": "tests"
             },
             {
-              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (built 2026-12-27, not played). A ground that is off at the start stays off until the level turns it on, such as the portals of the Tempest's Heart and the plates of the sand worm. The ground of a gate, such as the lava of the Great Cleave, follows the present state of its gate.",
-              "proof": "code"
+              "check": "Harmful grounds of the levels, of encounters and of creature spells reach the players that the game data names: poison pools, lava, curses, sandstorms (2026-12-27, tests, not played). A ground that is off at the start stays off until the level turns it on, such as the portals of the Tempest's Heart and the plates of the sand worm. The ground of a gate, such as the lava of the Great Cleave, follows the present state of its gate.",
+              "proof": "tests"
             },
             {
-              "check": "A kill pit of an expedition kills a player at once, past death's door, and the death message names no killer (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "A kill pit of an expedition kills a player at once, past death's door, and the death message names no killer (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
-              "check": "Harmful grounds that a creature carries with it, and grounds that only reach creatures, do nothing yet (2026-12-27, not done).",
+              "check": "Harmful grounds that only reach creatures do nothing yet (2026-12-27, not done).",
               "proof": "none"
             },
             {
@@ -3387,7 +3449,7 @@
             },
             {
               "check": "An effect area takes its `m_removeStatusEffects` from a player once at the entry, before it gives its own effects (the coastal areas take `Breath`), as the client's area server code does.",
-              "proof": "code"
+              "proof": "tests"
             },
             {
               "check": "A player in several overlapping effect areas holds one effect whose count is the number of areas that gave it: leaving one lowers the count, the last one ends the effect, and the next entry counts from 1 again (retail Everfall curse patches).",
@@ -3402,8 +3464,8 @@
               "proof": "tests"
             },
             {
-              "check": "Not built: the mutation curse meter (a game mode meter of its own: each second it rises by one for each player in combat, each ability a player uses takes one off, and when full a Weary zone is cast on every player). It needs the expedition's game mode entity, which is not built yet. Mobs take no afflictions on retail (no action plays the rapier and club attack that has them) and the block absorb cells are on no worn item.",
-              "proof": "none"
+              "check": "The mutation curse meter: each second it rises by one for each player in combat, each ability a player uses takes one off, and a full meter casts a Weary zone on every player (tests, not played). Mobs take no afflictions on retail (no action plays the rapier and club attack that has them) and the block absorb cells are on no worn item.",
+              "proof": "tests"
             },
             {
               "check": "Passive triggers built from retail captures (2026-11-29, tests only): on a hit taken while invulnerable, a crit taken, a consumable used, a weapon swap, a status effect applied, an ability performed and after it, a heal of another player, an execute. A passive's `AbilitySpecific` removal now removes its listed effects.",
@@ -3427,6 +3489,14 @@
             },
             {
               "check": "The effect of the Stifling amulet and shoes is there only while the player is silenced, and the haste of the ice gauntlet's frost only in the frost (2026-12-26, tests, not played), as the player's script says. Before, the server and the script both ran the effect, so its icon blinked.",
+              "proof": "tests"
+            },
+            {
+              "check": "Effect groups have limits on their sum, as on retail: weaken stops at half, armor rend at 0.7, haste at 1.4 and slow at 0.5 (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "A burn, poison or bleed ticks after one beat, a new hit keeps the beat, an instant effect hits mobs, and passives count the stacks on the target (2026-12-27, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -3452,12 +3522,12 @@
               "proof": "tests"
             },
             {
-              "check": "Only a mob's finisher, a boss's victory, or an area, shot or beam that the game data allows ends a downed player; ordinary moves do nothing to them (built 2026-12-27, not played). Retail: ordinary moves reached a downed player 72 times and ended none.",
-              "proof": "code"
+              "check": "Only a mob's finisher, a boss's victory, or an area, shot or beam that the game data allows ends a downed player; ordinary moves do nothing to them (2026-12-27, tests, not played). Retail: ordinary moves reached a downed player 72 times and ended none.",
+              "proof": "tests"
             },
             {
-              "check": "A mob keeps a dead player as its target over a server border too, and lets go when the player is gone, is moved away or lives again (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "A mob keeps a dead player as its target over a server border too, and lets go when the player is gone, is moved away or lives again (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
               "check": "Live check of death's door.",
@@ -3488,27 +3558,31 @@
               "proof": "tests"
             },
             {
-              "check": "A downed player gives up with the give up key, from 3 s after the fall on, dies at once and can respawn (built 2026-12-27, not played). Retail: 176 of 176 deaths 3 to 5 s after a fall came with this key press. Before, the server waited for a call (3897) that no retail capture has, so the key did nothing.",
-              "proof": "code"
+              "check": "A downed player gives up with the give up key, from 3 s after the fall on, dies at once and can respawn (2026-12-27, tests, not played). Retail: 176 of 176 deaths 3 to 5 s after a fall came with this key press. Before, the server waited for a call (3897) that no retail capture has, so the key did nothing.",
+              "proof": "tests"
             },
             {
-              "check": "A downed player in water dies at once (built 2026-12-27, not played). Retail: 3 of 3 deaths in deep water had no death's door, and none of 371 stays at death's door was in deep water.",
-              "proof": "code"
+              "check": "A downed player in water dies at once (2026-12-27, tests, not played). Retail: 3 of 3 deaths in deep water had no death's door, and none of 371 stays at death's door was in deep water.",
+              "proof": "tests"
             },
             {
               "check": "A burn, poison or bleed does not end a downed player, and a siege weapon's shot does (tests ran 2026-12-27, not played). Retail: none of 45 hits that ended a downed player was damage over time. The game data sets no such shot to spare a downed player.",
               "proof": "tests"
             },
             {
-              "check": "The death message names the one who put the player down when the player gives up or the time ends, and the finisher when a hit ends it (built 2026-12-27, not played). Retail: 143 of 150 deaths.",
-              "proof": "code"
+              "check": "The death message names the one who put the player down when the player gives up or the time ends, and the finisher when a hit ends it (2026-12-27, tests, not played). Retail: 143 of 150 deaths.",
+              "proof": "tests"
             },
             {
-              "check": "The death recap of a player who was killed by a player shows the name, the company and its crest, the icon, the PvP rank and the weapon with its perks, and how long the player lived since the last respawn (built 2026-12-27, not played). Not done: the best survival time is not saved, and a killer in the area of another server shows no company, weapon or rank. The PvP rank is always 0 until the PvP track gives ranks.",
-              "proof": "code"
+              "check": "The death recap of a player who was killed by a player shows the name, the company and its crest, the icon, the PvP rank and the weapon with its perks, and how long the player lived since the last respawn (2026-12-27, tests, not played). Not done: the best survival time is not saved, and a killer in the area of another server shows no company, weapon or rank. The PvP rank is always 0 until the PvP track gives ranks.",
+              "proof": "tests"
             },
             {
               "check": "The respawn points, town points, shrine points and inn names come from the level's own objects (2026-12-23, tests). Before, they were three lists in the server's code. A dead player whose client names no point comes back at the nearest town, outpost, shrine or permanent camp.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob whose behaviour reads it falls to death's door first, and the client sees it; a kill pit or deadly fall kills at once, also through a cutscene shield (2026-12-27, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -3637,7 +3711,7 @@
         },
         {
           "name": "PvP reward track",
-          "proof": "code",
+          "proof": "tests",
           "checks": [
             {
               "check": "PvP experience counts: the server holds the points of the PvP rank, also past the full track, and the rank is saved and goes with a player to the next sim (tests ran 2026-12-27, not played).",
@@ -3699,7 +3773,7 @@
               "proof": "tests"
             },
             {
-              "check": "Breaches on the world map (map data state) and the contribution state are not sent.",
+              "check": "The contribution state is not sent to the map (breaches show on the world map since 2026-12-12).",
               "proof": "none"
             },
             {
@@ -3715,8 +3789,8 @@
               "proof": "tests"
             },
             {
-              "check": "Invasions need the war board, roster, war instance and forts (package 9).",
-              "proof": "none"
+              "check": "Invasions run with the war board, roster, war instance and forts; ten bots played one (2026-11-23). Not played with the game client.",
+              "proof": "bots"
             },
             {
               "check": "A few odd records.",
@@ -3771,11 +3845,11 @@
               "proof": "tests"
             },
             {
-              "check": "A mob that blocks shows its health going down after its first block. Game VM 2026-12-11: a pistoleer's health bar stopped at 3/4 after its first block, while the server took its health down to 0. On the PC the same sentry was fought in two lives with a client trace of each health value it took: both bars were right. Cause Unknown.",
+              "check": "A mob that blocks shows its health going down after its first block. Test server 2026-12-11: a pistoleer's health bar stopped at 3/4 after its first block, while the server took its health down to 0. On the test machine the same sentry was fought in two lives with a client trace of each health value it took: both bars were right. Cause Unknown.",
               "proof": "none"
             },
             {
-              "check": "A fleeing mob lands no contact hit: a run away from its target drops its trample hits (2026-12-11, tests; live on the PC the same day, one trample per charge). Game VM 2026-12-11: a bison whose flight ended at once trampled the player beside it each tick, up to 1,710 hits from one bison.",
+              "check": "A fleeing mob lands no contact hit: a run away from its target drops its trample hits (2026-12-11, tests; live on the test machine the same day, one trample per charge). Test server 2026-12-11: a bison whose flight ended at once trampled the player beside it each tick, up to 1,710 hits from one bison.",
               "proof": "live"
             },
             {
@@ -3969,8 +4043,8 @@
               "proof": "tests"
             },
             {
-              "check": "Not run: beams, boss-to-helper triggers, orders, tree projectiles (no capture).",
-              "proof": "none"
+              "check": "Beams, boss-to-helper triggers, orders and tree projectiles run (2026-12-26 and 2026-12-27, tests, not played; no capture shows all of them).",
+              "proof": "tests"
             },
             {
               "check": "Not seen in the game yet: the homing in attacks, the way search, the town gate marks, the event respawn times (2026-11-10).",
@@ -4009,12 +4083,12 @@
               "proof": "tests"
             },
             {
-              "check": "One remaining mob tree (`trial_quest_dracula_boss_lillith_base_overrides`) and 21 encounter managers, hazards and relics have no stand-in tree yet.",
+              "check": "Some encounter managers, hazards and relics still have no stand-in tree (not counted again since the boss fight work of 2026-12-27), and neither has the mob tree `trial_quest_dracula_boss_lillith_base_overrides`.",
               "proof": "none"
             },
             {
-              "check": "Mob shots of the tree (`SpawnProjectile`) as the projectile entity retail sends (owner mob, the mob's damage table, ammo id on AI bows).",
-              "proof": "none"
+              "check": "Mob shots of the tree go out as the projectile entity that retail sends, and leave what retail leaves (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
               "check": "Mob passives (`AIAbilityTable`): no link from a mob to its table was found yet.",
@@ -4061,7 +4135,7 @@
               "proof": "tests"
             },
             {
-              "check": "A mob that cannot walk home stays in a leash reset (bot soak, 2026-11-21: five mobs looped for more than 30 minutes where the floor ahead was missing). The game data names stuck fixes (move left, move right, teleport a little) and a give-up choice; their values are Unknown: not done.",
+              "check": "A mob that can not get back to its place dies there, and a patrol mob with no way home is made new after two minutes. Not done: the stuck fixes of the game data (move left, move right, teleport a little); their values are Unknown.",
               "proof": "none"
             },
             {
@@ -4197,7 +4271,7 @@
               "proof": "tests"
             },
             {
-              "check": "Not done: a boss action that aims at a marker of its arena, such as the middle of the room. The server does not hold these markers as objects, so the parts of a fight that wait for one do not start.",
+              "check": "Not checked for every boss: a boss action that aims at a marker of its arena, such as the middle of the room. The marks of some fights stand with them now.",
               "proof": "none"
             },
             {
@@ -4289,31 +4363,31 @@
               "proof": "tests"
             },
             {
-              "check": "Mobs think again once a second, and at once when they are hit or get a new target, as in the retail recordings (2026-12-26, built, not played). A move that runs asks its own rule if it may go on. Before, each new plan read the start rule and cut good moves.",
+              "check": "Mobs think again once a second, and at once when they are hit or get a new target, as in the retail recordings (2026-12-26, tests, not played). A move that runs asks its own rule if it may go on. Before, each new plan read the start rule and cut good moves.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob that finds no way to a player gives up (2026-12-26, tests, not played). Before, it started its run again up to 13 times a second.",
               "proof": "code"
             },
             {
-              "check": "A mob that finds no way to a player gives up (2026-12-26, built, not played). Before, it started its run again up to 13 times a second.",
-              "proof": "code"
+              "check": "A mob does not react to a step that the player makes in the last 0.3 s of its attack, as on retail (2026-12-26, tests, not played). Before, it knew the new place at once and ran too early.",
+              "proof": "tests"
             },
             {
-              "check": "A mob does not react to a step that the player makes in the last 0.3 s of its attack, as on retail (2026-12-26, built, not played). Before, it knew the new place at once and ran too early.",
-              "proof": "code"
+              "check": "Bosses start the moves that belong to a share of their health, and each boss gets its own stage keys (2026-12-26, tests, not played). In ten recorded fights the move starts within 0.2 s of retail.",
+              "proof": "tests"
             },
             {
-              "check": "Bosses start the moves that belong to a share of their health, and each boss gets its own stage keys (2026-12-26, built, not played). In ten recorded fights the move starts within 0.2 s of retail.",
-              "proof": "code"
+              "check": "Creatures whose behaviour is in no game file fight as measured in recorded retail fights: 26 kinds of behaviour, each nearer to retail on fights it was not measured from (2026-12-26, tests, not played). 68 more have no proof of a better fight, so they keep the simple one.",
+              "proof": "tests"
             },
             {
-              "check": "Creatures whose behaviour is in no game file fight as measured in recorded retail fights: 26 kinds of behaviour, each nearer to retail on fights it was not measured from (2026-12-26, built, not played). 68 more have no proof of a better fight, so they keep the simple one.",
-              "proof": "code"
-            },
-            {
-              "check": "Not done: a mob's behaviour does not see the things that its encounter places (runes, marks, floor points). About 50 boss kinds look for such things and use their own target instead, and the Ice Guardian of the solo trials stands still because of it (found 2026-12-26).",
+              "check": "Not checked for every boss: a mob's behaviour that looks for things its encounter places (runes, marks, floor points). About 50 boss kinds look for such things (found 2026-12-26). The Ice Guardians of the solo trials now fight from their own move list.",
               "proof": "none"
             },
             {
-              "check": "Mobs finish their idle, and wide bosses end a run at the player's body (2026-12-26, built, not played). Before, both could start again in every tick.",
+              "check": "Mobs finish their idle, and wide bosses end a run at the player's body (2026-12-26, tests, not played). Before, both could start again in every tick.",
               "proof": "code"
             },
             {
@@ -4329,36 +4403,36 @@
               "proof": "tests"
             },
             {
-              "check": "A vampire that calls a meatbag eats of it and gets its power for the rest of the fight (built 2026-12-27, not played). The eaten meatbag gets a quarter more health for 30 seconds, as on retail.",
-              "proof": "code"
+              "check": "A vampire that calls a meatbag eats of it and gets its power for the rest of the fight (2026-12-27, tests, not played). The eaten meatbag gets a quarter more health for 30 seconds, as on retail.",
+              "proof": "tests"
             },
             {
-              "check": "A mob that can not get back to its place dies there, as on retail, and nobody gets the credit when the game data says so. A move of rage or a blast that kills its mob does so (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "A mob that can not get back to its place dies there, as on retail, and nobody gets the credit when the game data says so. A move of rage or a blast that kills its mob does so (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
-              "check": "Called mobs die when their caller has lost its target, dies or resets, also by the order of a hit reaction or of a death move (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "Called mobs die when their caller has lost its target, dies or resets, also by the order of a hit reaction or of a death move (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
-              "check": "Creatures count the stacks of an effect, such as the hits that a gorilla boss takes before it changes its move (built 2026-12-27, not played). Not done: the auras that tell two boss guards who stands near them.",
-              "proof": "code"
+              "check": "Creatures count the stacks of an effect, such as the hits that a gorilla boss takes before it changes its move (2026-12-27, tests, not played). Not done: the auras that tell two boss guards who stands near them.",
+              "proof": "tests"
             },
             {
-              "check": "A bomber with a lit fuse that is hit from behind falls forward, explodes and dies, as in 96 retail plays. A bomber that explodes by itself does not fall down after it, and its body goes after 7 s, as in 85 of 91 retail deaths. A hit that does no harm does not light it (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "A bomber with a lit fuse that is hit from behind falls forward, explodes and dies, as in 96 retail plays. A bomber that explodes by itself does not fall down after it, and its body goes after 7 s, as in 85 of 91 retail deaths. A hit that does no harm does not light it (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
-              "check": "Goats, sheep, cows and about 100 more creatures have the body size of the game data, and a player runs through a creature that the game lets players pass (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "Goats, sheep, cows and about 100 more creatures have the body size of the game data, and a player runs through a creature that the game lets players pass (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
-              "check": "An effect that raises or lowers the most health of a creature works in a fight too: the creature keeps its share of health when the effect starts, and goes back when it ends (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "An effect that raises or lowers the most health of a creature works in a fight too: the creature keeps its share of health when the effect starts, and goes back when it ends (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
-              "check": "A creature's spell that jumps from target to target takes as many targets, one after the other, as the game data says (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "A creature's spell that jumps from target to target takes as many targets, one after the other, as the game data says (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
               "check": "A mob in a fight that stands still sends its place every 66 ms, as on retail (2026-12-27, tests, not played). Before, it sent it every 333 ms, so the client drew it late and its hits looked like they came from far.",
@@ -4366,6 +4440,30 @@
             },
             {
               "check": "A pouncing gorilla, lion, raven or werewolf flies to the place it picked and faces it (2026-12-27, tests, not played): the path is the median of the retail leaps of each kind. Before, it jumped in place.",
+              "proof": "tests"
+            },
+            {
+              "check": "Spells of creatures bring what retail shows: walls, waves, a root prison, the emerge blast of a sandworm, auras, totems, rains and thrown spells; things can break or walk, and they stand as long as their boss (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Shots of creatures leave things behind: eggs hatch, sleep clouds walk, pools lie where shots land, and ice blasts and barrels act; archers, throwers and mages shoot the ammunition of their animation (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Creatures carry their own areas: wolves poison or slow who stands beside them, cursed totems rend and nests blight; the area stops when the creature dies (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Effects, volumes and triggers of mobs do their work: moves of the behaviour give their status effects, damage areas beat in time, trails lie behind their mob, sun beams of bosses run and the death of a creature does its deeds (2026-12-26 and 2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Mobs use standing gates and bridges, skeletons stand up from their door, a spawn under the terrain is lifted, and no mob goes up onto a closed spot (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Creatures can hang on the joints of a boss, and the rounds of the echidna, the attacks of the jesters and the walking torrent of the seraph are timed as on retail (2026-12-27, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -4498,7 +4596,7 @@
               "proof": "live"
             },
             {
-              "check": "Temple door and growth explode (level not yet checked).",
+              "check": "The growth explosion in the tutorial level (level not yet checked).",
               "proof": "none"
             },
             {
@@ -4911,11 +5009,11 @@
               "proof": "none"
             },
             {
-              "check": "A player bot plays the Monarch's Bluffs main story from Fragments of Truth to its end (`12A_MSQ_09` to `12A_MSQ_26`), and each quest completes (bots on the PC stack, 2026-11-16). In Lost Legacy the bot enters the Gawain trial, fights the trial's own Gawain, takes the crown and turns in; the server gives the main story's meta achievement. In A Pirate's Plan and Broken Oath the bot kills the named mobs and takes the quest items from their loot bags (bots, 2026-11-17).",
+              "check": "A player bot plays the Monarch's Bluffs main story from Fragments of Truth to its end (`12A_MSQ_09` to `12A_MSQ_26`), and each quest completes (bots on the test setup, 2026-11-16). In Lost Legacy the bot enters the Gawain trial, fights the trial's own Gawain, takes the crown and turns in; the server gives the main story's meta achievement. In A Pirate's Plan and Broken Oath the bot kills the named mobs and takes the quest items from their loot bags (bots, 2026-11-17).",
               "proof": "bots"
             },
             {
-              "check": "A player bot plays the whole Monarch's Bluffs main story from the beach (`12_getoffbeach`) to `12A_MSQ_26_ToYonas`: all 32 quests complete (bots on the PC stack, 2026-11-21). 14 Monarch's Bluffs side quests complete too.",
+              "check": "A player bot plays the whole Monarch's Bluffs main story from the beach (`12_getoffbeach`) to `12A_MSQ_26_ToYonas`: all 32 quests complete (bots on the test setup, 2026-11-21). 14 Monarch's Bluffs side quests complete too.",
               "proof": "bots"
             },
             {
@@ -5177,6 +5275,10 @@
             {
               "check": "Brightwood's Yonas retreat encounter ends when its 10 wave mobs die and sends `99B_MSQ_05_YonasRetreat_WaveComplete` (2026-12-17, test on the real script). A player who comes into a running encounter's volume now gets its participant tracker's added event (`99B_MSQ_05_YonasRetreatProx_Added`) once (2026-12-17, tests). Bug (Discord): `99B_MSQ_05_findingfort` stayed at its step after the waves, because its step before the success event waits for that added event and the server never sent it. Retail (`99b_msq_05_findingfort` 127.894 s): the step ended as the player came 29.9 m from the root; the detection sphere is 30 m. Needs a `dungeon-scripts` content rebuild. Not played live yet.",
               "proof": "tests"
+            },
+            {
+              "check": "A tomb of Brimstone Sands that opens stands up a guard, so the ghosts of the bath salts quest are there to kill (2026-12-27, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -5265,6 +5367,10 @@
             {
               "check": "A weapon key or the swap key changes the weapon in a hit reaction too (2026-11-26, tests only). Before, the server did not read these keys in a hit reaction: the client held the other weapon than the server, and the ability keys used the wrong weapon and its cooldowns (live 2026-11-26). Retail, 1,220 captures: 46 of 55 such presses changed the weapon before the reaction ended, with the same delay as outside a reaction. Not checked: the sheathe key in a hit reaction (no retail case), and the block after a swap.",
               "proof": "tests"
+            },
+            {
+              "check": "Weapon tree upgrades run all their rules, also the ones with no event; perks run the rest of their rules (taunts, refunds, leg shots, potency, consumable heals, removed debuffs), and perk numbers grow with the gear score (2026-12-22, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -5351,7 +5457,7 @@
             },
             {
               "check": "A swap of the two weapon options clears the ammo of both options, as retail does (2026-12-12, 8 swaps in 5 retail captures). Before, the old ammo times stayed.",
-              "proof": "code"
+              "proof": "tests"
             },
             {
               "check": "Gemstone dusts and oakflesh balms take effect from a quick slot. The player script uses the item now; the older code for their use time is gone. No test uses a dust or a balm, and nobody has played it.",
@@ -5359,6 +5465,14 @@
             },
             {
               "check": "A quick slot whose last item was used stays in the list as an empty slot (2026-12-26, tests, not played), as in the retail recordings, so the bar shows it empty and the next stack fills it. Before, the old item stayed on the bar and could not be removed.",
+              "proof": "tests"
+            },
+            {
+              "check": "Gear sets: a player saves, renames and clears them and puts one on at a gear set spot; they stay over a login (2026-12-22, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "In the player's own house a chest opens the town storage; a guest gets nothing (2026-12-22, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -6047,7 +6161,7 @@
               "proof": "live"
             },
             {
-              "check": "Live 2026-11-15 on the game VM: a level 16 character placed a camp (tier 2, `CampT2`) right after a login, built it, and its `BindCamp` event fired. Not seen yet: the respawn at the camp, the camp crafting station, a camp placed without its materials.",
+              "check": "Live 2026-11-15 on the test server: a level 16 character placed a camp (tier 2, `CampT2`) right after a login, built it, and its `BindCamp` event fired. Not seen yet: the respawn at the camp, the camp crafting station, a camp placed without its materials.",
               "proof": "live"
             },
             {
@@ -6105,7 +6219,7 @@
               "proof": "tests"
             },
             {
-              "check": "Live check of the change mount screen (store answer) and of mount food from a quick slot. Unknown: a dismount on a hit while idle (no retail capture shows one), town exclusion areas and forced walk, the trample message (6731), charm multipliers, the quest's required level (1 or 20).",
+              "check": "Live check of mount food from a quick slot. Unknown: a dismount on a hit while idle (no retail capture shows one), town exclusion areas and forced walk, the trample message (6731), charm multipliers, the quest's required level (1 or 20).",
               "proof": "none"
             },
             {
@@ -6503,7 +6617,7 @@
               "proof": "tests"
             },
             {
-              "check": "Things that a creature's spell puts down in a mutated run, such as the cores of the corrupted naga, keep their plain health, as in two retail runs (built 2026-12-27, not played).",
+              "check": "Things that a creature's spell puts down in a mutated run, such as the cores of the corrupted naga, keep their plain health, as in two retail runs (2026-12-27, tests, not played).",
               "proof": "code"
             },
             {
@@ -6563,7 +6677,7 @@
               "proof": "tests"
             },
             {
-              "check": "The content build makes the collision files of the 12 expedition levels (2026-11-21, tests): a slice's entities stand in the space of its top entity, and the top entity stands where the capital puts the slice. Against the retail own places of the shared retail capture recordings of 11 expeditions, 80 to 87 percent stand on the floor within 0.1 m (Windsward 33,468 of 41,456; it was 22,027 before the rule, with 10,168 places over no floor, now 0), and the tutorial and open world files did not get worse. A Windsward instance sim now starts with its file on the PC and on the game VM (2,508 solids, 72 mobs, no errors). `nw_dungeon_dunwood_02` has no retail capture.",
+              "check": "The content build makes the collision files of the 12 expedition levels (2026-11-21, tests): a slice's entities stand in the space of its top entity, and the top entity stands where the capital puts the slice. Against the retail own places of the shared retail capture recordings of 11 expeditions, 80 to 87 percent stand on the floor within 0.1 m (Windsward 33,468 of 41,456; it was 22,027 before the rule, with 10,168 places over no floor, now 0), and the tutorial and open world files did not get worse. A Windsward instance sim now starts with its file on both test setups (2,508 solids, 72 mobs, no errors). `nw_dungeon_dunwood_02` has no retail capture.",
               "proof": "tests"
             },
             {
@@ -6607,7 +6721,7 @@
               "proof": "bots"
             },
             {
-              "check": "Only one instance sim starts at a time (2026-11-23, bots): two or three loading a level at once froze the PC. Every expedition, trial and game mode run of the night started this way.",
+              "check": "Only one instance sim starts at a time (2026-11-23, bots): two or three loading a level at once froze the machine. Every expedition, trial and game mode run of the night started this way.",
               "proof": "bots"
             },
             {
@@ -6691,7 +6805,7 @@
               "proof": "tests"
             },
             {
-              "check": "A trial or expedition on the open world level has its respawn points as retail (2026-12-19, tests only; live bug 2026-12-19, game VM). Bug: a player who died in the Lost Legacy trial (`QuestGawain`) came back at an open world camp 270 m away, outside the trial's area, under the ground the client had loaded; three relogs and the unstuck kept it there. Cause: the sim gave no respawn points to a run on the open world level. A run's points are now the level's points in its map's frame (`WorldBounds`): one for each of the 14 open world trials, 6 for Ebonscale, as retail (`QuestSeraphim`: three respawns on the open world's point at 4879.51 5202.16 97.49). The exit was right: retail and our server both put the player back where it entered (Lost Legacy, 6825.8 2901.9 77.2). Retail Dracula trial (own level, `To-Face-the-End-1`): seven respawns landed on its level's two points, the same rule. Every trial, raid trial and expedition of build 25810808 has at least one point in its frame.",
+              "check": "A trial or expedition on the open world level has its respawn points as retail (2026-12-19, tests only; live bug 2026-12-19, test server). Bug: a player who died in the Lost Legacy trial (`QuestGawain`) came back at an open world camp 270 m away, outside the trial's area, under the ground the client had loaded; three relogs and the unstuck kept it there. Cause: the sim gave no respawn points to a run on the open world level. A run's points are now the level's points in its map's frame (`WorldBounds`): one for each of the 14 open world trials, 6 for Ebonscale, as retail (`QuestSeraphim`: three respawns on the open world's point at 4879.51 5202.16 97.49). The exit was right: retail and our server both put the player back where it entered (Lost Legacy, 6825.8 2901.9 77.2). Retail Dracula trial (own level, `To-Face-the-End-1`): seven respawns landed on its level's two points, the same rule. Every trial, raid trial and expedition of build 25810808 has at least one point in its frame.",
               "proof": "tests"
             },
             {
@@ -6711,11 +6825,11 @@
               "proof": "tests"
             },
             {
-              "check": "Not done (game VM 2026-12-14 and 2026-12-15): at the solo arena door of the `QuestGawain` quest the server opened the instance, but the player never went in: the client sent no request to go into the instance after the answer. The cause is Unknown; a client trace at that door is needed.",
+              "check": "Not done (test server 2026-12-14 and 2026-12-15): at the solo arena door of the `QuestGawain` quest the server opened the instance, but the player never went in: the client sent no request to go into the instance after the answer. The cause is Unknown; a client trace at that door is needed.",
               "proof": "none"
             },
             {
-              "check": "Lost Legacy trial boss (2026-12-19, tests only; Discord thread 1579834367860023417; needs `content-tool dungeon-scripts` and `content-tool ai-data`): the boss phase comes from the boss slice's `m_bossPhaseData` for every encounter boss, so `Lost_Monarch` goes through phases 0 to 8 at the retail stage ends and health shares (capture `12a_msq_24_defeatgawain-Lost-Legacy`). He takes no hits in phases 0 and 2 with no Immune display, stands by in his intro, the wait stage ends when a living player comes into the 14.142 m detection volume of `AreaBossIGC` (3 retail runs: 10.2, 7.1 and 7.6 s), the IGC stage ends when the players end or skip its cutscene (6705; retail skips at 5.23 and 12.83 s) or at its 56 s limit, `Intro_Complete` comes 3.066 s into his intro, and his instance tree runs his base tree. A hit on a mob that takes no hits is refused as `target_invulnerable`. Live 2026-12-20 (VM): the fight, phases, kill and task worked, but the life bar still did not show. A mob card with no vitals category now leaves the category out, as retail does (retail sent no category on 821 creature cards, `Lost_Monarch` among them, and never 0; we sent 0). That this brings the life bar back is Inferred until a live test.",
+              "check": "Lost Legacy trial boss (2026-12-19, tests only; Discord thread 1579834367860023417; needs `content-tool dungeon-scripts` and `content-tool ai-data`): the boss phase comes from the boss slice's `m_bossPhaseData` for every encounter boss, so `Lost_Monarch` goes through phases 0 to 8 at the retail stage ends and health shares (capture `12a_msq_24_defeatgawain-Lost-Legacy`). He takes no hits in phases 0 and 2 with no Immune display, stands by in his intro, the wait stage ends when a living player comes into the 14.142 m detection volume of `AreaBossIGC` (3 retail runs: 10.2, 7.1 and 7.6 s), the IGC stage ends when the players end or skip its cutscene (6705; retail skips at 5.23 and 12.83 s) or at its 56 s limit, `Intro_Complete` comes 3.066 s into his intro, and his instance tree runs his base tree. A hit on a mob that takes no hits is refused as `target_invulnerable`. Live 2026-12-20: the fight, phases, kill and task worked, but the life bar still did not show. A mob card with no vitals category now leaves the category out, as retail does (retail sent no category on 821 creature cards, `Lost_Monarch` among them, and never 0; we sent 0). That this brings the life bar back is Inferred until a live test.",
               "proof": "tests"
             },
             {
@@ -6735,24 +6849,52 @@
               "proof": "none"
             },
             {
-              "check": "A downed player does not reset a boss fight: the fight resets at the death or at the respawn, as on retail (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "A downed player does not reset a boss fight: the fight resets at the death or at the respawn, as on retail (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
-              "check": "A team loses a boss fight in an instance when its last dead player is back and nobody fights on: the boss stands anew, and the score counts one team wipe (built 2026-12-27, not played). Retail: 37 of 41 counted wipes. Before, a team whose players came back one by one never got a new boss. A boss that dies after the last player, such as from poison, is won.",
-              "proof": "code"
+              "check": "A team loses a boss fight in an instance when its last dead player is back and nobody fights on: the boss stands anew, and the score counts one team wipe (2026-12-27, tests, not played). Retail: 37 of 41 counted wipes. Before, a team whose players came back one by one never got a new boss. A boss that dies after the last player, such as from poison, is won.",
+              "proof": "tests"
             },
             {
-              "check": "No timed stage of an instance is won or lost while all its players are dead (built 2026-12-27, not played). This is our choice: no recording shows it.",
-              "proof": "code"
+              "check": "No timed stage of an instance is won or lost while all its players are dead (2026-12-27, tests, not played). This is our choice: no recording shows it.",
+              "proof": "tests"
             },
             {
-              "check": "A stop of the server does not kill a downed player; one who leaves while down dies, as on retail (built 2026-12-27, not played).",
-              "proof": "code"
+              "check": "A stop of the server does not kill a downed player; one who leaves while down dies, as on retail (2026-12-27, tests, not played).",
+              "proof": "tests"
             },
             {
-              "check": "Six fights know again who stands in them: two of Medusa, two of Isabella, a corruption portal and a siren of a stronghold (built 2026-12-27, not played). Their fight area has a shape with many corners, and a player inside did not count.",
-              "proof": "code"
+              "check": "Six fights know again who stands in them: two of Medusa, two of Isabella, a corruption portal and a siren of a stronghold (2026-12-27, tests, not played). Their fight area has a shape with many corners, and a player inside did not count.",
+              "proof": "tests"
+            },
+            {
+              "check": "Raid fight of the heiress and her guards: a lost raid gets a new set after 7.5 s, and only dead players lose the fight (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Leviathan fight: eyes hang on it, break, and take their share from the arm and the boss (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Boss moves bring pools, mines, tissues and weak points that break when hit and go with the boss; bosses bring helpers that are counted and go when the boss is taken away (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Boss signals and stages: Yonas gets a trap and a shield, magma balls fly, water and lava rise, pillars, ghost lights and barrels come, brought pedestals end a stage, and the empress waits and dashes (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Players pull the azoth out of Isabella while she lies at death's door (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Lost Thorpe fight: the boss calls his relic back and a player can catch and carry it. The spear is not kept (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "The marks of a fight stand with it (forge marks, places of the doe, ritual targets, bombs), the bog monster finds its arena, and Typhon's howl ends in a delivery 6.9 s later (2026-12-27, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -6929,7 +7071,7 @@
               "proof": "bots"
             },
             {
-              "check": "An arena match gets an instance sim while every place holds a free spare sim of other levels (2026-11-30, tests only). Bug, game VM 2026-11-30 08:51 to 09:00 UTC: eight spare dungeon and open world sims held all eight places, a 3v3 match of `nw_arena02` was found and not opened 407 times until two spares were stopped 9 minutes later, and the six arena bots that accepted never moved in (then they left, and the leave barred their queue for 30 minutes). Now the spare of the level asked for longest ago stops for a level with no sim, and that level starts first. Open: a bot run.",
+              "check": "An arena match gets an instance sim while every place holds a free spare sim of other levels (2026-11-30, tests only). Bug, test server 2026-11-30 08:51 to 09:00 UTC: eight spare dungeon and open world sims held all eight places, a 3v3 match of `nw_arena02` was found and not opened 407 times until two spares were stopped 9 minutes later, and the six arena bots that accepted never moved in (then they left, and the leave barred their queue for 30 minutes). Now the spare of the level asked for longest ago stops for a level with no sim, and that level starts first. Open: a bot run.",
               "proof": "tests"
             },
             {
@@ -6949,7 +7091,7 @@
               "proof": "tests"
             },
             {
-              "check": "Random regular expedition queue (6322): 6322 (activity type 7, difficulty 0, fill) answers with 6295 listing the 12 regular expedition activity ids, queues under Dungeon (CRC 0x3ffa1f90, matchmaking activity 7), forms a 5-player party on world-director (all-accept), and moves accepted players into a regular expedition instance. Bug fixed 2026-11-28: the match gave each player an arena seat, so in the instance the player joined an arena match that did not exist and its participant state named no expedition. Five bots on the PC then queued, accepted, moved into the same expedition and left it. Open: the bots do not play the expedition to its end from this queue.",
+              "check": "Random regular expedition queue (6322): 6322 (activity type 7, difficulty 0, fill) answers with 6295 listing the 12 regular expedition activity ids, queues under Dungeon (CRC 0x3ffa1f90, matchmaking activity 7), forms a 5-player party on world-director (all-accept), and moves accepted players into a regular expedition instance. Bug fixed 2026-11-28: the match gave each player an arena seat, so in the instance the player joined an arena match that did not exist and its participant state named no expedition. Five bots on the test machine then queued, accepted, moved into the same expedition and left it. Open: the bots do not play the expedition to its end from this queue.",
               "proof": "bots"
             },
             {
@@ -7141,11 +7283,11 @@
               "proof": "tests"
             },
             {
-              "check": "The arena queue refusals after a bot run are the leaver bar, not a stuck queue (2026-11-30, read from the VM logs). Bots that left a running match (a lost connection, or a run that ended before the match end reached them) got the retail 30-minute bar (Observed 1800.5 s), and bots that logged in again came back into the old match's instance, where no queue runs. The bots now leave such a match first and report the bar's end. Open: in one match four of six bots did not see the match's end state (cause Unknown).",
+              "check": "The arena queue refusals after a bot run are the leaver bar, not a stuck queue (2026-11-30, read from the test server logs). Bots that left a running match (a lost connection, or a run that ended before the match end reached them) got the retail 30-minute bar (Observed 1800.5 s), and bots that logged in again came back into the old match's instance, where no queue runs. The bots now leave such a match first and report the bar's end. Open: in one match four of six bots did not see the match's end state (cause Unknown).",
               "proof": "tests"
             },
             {
-              "check": "Open: what retail does with a second login of a character that is still in the world is Unknown (no capture of one); the sim refuses it. The refusals of the VM run of 2026-11-30 came from leaves that waited behind old inputs (the input fix of 2026-11-30, M5).",
+              "check": "Open: what retail does with a second login of a character that is still in the world is Unknown (no capture of one); the sim refuses it. The refusals of the test server run of 2026-11-30 came from leaves that waited behind old inputs (the input fix of 2026-11-30, M5).",
               "proof": "none"
             },
             {
@@ -7463,8 +7605,8 @@
               "proof": "tests"
             },
             {
-              "check": "Not made: the invasion siege grunts build no cow launchers, and a launcher does not fire. The game builds them by mob AI at 5 sockets, and the captures show too few shots for a fire rate.",
-              "proof": "none"
+              "check": "The cow cannons and fire cannons shoot, and a cow egg that landed hatches a mob (2026-12-26, tests, not played).",
+              "proof": "tests"
             },
             {
               "check": "The five fire droppers of the Hedet canyon (2026-11-13, tests only): any player uses one; it pours, drops the tier 3 barrel and opens its fire area, with a 20 s cooldown (Inferred). They take no harm (Inferred: no capture shows a hit).",
@@ -7491,7 +7633,7 @@
               "proof": "live"
             },
             {
-              "check": "A bot signs up for a war the way the client's war board screen does: the remote board use (2791) gets the territory and side (2722), the sign-up (2762) the done answer (2169) and the side, page 1 of the sign-up list (2767) holds the bot (2726), its sign-ups go out with a rising version, and its Fill Roster (2777) as war leader is done (2733) (`client-bot` activity `war-signup`, VM 2026-11-15).",
+              "check": "A bot signs up for a war the way the client's war board screen does: the remote board use (2791) gets the territory and side (2722), the sign-up (2762) the done answer (2169) and the side, page 1 of the sign-up list (2767) holds the bot (2726), its sign-ups go out with a rising version, and its Fill Roster (2777) as war leader is done (2733) (`client-bot` activity `war-signup`, test server 2026-11-15).",
               "proof": "bots"
             },
             {
@@ -7519,7 +7661,7 @@
               "proof": "tests"
             },
             {
-              "check": "A bot signs up for an invasion the way the client does: the remote board use (2791) gets the territory (2722) and the defender sign-up (2762) the answer (2169) (`client-bot` activity `invasion-signup`, PC 2026-11-15).",
+              "check": "A bot signs up for an invasion the way the client does: the remote board use (2791) gets the territory (2722) and the defender sign-up (2762) the answer (2169) (`client-bot` activity `invasion-signup`, test machine 2026-11-15).",
               "proof": "bots"
             },
             {
@@ -7545,6 +7687,18 @@
             {
               "check": "War forts, invasion forts and Outpost Rush structures are built from the forts' own slices (2026-12-23, tests): places, tiers, health, gates, turrets, spawn groups and wave starts. The structures a fort shows follow the upgrades of its territory.",
               "proof": "tests"
+            },
+            {
+              "check": "War camps: a rest at a war tent or a hunter camp gives its effect after 2 s, a repair of a siege structure with resources gives back the health that hits took, and the map object can be used (2026-12-22, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "The waves of an invasion come on lava that burns for 5 s (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not checked: that the invasion siege grunts build their cow launchers at the 5 sockets.",
+              "proof": "none"
             }
           ]
         },
@@ -7697,6 +7851,10 @@
             {
               "check": "A bot plays the Musician skill (2026-11-24, bots): it wears an instrument (a game master gave it), plays a song to its end and gets Musician experience (`trade:Musician`).",
               "proof": "bots"
+            },
+            {
+              "check": "Tips for performers: a played song opens a tipping pool after its end, players pay in, and the pool pays out when it closes (2026-12-22, tests, not played).",
+              "proof": "tests"
             }
           ]
         }
