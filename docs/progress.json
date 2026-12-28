@@ -4630,6 +4630,10 @@
             {
               "check": "The tutorial's level objects run by the rules of their own slices (2026-12-23, tests): what a player sees near them, the triggers, the delayed events, the chests and the captain's bag. Before, the server played back a list of seen object states. A live check is open.",
               "proof": "tests"
+            },
+            {
+              "check": "The captain's grab pulls the player all the way in front of him (2026-12-28, tests): the pull goes over the open floor of the level. Before, it went only over floor that a player had walked on since the server started, so the first player of a new server moved 0.25 m of 6.5 m. A live check is open.",
+              "proof": "tests"
             }
           ]
         },

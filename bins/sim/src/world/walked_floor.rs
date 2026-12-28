@@ -2,7 +2,9 @@
 //! The floor the players walked on: every move a client sends went through the client's own walls
 //! and stood on the client's own floors. So a spot a player stood on, at that height, is open
 //! floor, and a server push (a mob's shove or pull) goes only as far along its line as such floor
-//! reaches, and lands on it, and it stops at a wall of the level's collision on the way. A push
+//! reaches, and lands on it, and it stops at a wall of the level's collision on the way. A pull
+//! needs no walked floor where the level's own floor is open all the way to the mob
+//! ([`WalkedFloor::pull_reach`]). A push
 //! through a wall ends at the wall (live 2026-09-18: Thorpe's shockwave pushed the player 5 m
 //! through the arena wall into a pocket), and a pull never lands under a platform (live
 //! 2026-09-18: his grab pulled a player who stood in the water at 19 m under his 22.2 m platform,
@@ -91,43 +93,75 @@ impl WalkedFloor {
         to: Position,
         ground: &(impl Ground + ?Sized),
     ) -> Position {
-        let length = to.horizontal_distance(from);
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a push of a few metres"
-        )]
-        let steps = (length / PATH_STEP_M).ceil() as u32;
-        let mut reached = from;
-        for step in 1..=steps {
-            #[allow(clippy::cast_precision_loss, reason = "a few steps")]
-            let share = (step as f32 * PATH_STEP_M / length).min(1.0);
-            let point = Position {
-                x: from.x + (to.x - from.x) * share,
-                y: from.y + (to.y - from.y) * share,
-                z: from.z + (to.z - from.z) * share,
-            };
-            let Some(floor) = self.floor_at(point) else {
-                return reached;
-            };
-            let knee = |at: Position| Position {
-                z: at.z + STEP_UP_M,
-                ..at
-            };
-            let stand = Position { z: floor, ..point };
-            if ground.blocked(knee(reached), knee(stand)) {
-                return reached;
-            }
-            reached = stand;
+        match along_floor(from, to, ground, |point| self.floor_at(point)) {
+            Ok(reached) | Err(reached) => reached,
         }
-        reached
     }
+
+    /// Where a pull from `from` to `to`, in front of a mob, ends: at `to` when the floor of
+    /// `ground` is open on the whole line, else as far as [`Self::reach`] goes. Live 2026-12-28:
+    /// the first player of a new sim was pulled 0.25 m of 6.5 m over the open floor of the
+    /// tutorial's arena, because nobody had walked there yet.
+    pub(super) fn pull_reach(
+        &self,
+        from: Position,
+        to: Position,
+        ground: &(impl Ground + ?Sized),
+    ) -> Position {
+        along_floor(from, to, ground, |point| {
+            ground
+                .floor_at(point.x, point.y, point.z)
+                .filter(|floor| (floor - point.z).abs() <= FLOOR_REACH_M)
+        })
+        .unwrap_or_else(|_| self.reach(from, to, ground))
+    }
+}
+
+/// A body moved on the straight line from `from` to `to` over the floors that `floor_at` gives
+/// for the points of the line, with no wall of `ground` a step above them: `to` on its floor, or
+/// as the error the last point before the first one with no floor or behind a wall.
+fn along_floor(
+    from: Position,
+    to: Position,
+    ground: &(impl Ground + ?Sized),
+    floor_at: impl Fn(Position) -> Option<f32>,
+) -> Result<Position, Position> {
+    let length = to.horizontal_distance(from);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a push of a few metres"
+    )]
+    let steps = (length / PATH_STEP_M).ceil() as u32;
+    let mut reached = from;
+    for step in 1..=steps {
+        #[allow(clippy::cast_precision_loss, reason = "a few steps")]
+        let share = (step as f32 * PATH_STEP_M / length).min(1.0);
+        let point = Position {
+            x: from.x + (to.x - from.x) * share,
+            y: from.y + (to.y - from.y) * share,
+            z: from.z + (to.z - from.z) * share,
+        };
+        let Some(floor) = floor_at(point) else {
+            return Err(reached);
+        };
+        let knee = |at: Position| Position {
+            z: at.z + STEP_UP_M,
+            ..at
+        };
+        let stand = Position { z: floor, ..point };
+        if ground.blocked(knee(reached), knee(stand)) {
+            return Err(reached);
+        }
+        reached = stand;
+    }
+    Ok(reached)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nw_sim_core::test_support::NoGround;
+    use nw_sim_core::test_support::{NoGround, installed_player_ground};
 
     const START: Position = Position {
         x: 480.5,
@@ -227,6 +261,48 @@ mod tests {
             high_only.reach(at(0.0, WATER_Z), at(1.0, WATER_Z), &NoGround),
             at(0.0, WATER_Z),
             "no floor at the water's height"
+        );
+    }
+
+    /// The second pull of the live run of 2026-12-28 (12:08:53 UTC): the player's place, and
+    /// Thorpe's place from the swings that touched him.
+    #[test]
+    fn a_pull_crosses_the_arena_s_floor_that_nobody_walked_on() {
+        const PLAYER: Position = Position {
+            x: 491.48,
+            y: 227.163,
+            z: 22.471,
+        };
+        const IN_FRONT_OF_THORPE: Position = Position {
+            x: 485.69,
+            y: 224.1,
+            z: 22.211,
+        };
+        const LANDS_WITHIN_M: f32 = 0.01;
+        let (arena, _) = installed_player_ground(nw_sim_core::TUTORIAL_FOLDER);
+        let nobody = WalkedFloor::default();
+        let pulled = nobody.pull_reach(PLAYER, IN_FRONT_OF_THORPE, &arena);
+        assert!(
+            pulled.horizontal_distance(IN_FRONT_OF_THORPE) < LANDS_WITHIN_M,
+            "{pulled:?}"
+        );
+        assert_eq!(
+            nobody.reach(PLAYER, IN_FRONT_OF_THORPE, &arena),
+            PLAYER,
+            "a push still needs walked floor"
+        );
+    }
+
+    #[test]
+    fn a_pull_with_no_open_level_floor_goes_over_walked_floor_only() {
+        const PULL_M: f32 = 4.0;
+        const WALKED_M: f32 = 1.0;
+        let mut floor = WalkedFloor::default();
+        floor.walked(START);
+        floor.walked(east(WALKED_M));
+        assert_eq!(
+            floor.pull_reach(START, east(PULL_M), &NoGround),
+            floor.reach(START, east(PULL_M), &NoGround)
         );
     }
 }

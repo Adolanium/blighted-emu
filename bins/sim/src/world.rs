@@ -4678,7 +4678,10 @@ impl SimWorld {
                 let mob_at = self.mobs.get(mob).map(|mob| mob.position);
                 if let (Some(from), Some(mob_at)) = (body_at, mob_at)
                     && let Some(to) = shoved_to(from, mob_at, shove)
-                    && let to = self.push_reach(entity, from, to)
+                    && let to = match shove {
+                        Shove::To(_) => self.pull_reach(entity, from, to),
+                        Shove::Away(_) => self.push_reach(entity, from, to),
+                    }
                     && to != from
                     && let Some(mut player) = self.world.get_mut::<Player>(entity)
                 {
@@ -6887,6 +6890,15 @@ impl SimWorld {
     fn push_reach(&self, entity: Entity, from: Position, to: Position) -> Position {
         self.over_player_ground_at(entity, from, |ground, from, _| {
             self.walked_floor.reach(from, to, ground)
+        })
+        .unwrap_or(from)
+    }
+
+    /// How far a pull of player `entity` from `from` to `to`, in front of a mob, goes
+    /// ([`walked_floor::WalkedFloor::pull_reach`]).
+    fn pull_reach(&self, entity: Entity, from: Position, to: Position) -> Position {
+        self.over_player_ground_at(entity, from, |ground, from, _| {
+            self.walked_floor.pull_reach(from, to, ground)
         })
         .unwrap_or(from)
     }
