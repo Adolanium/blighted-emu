@@ -20,8 +20,12 @@
 //! **Intro end events.** The intro stage of some boss encounters waits for an encounter event
 //! that the boss's tree sends at the end of its intro animation (`Intro_Complete`), and the
 //! stages after it wait for that stage. Our trees do not send it for the bosses of
-//! [`INTRO_EVENT_AFTER_MS`] (the mammoth's tree plays no intro; Commander Loth's waits in
+//! [`INTRO_ENDS`] (the mammoth's tree plays no intro; Commander Loth's waits in
 //! `Intro_Idle`): the sim sends it for them at the retail time after the stage's start.
+//!
+//! **Health bars.** The bar of these bosses is off until their intro animation runs a trigger of
+//! their slice on the clients (3135, `EnableNameplate` or `EnableMarker`): the sim runs it for
+//! them too ([`IntroEnd::bar_trigger`]), one time in each intro.
 //!
 //! **Goliaths.** Observed in both retail Ennead runs (`EXP-The-Ennead` 1565.5 to 1825.4 s,
 //! `Ennead-c910...` 1150.6 to 1475.7 s): a Goliath at 1 health turns invulnerable and is set
@@ -43,6 +47,25 @@ pub(super) const OWNER: &str = "linked_bosses";
 /// The longest intro of an expedition boss, from its first sight (Inferred: the longest retail
 /// first-sight invulnerability, `Legion_GeneralCrassus` 1272.6 -> 1345.0 s in `EXP-The-Ennead`).
 const INTRO_LIMIT_MS: u64 = 72_300;
+/// The slice trigger that turns the bar of a boss with a nameplate entity on.
+const ENABLE_NAMEPLATE: &str = "EnableNameplate";
+/// The slice trigger that turns the marker of a boss on, with its bar.
+const ENABLE_MARKER: &str = "EnableMarker";
+
+/// What a boss does in its intro that no tree of ours does ([`INTRO_ENDS`]). The times are from the
+/// start of the intro stage that waits for its event.
+#[derive(Debug)]
+struct IntroEnd {
+    /// Its vitals row.
+    vitals: &'static str,
+    /// When it sends the event that ends its intro.
+    event_after_ms: u64,
+    /// The trigger of its slice that shows its health bar.
+    bar_trigger: &'static str,
+    /// When it runs [`IntroEnd::bar_trigger`].
+    bar_after_ms: u64,
+}
+
 /// The bosses whose intro end event no tree of ours sends, by vitals row, with the time from the
 /// start of the intro stage that waits for it to the event. Observed: the mammoth's `Intro 1 -
 /// Play` 2.666 s (`EXP-Savage-Divide` 1113.763 -> 1116.429 s) and 2.668 s (`Savage-f7f9...`
@@ -57,13 +80,49 @@ const INTRO_LIMIT_MS: u64 = 72_300;
 /// (`QuestGawain`) `Intro Phase 2 - Intro` 3.066 s (`12a_msq_24_defeatgawain-Lost-Legacy`
 /// 206.103 -> 209.169 s; his tree `lost_monarch_instance_basebehavior` is not in `Server.pak`,
 /// and live 2026-12-19 18:44-18:46Z the trial stayed in this stage).
-const INTRO_EVENT_AFTER_MS: [(&str, u64); 6] = [
-    ("FL_Mammoth_Boss_DG_FirstLight_01", 2_667),
-    ("Evil_Knight_Heavy_CommanderLoth_Boss", 7_002),
-    ("Trial_Quest_Dracula_Boss_Alecksi", 7_052),
-    ("FL_Medusa", 13_749),
-    ("Werewolf_Asena_MSQ_Pt2", 684),
-    ("Lost_Monarch", 3_066),
+///
+/// Their bar triggers, Observed in the same recordings (the 3135 addresses match the trigger
+/// components of the slices): the last one comes with the intro end event each time. The first
+/// comes with it for `Lost_Monarch` (`quests-01-soul trial` too) and Asena, and before it for the
+/// mammoth (1.135 and 1.151 s), Loth (3.200 and 3.202 s, `EXP-Glacial-Tarn` too), Medusa (1.136 s)
+/// and Alecksi (0.235 s). Ours comes at the time of the first.
+const INTRO_ENDS: [IntroEnd; 6] = [
+    IntroEnd {
+        vitals: "FL_Mammoth_Boss_DG_FirstLight_01",
+        event_after_ms: 2_667,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar_after_ms: 1_524,
+    },
+    IntroEnd {
+        vitals: "Evil_Knight_Heavy_CommanderLoth_Boss",
+        event_after_ms: 7_002,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar_after_ms: 3_801,
+    },
+    IntroEnd {
+        vitals: "Trial_Quest_Dracula_Boss_Alecksi",
+        event_after_ms: 7_052,
+        bar_trigger: ENABLE_MARKER,
+        bar_after_ms: 6_817,
+    },
+    IntroEnd {
+        vitals: "FL_Medusa",
+        event_after_ms: 13_749,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar_after_ms: 12_613,
+    },
+    IntroEnd {
+        vitals: "Werewolf_Asena_MSQ_Pt2",
+        event_after_ms: 684,
+        bar_trigger: ENABLE_MARKER,
+        bar_after_ms: 684,
+    },
+    IntroEnd {
+        vitals: "Lost_Monarch",
+        event_after_ms: 3_066,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar_after_ms: 3_066,
+    },
 ];
 /// The game modes whose bosses take these rules: the expeditions and the trials (their ids
 /// start so).
@@ -229,9 +288,27 @@ pub(super) struct LinkedBosses {
     goliaths: Option<GoliathFight>,
     /// The intro end events the bosses sent since the last take: (boss, event).
     events: Vec<(u64, String)>,
+    /// The bosses that ran their bar trigger, each with the start of the intro stage it did it in.
+    bars_shown: HashMap<u64, u64>,
 }
 
 impl LinkedBosses {
+    /// The trigger that shows the bar of boss `boss` of intro `end`, at its time in a stage of
+    /// `awaited` (each event with its stage's start), one time in each stage.
+    fn bar_trigger_due(
+        &mut self,
+        boss: u64,
+        end: &IntroEnd,
+        awaited: &[(String, u64)],
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        let &(_, started_ms) = awaited
+            .iter()
+            .find(|(_, started_ms)| now_ms >= started_ms.saturating_add(end.bar_after_ms))?;
+        let shown = self.bars_shown.insert(boss, started_ms);
+        (shown != Some(started_ms)).then_some(end.bar_trigger)
+    }
+
     /// The encounter events the bosses sent since the last call: (boss, event id).
     pub(super) fn take_events(&mut self) -> Vec<(u64, String)> {
         std::mem::take(&mut self.events)
@@ -245,19 +322,20 @@ fn boss_rules_apply(game_mode: &str) -> bool {
         .any(|start| game_mode.starts_with(start))
 }
 
-/// The intro end events a boss of vitals row `vitals` (CRC-32 of the lowercase id) sends at
-/// `now_ms`, of the `awaited` events (each with its stage's start): each one once its time of
-/// [`INTRO_EVENT_AFTER_MS`] passed; none for another boss.
-fn intro_events_due(vitals: u32, awaited: Vec<(String, u64)>, now_ms: u64) -> Vec<String> {
-    let Some(&(_, after_ms)) = INTRO_EVENT_AFTER_MS
+/// The intro that no tree of ours ends of a boss of vitals row `vitals` (CRC-32 of the lowercase
+/// id); `None` for another boss.
+fn intro_end(vitals: u32) -> Option<&'static IntroEnd> {
+    INTRO_ENDS
         .iter()
-        .find(|(row, _)| lowercase_crc32(row) == vitals)
-    else {
-        return Vec::new();
-    };
+        .find(|end| lowercase_crc32(end.vitals) == vitals)
+}
+
+/// The events of `awaited` (each with its stage's start) that a boss of intro `end` sends at
+/// `now_ms`: each one once its time passed.
+fn intro_events_due(end: &IntroEnd, awaited: Vec<(String, u64)>, now_ms: u64) -> Vec<String> {
     awaited
         .into_iter()
-        .filter(|(_, started_ms)| now_ms >= started_ms.saturating_add(after_ms))
+        .filter(|(_, started_ms)| now_ms >= started_ms.saturating_add(end.event_after_ms))
         .map(|(event, _)| event)
         .collect()
 }
@@ -278,19 +356,24 @@ impl SimWorld {
             .filter_map(|mob| Some((mob, run.boss_intro_over(mob)?)))
             .filter(|(mob, _)| self.mobs.lives(*mob))
             .collect();
-        let intro_events: Vec<(u64, String)> = bosses
+        let intros: Vec<_> = bosses
             .iter()
-            .filter_map(|(mob, _)| Some((*mob, self.mobs.vitals_of(*mob)?)))
-            .flat_map(|(mob, vitals)| {
-                intro_events_due(vitals, run.awaited_intro_events(mob), now_ms)
-                    .into_iter()
-                    .map(move |event| (mob, event))
+            .filter_map(|&(mob, _)| {
+                let end = intro_end(self.mobs.vitals_of(mob)?)?;
+                Some((mob, end, run.awaited_intro_events(mob)))
             })
             .collect();
-        for (boss, event) in &intro_events {
-            tracing::info!(boss, event, "boss intro event");
+        for (boss, end, awaited) in intros {
+            let linked = &mut self.linked_bosses;
+            if let Some(trigger) = linked.bar_trigger_due(boss, end, &awaited, now_ms) {
+                tracing::info!(boss, trigger, "boss health bar shown");
+                self.mobs.run_slice_triggers(boss, trigger);
+            }
+            for event in intro_events_due(end, awaited, now_ms) {
+                tracing::info!(boss, event, "boss intro event");
+                linked.events.push((boss, event));
+            }
         }
-        self.linked_bosses.events.extend(intro_events);
         let brute_row = lowercase_crc32(BRUTE);
         let horus_row = lowercase_crc32(HORUS);
         let of_row = |row: u32| {
@@ -320,6 +403,9 @@ impl SimWorld {
         self.linked_bosses
             .intro_ended
             .retain(|mob| living.contains(mob));
+        self.linked_bosses
+            .bars_shown
+            .retain(|mob, _| living.contains(mob));
         match pair {
             Some(((brute, brute_intro), (horus, _))) => {
                 let over = self.intro_due(brute, brute_intro, now_ms);
@@ -468,31 +554,129 @@ mod tests {
     const HORUS_MOB: u64 = 2;
     const T0: u64 = 1_000_000;
 
+    /// The start of an intro stage.
+    const STARTED: u64 = 5_000;
+
+    fn end_of(vitals: &str) -> &'static IntroEnd {
+        intro_end(lowercase_crc32(vitals)).expect(vitals)
+    }
+
+    fn awaited(started_ms: u64) -> Vec<(String, u64)> {
+        vec![("Intro_Complete".to_owned(), started_ms)]
+    }
+
     /// The retail mammoth (`EXP-Savage-Divide` 1113.763 -> 1116.429 s): its `Intro_Complete`
     /// comes 2.667 s after the stage that waits for it started; another boss sends none.
     #[test]
     fn a_boss_whose_tree_plays_no_intro_sends_its_intro_end_at_the_retail_time() {
-        const STARTED: u64 = 5_000;
         // The Lost Legacy boss: `Intro Phase 2 - Intro` 206.103 -> 209.169 s (retail).
         const GAWAIN_INTRO_MS: u64 = 3_066;
-        let mammoth = lowercase_crc32("FL_Mammoth_Boss_DG_FirstLight_01");
-        let awaited = || vec![("Intro_Complete".to_owned(), STARTED)];
-        let (_, after_ms) = INTRO_EVENT_AFTER_MS[0];
-        assert!(intro_events_due(mammoth, awaited(), STARTED + after_ms - 1).is_empty());
-        assert_eq!(
-            intro_events_due(mammoth, awaited(), STARTED + after_ms),
-            ["Intro_Complete"]
-        );
+        const MAMMOTH_INTRO_MS: u64 = 2_667;
+        for (vitals, after_ms) in [
+            ("FL_Mammoth_Boss_DG_FirstLight_01", MAMMOTH_INTRO_MS),
+            ("Lost_Monarch", GAWAIN_INTRO_MS),
+        ] {
+            let end = end_of(vitals);
+            let at = STARTED + after_ms;
+            assert!(intro_events_due(end, awaited(STARTED), at - 1).is_empty());
+            assert_eq!(
+                intro_events_due(end, awaited(STARTED), at),
+                ["Intro_Complete"]
+            );
+        }
         assert!(
-            intro_events_due(lowercase_crc32(BRUTE), awaited(), STARTED + after_ms).is_empty(),
+            intro_end(lowercase_crc32(BRUTE)).is_none(),
             "the Brute's own rules"
         );
-        let gawain = lowercase_crc32("Lost_Monarch");
-        assert!(intro_events_due(gawain, awaited(), STARTED + GAWAIN_INTRO_MS - 1).is_empty());
-        assert_eq!(
-            intro_events_due(gawain, awaited(), STARTED + GAWAIN_INTRO_MS),
-            ["Intro_Complete"]
-        );
+    }
+
+    /// Retail Lost Legacy, two recordings: the 3135 that shows the boss's bar comes 3.066 s after
+    /// `Intro Phase 2 - Intro` started. Ours comes one time, and again in the next try.
+    #[test]
+    fn a_boss_shows_its_health_bar_one_time_in_each_intro() {
+        const BOSS: u64 = 7;
+        const BAR_MS: u64 = 3_066;
+        const NEXT_TRY: u64 = 90_000;
+        let end = end_of("Lost_Monarch");
+        let mut linked = LinkedBosses::default();
+        let mut due = |started: u64, now_ms: u64| {
+            linked.bar_trigger_due(BOSS, end, &awaited(started), now_ms)
+        };
+        assert_eq!(due(STARTED, STARTED + BAR_MS - 1), None);
+        assert_eq!(due(STARTED, STARTED + BAR_MS), Some(ENABLE_NAMEPLATE));
+        assert_eq!(due(STARTED, STARTED + BAR_MS + 1), None, "one time");
+        assert_eq!(due(NEXT_TRY, NEXT_TRY + BAR_MS), Some(ENABLE_NAMEPLATE));
+        assert_eq!(linked.bar_trigger_due(BOSS, end, &[], NEXT_TRY), None);
+    }
+
+    /// A stage ends with its event, so a later bar would never come.
+    #[test]
+    fn no_bar_comes_after_the_event_that_ends_its_intro() {
+        for end in &INTRO_ENDS {
+            assert!(end.bar_after_ms <= end.event_after_ms, "{}", end.vitals);
+        }
+    }
+
+    /// Each boss's slice has its bar trigger in the content data, at the address of the retail
+    /// 3135 (child, component).
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_slice_of_each_boss_has_its_bar_trigger() {
+        const SLICES: [(&str, &str, u64, u64); 7] = [
+            (
+                "FL_Mammoth_Boss_DG_FirstLight_01",
+                "slices/characters/mammoth_boss_dg_firstlight_01.dynamicslice",
+                0x0203_c937_6ed2,
+                0x61c0_d74f_40f0_73e7,
+            ),
+            (
+                "Evil_Knight_Heavy_CommanderLoth_Boss",
+                "slices/characters/evil_knight_heavy_commanderloth_boss.dynamicslice",
+                0x061b_6437_86ae,
+                0xebbb_e416_ab4f_ae4d,
+            ),
+            (
+                "Trial_Quest_Dracula_Boss_Alecksi",
+                "slices/characters/trials/dracula/trial_quest_dracula_boss_alecksi.dynamicslice",
+                0x01a1_1c79_5f07,
+                0x3bac_bdbd_3811_31d7,
+            ),
+            (
+                "FL_Medusa",
+                "slices/characters/namedcharacters/ai_fl_medusa.dynamicslice",
+                0x000a_0000_0000,
+                0x7be5_2466_d7cc_d2a2,
+            ),
+            (
+                "Werewolf_Asena_MSQ_Pt2",
+                "slices/characters/werewolf_lord_pt2.dynamicslice",
+                0x0074_0000_0000,
+                0x26ae_ba74_d302_ec16,
+            ),
+            (
+                "Lost_Monarch",
+                "slices/characters/lost_monarch_instance.dynamicslice",
+                0x0019_0000_0000,
+                0xc1eb_640d_26db_ac29,
+            ),
+            (
+                "Lost_Monarch",
+                "slices/characters/lost_monarch_instance_daily.dynamicslice",
+                0x0019_0000_0000,
+                0xc1eb_640d_26db_ac29,
+            ),
+        ];
+        let data = nw_ai::data::AiData::load(&nw_content::layout::repo_layout())
+            .expect("run `content-tool ai-data` first");
+        for (vitals, slice, child, component) in SLICES {
+            let arch = data.archetype(slice).expect(slice);
+            let trigger = end_of(vitals).bar_trigger;
+            let found: Vec<(u64, u64)> = arch
+                .triggers_named(trigger, |id| data.name(id))
+                .map(|found| (found.child, found.component))
+                .collect();
+            assert_eq!(found, [(child, component)], "{slice}");
+        }
     }
 
     /// The expeditions and the story trials (`QuestDracula`, retail Alecksi) take the boss
