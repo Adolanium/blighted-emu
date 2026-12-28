@@ -47,9 +47,9 @@ use nw_world::station_buildings::StationBuildings;
 use crate::asset_solids::SliceSolids;
 use crate::player_content::PlayerContent;
 
+use super::SimWorld;
 use super::crafting::{Station, Stations, dynamic_ref};
 use super::town_props::{spawned_station, standing, station, station_of};
-use super::{Player, SimWorld};
 
 /// Names the ids this server makes for settlement stations.
 const TOWN_STATION_NAMESPACE: u64 = 0x746f_776e_7374_6174;
@@ -199,12 +199,16 @@ impl TownStationsShown {
             self.solids = solids.index([self.bodies.concat(), standing.clone()].concat());
         }
     }
+
+    /// The solids of all it shows, over the level's ground; `None` without any.
+    pub(super) fn solids(&self) -> Option<Arc<CollisionIndex>> {
+        self.solids.clone()
+    }
 }
 
 impl SimWorld {
     /// Shows each settlement station at the tier its claim has now ([`TownStationsShown::sync`]).
-    /// The tutorial has no settlement; the content of an instance's level has no station slot
-    /// ([`crate::run::load_level`]).
+    /// The tutorial has no settlement.
     pub(super) fn tick_town_stations(&mut self) {
         if self.is_tutorial() {
             return;
@@ -214,17 +218,6 @@ impl SimWorld {
             .sync(&self.content, &mut self.stations, |territory, upgrade| {
                 dominion.tier(territory, upgrade)
             });
-        let solids = &self.town_stations.solids;
-        let mut query = self.world.query::<&mut Player>();
-        for mut player in query.iter_mut(&mut self.world) {
-            let same = match (&player.solids, solids) {
-                (Some(held), Some(shown)) => Arc::ptr_eq(held, shown),
-                (held, shown) => held.is_none() && shown.is_none(),
-            };
-            if !same {
-                player.solids.clone_from(solids);
-            }
-        }
     }
 }
 
@@ -635,12 +628,12 @@ mod tests {
         join(&mut world, 1, 0.0);
         world.tick_town_stations();
         let entity = world.player_by_number(1).expect("player");
-        let solids = world
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.solids.clone())
-            .expect("the station's solids");
-        let floor = solids.floor_at(at.x, at.y, at.z + 1.0).expect("its floor");
+        let floor = world
+            .over_player_ground(entity, |ground, _, _| {
+                ground.floor_at(at.x, at.y, at.z + 1.0)
+            })
+            .flatten()
+            .expect("its floor");
         assert!(
             (floor - (at.z + 2.0 * FLOOR_HALF_M)).abs() < 1e-3,
             "{floor}"
@@ -688,13 +681,11 @@ mod tests {
         join(&mut world, 1, 0.0);
         world.tick_town_stations();
         let entity = world.player_by_number(1).expect("player");
-        let solids = world
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.solids.clone())
-            .expect("the trading post's solids");
-        let floor = solids
-            .floor_at(at.x, at.y, at.z() + 1.0)
+        let floor = world
+            .over_player_ground(entity, |ground, _, _| {
+                ground.floor_at(at.x, at.y, at.z() + 1.0)
+            })
+            .flatten()
             .expect("the building's floor");
         assert!(
             (floor - (at.z() + 2.0 * FLOOR_HALF_M)).abs() < 1e-3,

@@ -2420,18 +2420,21 @@ pub(in crate::world) mod tests {
         let (mut world, _) = arrived_run_with(content);
         let spot = run_start_spot(&world.content, Uuid::from_u128(INSTANCE)).expect("spot");
         let entity = world.player_by_number(PLAYER).expect("player");
-        let solids = world
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.solids.clone())
-            .expect("the arriving player stands on the run's solids");
         // The slab's top stands at the start room's art tile origin.
         let layout = run_layout(&world.content, Uuid::from_u128(INSTANCE)).expect("layout");
         let top = layout.rooms[0].position[2] + ART_OFFSET[2];
-        let floor = solids
-            .floor_at(spot.x, spot.y, top + 1.0)
-            .expect("a floor in the start room");
-        assert!((floor - top).abs() < 1e-3, "floor {floor} against {top}");
+        let floor = |world: &SimWorld| {
+            world
+                .over_player_ground(entity, |ground, _, _| {
+                    ground.floor_at(spot.x, spot.y, top + 1.0)
+                })
+                .flatten()
+                .expect("a floor in the start room")
+        };
+        let arrived = floor(&world);
+        assert!((arrived - top).abs() < 1e-3, "{arrived} against {top}");
+        world.tick_town_stations();
+        assert_eq!(floor(&world), arrived, "the towns leave the tiles");
         assert!(
             world
                 .mob_ground

@@ -386,7 +386,7 @@ impl SimWorld {
 
     /// Solids in `area` turned at `now_ms`: the mobs take the change ([`Self::mob_solids_turned`]),
     /// and each player whose body it leaves inside a solid goes out of it ([`Self::free_player`]).
-    fn solids_turned(&mut self, area: Bounds, now_ms: u64) {
+    pub(super) fn solids_turned(&mut self, area: Bounds, now_ms: u64) {
         self.mob_solids_turned(&area);
         let inside: Vec<Entity> = self
             .world

@@ -18,8 +18,7 @@ use nw_messages::{InputRecord, SERVER_EPOCH_UNIX_MS};
 use nw_sim_core::among::AmongCharacters;
 use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_sim_core::movement::{Ground, Position};
-use nw_sim_core::{CharacterBody, GroundCheck, LevelGround};
-use nw_world::collision_index::CollisionIndex;
+use nw_sim_core::{CharacterBody, GroundCheck};
 
 use super::attack::Vitals;
 use super::gear::{Gear, HandMove};
@@ -28,9 +27,9 @@ use super::script_events::ScriptBatch;
 use super::script_step::{self, BodyRun, RecordFacts, WorldFacts};
 use super::{
     Body, HandWeapon, INPUT_TIME_KEPT_S, InputOutcome, MAX_INPUT_FRAME_S, MoveError,
-    OWN_STATE_LEAD_RETAIL, Placement, Player, SimWorld, WorldSettings, anti_cheat, attack, facing,
-    may_hold_camera, opens_before_its_records, own_state_counter, passives, record_time,
-    server_time_of, sim_time_of, stick_strafes,
+    OWN_STATE_LEAD_RETAIL, Placement, Player, SharedSolids, SimWorld, WorldSettings, anti_cheat,
+    attack, facing, may_hold_camera, opens_before_its_records, over_solids, own_state_counter,
+    passives, record_time, server_time_of, sim_time_of, stick_strafes,
 };
 use crate::camera::{RecordView, RightClick, record_views};
 use crate::player_content::PlayerContent;
@@ -93,10 +92,7 @@ struct Shared<'a> {
     content: &'a PlayerContent,
     settings: &'a WorldSettings,
     ground: &'a Arc<dyn Ground + Send + Sync>,
-    /// The solids of the encounter objects.
-    object_solids: Option<Arc<CollisionIndex>>,
-    /// The solids of the loot locks.
-    lock_solids: Option<Arc<CollisionIndex>>,
+    solids: SharedSolids,
     /// The sim time and the server time of the last tick, ms.
     server_clock_ms: (u64, u64),
 }
@@ -530,8 +526,7 @@ impl SimWorld {
             content: &self.content,
             settings: &self.settings,
             ground: &self.ground,
-            object_solids: self.encounter_objects.solids(),
-            lock_solids: self.loot_locks.solids(),
+            solids: self.shared_solids(),
             server_clock_ms: (self.server_ms_at, self.server_ms),
         };
         let players = match self.world.get_entity_mut(entities.as_slice()) {
@@ -648,34 +643,25 @@ fn run_move(
     player: &mut Player,
     now_ms: u64,
 ) -> AfterMove {
+    let level_ground = player.level_ground(shared.ground);
+    let own_solids = player.solids.clone();
+    let layers = std::iter::once(&own_solids).chain(&shared.solids);
+    over_solids(&*level_ground, layers, |level| {
+        run_move_on(level, shared, before, player, now_ms)
+    })
+}
+
+/// [`run_move`] on `level`, the player's ground with every solid that stands for it.
+fn run_move_on(
+    level: &dyn Ground,
+    shared: &Shared<'_>,
+    before: &BeforeMove<'_>,
+    player: &mut Player,
+    now_ms: u64,
+) -> AfterMove {
     let mut vitals = before.vitals;
     let mut batches = Vec::new();
     player.encumbered = before.encumbered;
-    let level_ground = player.level_ground(shared.ground);
-    let with_solids = player
-        .solids
-        .clone()
-        .map(|solids| LevelGround::new(&*level_ground, solids));
-    let level: &dyn Ground = match &with_solids {
-        Some(ground) => ground,
-        None => &*level_ground,
-    };
-    let with_objects = shared
-        .object_solids
-        .clone()
-        .map(|solids| LevelGround::new(level, solids));
-    let level: &dyn Ground = match &with_objects {
-        Some(ground) => ground,
-        None => level,
-    };
-    let with_locks = shared
-        .lock_solids
-        .clone()
-        .map(|solids| LevelGround::new(level, solids));
-    let level: &dyn Ground = match &with_locks {
-        Some(ground) => ground,
-        None => level,
-    };
     // The mobs' capsules stop the body as the client's ([`SimWorld::character_bodies_near`]).
     let ground = AmongCharacters {
         ground: level,

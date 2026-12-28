@@ -6869,6 +6869,10 @@
               "proof": "tests"
             },
             {
+              "check": "A gate, bridge or prop of an instance stays solid under a player from tick to tick (2026-12-28, tests only; Discord thread 1579834367860023417). Before, the towns' step of each tick took the gates out of the players' ground and the next one put them back: a player walked into the crown of the Lost Legacy trial, and the server set them on top of it 69 times in 20 seconds. The tiles of a catacombs run went the same way. Now each kind of solid stands on its own, and a player is moved out of a gate only when that gate turned. In both retail recordings the player stops at the edge of the crown's body. Not played live yet.",
+              "proof": "tests"
+            },
+            {
               "check": "A game mode with no level script starts its gates, nodes and encounter objects once (2026-12-19, tests). Before, the sim rebuilt its gates on every tick and logged them each 30 ms. A missing script now logs a warning with the game mode.",
               "proof": "tests"
             },

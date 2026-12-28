@@ -1536,8 +1536,8 @@ struct Player {
     name_tag_set: bool,
     /// The tutorial's entities it sees.
     tutorial_view: TutorialView,
-    /// The solids of the tutorial's entities it sees ([`crate::asset_solids`]): its ground stands on
-    /// them over the level's.
+    /// The solids that stand for it alone over the level's: those of the tutorial's entities it
+    /// sees ([`crate::asset_solids`]), or the tiles of its catacombs run ([`catacombs`]).
     solids: Option<Arc<CollisionIndex>>,
     /// The level as it stands for this player alone, once an entity turned for it only.
     own_level: Option<stated_solids::OwnLevel>,
@@ -1687,6 +1687,24 @@ impl Player {
 struct Replication {
     bundles_sent: u64,
     slots: Slots,
+}
+
+/// The layers of solids of [`SimWorld::shared_solids`].
+type SharedSolids = [Option<Arc<CollisionIndex>>; 4];
+
+/// `look` at `ground` with the solids of each of `layers` on it.
+fn over_solids<'a, T>(
+    ground: &dyn Ground,
+    mut layers: impl Iterator<Item = &'a Option<Arc<CollisionIndex>>>,
+    look: impl FnOnce(&dyn Ground) -> T,
+) -> T {
+    match layers.by_ref().flatten().next() {
+        Some(solids) => {
+            let ground = LevelGround::new(ground, Arc::clone(solids));
+            over_solids(&ground, layers, look)
+        }
+        None => look(ground),
+    }
 }
 
 #[derive(Component, Clone, Copy)]
@@ -3010,27 +3028,22 @@ impl SimWorld {
     ) -> Option<T> {
         let player = self.world.get::<Player>(entity)?;
         let ground = player.level_ground(&self.ground);
-        let sea_level_m = self.settings.ocean_level_m;
-        let with_solids = player
-            .solids
-            .clone()
-            .map(|solids| LevelGround::new(&*ground, solids));
-        let level: &dyn Ground = match &with_solids {
-            Some(ground) => ground,
-            None => &*ground,
-        };
-        let with_locks = self
-            .loot_locks
-            .solids()
-            .map(|solids| LevelGround::new(level, solids));
-        let level: &dyn Ground = match &with_locks {
-            Some(ground) => ground,
-            None => level,
-        };
-        Some(match self.encounter_objects.solids() {
-            Some(solids) => look(&LevelGround::new(level, solids), at, sea_level_m),
-            None => look(level, at, sea_level_m),
-        })
+        let shared = self.shared_solids();
+        let layers = std::iter::once(&player.solids).chain(&shared);
+        Some(over_solids(&*ground, layers, |ground| {
+            look(ground, at, self.settings.ocean_level_m)
+        }))
+    }
+
+    /// The solids that stand in every player's ground over the level's, a layer for each kind of
+    /// thing: none takes another's away.
+    fn shared_solids(&self) -> SharedSolids {
+        [
+            self.town_stations.solids(),
+            self.gate_solids(),
+            self.loot_locks.solids(),
+            self.encounter_objects.solids(),
+        ]
     }
 
     /// The server puts player `entity` at `to` at `now_ms`, facing `facing` when given: its

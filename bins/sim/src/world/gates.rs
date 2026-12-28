@@ -75,6 +75,7 @@ use nw_sim_core::slayer_script::levels::{
     DEPLETED, HEALTHY, LOCKED, LevelAction, LevelEvent, Name, WHOLE,
 };
 use nw_world::collision::{Body, SliceState};
+use nw_world::collision_index::CollisionIndex;
 use nw_world::dungeon_scripts::START_AREA_ENTITY;
 use nw_world::records::VitalsSpawn;
 
@@ -1780,19 +1781,12 @@ impl SimWorld {
                     self.mob_solids_turned(&area);
                 }
             }
-            if let Some(shown) = gates.solids.index() {
-                let mut query = self.world.query::<&mut Player>();
-                for mut player in query.iter_mut(&mut self.world) {
-                    if player
-                        .solids
-                        .as_ref()
-                        .is_some_and(|held| Arc::ptr_eq(held, shown))
-                    {
-                        player.solids = None;
-                    }
-                }
-            }
         }
+    }
+
+    /// The solids of the standing gates, over the level's ground; `None` without any.
+    pub(super) fn gate_solids(&self) -> Option<Arc<CollisionIndex>> {
+        self.dungeon_gates.as_ref()?.solids.index().cloned()
     }
 
     /// The standing gates' solids, in every player's ground and in the mobs'. A catacombs run's
@@ -1808,7 +1802,6 @@ impl SimWorld {
         let bodies = gates.standing_bodies(&self.content.slice_solids);
         let before = gates.solids.mob_index().cloned();
         let turned = gates.solids.show(&self.content.slice_solids, bodies);
-        let shown = gates.solids.index();
         if turned.is_some() {
             match (gates.solids.mob_index(), &before) {
                 (Some(shown), _) => self.mob_solids.stand(Arc::clone(shown)),
@@ -1816,25 +1809,8 @@ impl SimWorld {
                 (None, None) => {}
             }
         }
-        let mut newly_shown = Vec::new();
-        let mut query = self.world.query::<(Entity, &mut Player)>();
-        for (entity, mut player) in query.iter_mut(&mut self.world) {
-            let same = match (&player.solids, shown) {
-                (Some(held), Some(shown)) => Arc::ptr_eq(held, shown),
-                (held, shown) => held.is_none() && shown.is_none(),
-            };
-            if !same {
-                player.solids = shown.cloned();
-                newly_shown.push(entity);
-            }
-        }
         if let Some(area) = turned {
-            self.mob_solids_turned(&area);
-        }
-        // A gate that closes on a player does not hold it ([`SimWorld::free_player`]).
-        let now_ms = self.last_now_ms;
-        for entity in newly_shown {
-            self.free_player(entity, now_ms);
+            self.solids_turned(area, self.last_now_ms);
         }
     }
 
@@ -2950,8 +2926,6 @@ pub(in crate::world) mod tests {
 
     #[test]
     fn the_standing_gates_solids_stand_in_every_player_s_ground_until_the_instance_ends() {
-        use nw_world::collision_index::CollisionIndex;
-
         use crate::player_content::PlayerContent;
         use crate::world::tests::{join, world_with_spawns};
         let level = level();
@@ -2967,10 +2941,8 @@ pub(in crate::world) mod tests {
         let floor = |world: &mut SimWorld| {
             let entity = world.player_by_number(1).expect("player");
             world
-                .world
-                .get::<Player>(entity)
-                .and_then(|player| player.solids.clone())
-                .and_then(|solids| solids.floor_at(x, y, z + 4.0))
+                .over_player_ground(entity, |ground, _, _| ground.floor_at(x, y, z + 4.0))
+                .flatten()
         };
         world.spawn_gates(&level, GateRules::Open, 0);
         let open = floor(&mut world).expect("the open gate's solids");
@@ -2989,6 +2961,62 @@ pub(in crate::world) mod tests {
         );
         world.stop_gates();
         assert_eq!(floor(&mut world), None, "no gate stands after the instance");
+    }
+
+    /// live 2026-12-28, the Lost Legacy trial: each tick took the gates out of the player's ground
+    /// and put them back, which set him on the crown's solid again 69 times in 20 s
+    #[test]
+    fn a_tick_keeps_a_player_by_a_gate_where_he_is() {
+        use crate::player_content::PlayerContent;
+        use crate::world::tests::{join, world_with_spawns};
+        use crate::world::{Body as PlayerBody, Motion};
+        const PLAYER: u64 = 1;
+        const TICK_MS: u64 = 33;
+        const TICKS: u64 = 5;
+        /// in the closed gate's side, as he sank into the crown's
+        const IN_ITS_SIDE_M: f32 = 1.9;
+        let level = level();
+        let [x, y, z] = level.gates[0].position;
+        let collision = gate_collision([x, y, z]);
+        let index = Arc::new(CollisionIndex::new(collision.clone()));
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            slice_solids: SliceSolids::of(&collision, &index),
+            ..PlayerContent::default()
+        });
+        join(&mut world, PLAYER, 0.0);
+        world.spawn_gates(&level, GateRules::Open, 0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let at = Position {
+            x: x + IN_ITS_SIDE_M,
+            y,
+            z,
+        };
+        let limits = world.settings.limits;
+        if let Some(mut body) = world.world.get_mut::<PlayerBody>(entity) {
+            body.motion = Motion::new(at, NOW, &limits);
+        }
+        let floor = |world: &SimWorld| {
+            world
+                .over_player_ground(entity, |ground, _, _| ground.floor_at(x, y, z + 4.0))
+                .flatten()
+        };
+        let open = floor(&world);
+        assert!(open.is_some_and(|floor| (floor - (z + 3.0)).abs() < 1e-3));
+        for tick in 1..=TICKS {
+            let now_ms = NOW + tick * TICK_MS;
+            world.tick(now_ms, now_ms).expect("tick");
+            assert_eq!(floor(&world), open, "the gate stands after tick {tick}");
+            world.sync_gate_solids();
+            let now_at = world.world.get::<PlayerBody>(entity).expect("body");
+            assert_eq!(now_at.motion.position(), at, "no push at tick {tick}");
+        }
+        if let Some(gates) = &mut world.dungeon_gates {
+            gates.gates[0].set(0, HEALTHY_GATHERABLE, NOW);
+        }
+        world.sync_gate_solids();
+        let now_at = world.world.get::<PlayerBody>(entity).expect("body");
+        assert_ne!(now_at.motion.position(), at, "a gate that turns lets go");
     }
 
     /// the ice vents of the Great Cleave: the cold comes and goes with the gate
@@ -3150,8 +3178,6 @@ pub(in crate::world) mod tests {
 
     #[test]
     fn the_standing_gates_solids_stand_in_the_mobs_ground_too() {
-        use nw_world::collision_index::CollisionIndex;
-
         use crate::player_content::PlayerContent;
         use crate::world::tests::world_with_spawns;
         let level = level();
