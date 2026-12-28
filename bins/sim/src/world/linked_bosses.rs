@@ -19,13 +19,12 @@
 //!
 //! **Intro end events.** The intro stage of some boss encounters waits for an encounter event
 //! that the boss's tree sends at the end of its intro animation (`Intro_Complete`), and the
-//! stages after it wait for that stage. Our trees do not send it for the bosses of
-//! [`INTRO_ENDS`] (the mammoth's tree plays no intro; Commander Loth's waits in
-//! `Intro_Idle`): the sim sends it for them at the retail time after the stage's start.
+//! stages after it wait for that stage. The sim sends it for the bosses of [`INTRO_ENDS`] whose
+//! tree may not ([`IntroEnd::event_after_ms`]), at the retail time after the stage's start.
 //!
-//! **Health bars.** The bar of these bosses is off until their intro animation runs a trigger of
+//! **Health bars.** The bar of these bosses is off until an animation of theirs runs a trigger of
 //! their slice on the clients (3135, `EnableNameplate` or `EnableMarker`): the sim runs it for
-//! them too ([`IntroEnd::bar_trigger`]), one time in each intro.
+//! them too ([`IntroEnd::bar_trigger`]), one time in each intro ([`BarTime`]).
 //!
 //! **Goliaths.** Observed in both retail Ennead runs (`EXP-The-Ennead` 1565.5 to 1825.4 s,
 //! `Ennead-c910...` 1150.6 to 1475.7 s): a Goliath at 1 health turns invulnerable and is set
@@ -36,6 +35,7 @@
 //! [`DEATH_DELAY_MS`] after the second fall.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use nw_formats::objectstream::lowercase_crc32;
 
@@ -52,18 +52,34 @@ const ENABLE_NAMEPLATE: &str = "EnableNameplate";
 /// The slice trigger that turns the marker of a boss on, with its bar.
 const ENABLE_MARKER: &str = "EnableMarker";
 
-/// What a boss does in its intro that no tree of ours does ([`INTRO_ENDS`]). The times are from the
-/// start of the intro stage that waits for its event.
+/// The event that ends an intro.
+const INTRO_COMPLETE: &str = "Intro_Complete";
+/// The stage of the catacombs bosses that their intro starts with; it ends after 1 s.
+const CATACOMBS_INTRO: &str = "Phase 1";
+
+/// When a boss runs the trigger of its bar.
+#[derive(Debug, Clone, Copy)]
+enum BarTime {
+    /// This long after the start of the intro stage that waits for its event.
+    InIntro(u64),
+    /// With its [`INTRO_COMPLETE`], whoever sends it.
+    WithIntroEnd,
+    /// This long after the start of this stage of its encounter, also once the stage ended.
+    AfterStage(&'static str, u64),
+}
+
+/// What a boss does in its intro that no tree of ours does ([`INTRO_ENDS`]).
 #[derive(Debug)]
 struct IntroEnd {
     /// Its vitals row.
     vitals: &'static str,
-    /// When it sends the event that ends its intro.
-    event_after_ms: u64,
+    /// When it sends the event that ends its intro, from the start of the stage that waits for it.
+    /// `None`: its tree or its fight script does, or no stage waits.
+    event_after_ms: Option<u64>,
     /// The trigger of its slice that shows its health bar.
     bar_trigger: &'static str,
     /// When it runs [`IntroEnd::bar_trigger`].
-    bar_after_ms: u64,
+    bar: BarTime,
 }
 
 /// The bosses whose intro end event no tree of ours sends, by vitals row, with the time from the
@@ -86,42 +102,220 @@ struct IntroEnd {
 /// comes with it for `Lost_Monarch` (`quests-01-soul trial` too) and Asena, and before it for the
 /// mammoth (1.135 and 1.151 s), Loth (3.200 and 3.202 s, `EXP-Glacial-Tarn` too), Medusa (1.136 s)
 /// and Alecksi (0.235 s). Ours comes at the time of the first.
-const INTRO_ENDS: [IntroEnd; 6] = [
+///
+/// The rows after `Lost_Monarch` are Observed the same way (3135 against the stage starts); the
+/// recordings of each are in the findings note `2026-12-28-boss-health-bar-trigger.md`. Their trees
+/// are missing, play no intro, or end it before the marker of the trigger.
+static INTRO_ENDS: [IntroEnd; 35] = [
     IntroEnd {
         vitals: "FL_Mammoth_Boss_DG_FirstLight_01",
-        event_after_ms: 2_667,
+        event_after_ms: Some(2_667),
         bar_trigger: ENABLE_NAMEPLATE,
-        bar_after_ms: 1_524,
+        bar: BarTime::InIntro(1_524),
     },
     IntroEnd {
         vitals: "Evil_Knight_Heavy_CommanderLoth_Boss",
-        event_after_ms: 7_002,
+        event_after_ms: Some(7_002),
         bar_trigger: ENABLE_NAMEPLATE,
-        bar_after_ms: 3_801,
+        bar: BarTime::InIntro(3_801),
     },
     IntroEnd {
         vitals: "Trial_Quest_Dracula_Boss_Alecksi",
-        event_after_ms: 7_052,
+        event_after_ms: Some(7_052),
         bar_trigger: ENABLE_MARKER,
-        bar_after_ms: 6_817,
+        bar: BarTime::InIntro(6_817),
     },
     IntroEnd {
         vitals: "FL_Medusa",
-        event_after_ms: 13_749,
+        event_after_ms: Some(13_749),
         bar_trigger: ENABLE_NAMEPLATE,
-        bar_after_ms: 12_613,
+        bar: BarTime::InIntro(12_613),
     },
     IntroEnd {
         vitals: "Werewolf_Asena_MSQ_Pt2",
-        event_after_ms: 684,
+        event_after_ms: Some(684),
         bar_trigger: ENABLE_MARKER,
-        bar_after_ms: 684,
+        bar: BarTime::InIntro(684),
     },
     IntroEnd {
         vitals: "Lost_Monarch",
-        event_after_ms: 3_066,
+        event_after_ms: Some(3_066),
         bar_trigger: ENABLE_NAMEPLATE,
-        bar_after_ms: 3_066,
+        bar: BarTime::InIntro(3_066),
+    },
+    IntroEnd {
+        vitals: "Dynasty_Empress_Solo",
+        event_after_ms: Some(14_033),
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::InIntro(12_898),
+    },
+    IntroEnd {
+        vitals: "Medea_Caster",
+        event_after_ms: Some(2_486),
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::InIntro(1_352),
+    },
+    IntroEnd {
+        vitals: "Upyr_Morgaine",
+        event_after_ms: Some(8_101),
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::InIntro(7_570),
+    },
+    IntroEnd {
+        vitals: "Trial_Quest_Seraphim_Boss_Blind_Seraph",
+        event_after_ms: Some(3_367),
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::InIntro(2_734),
+    },
+    IntroEnd {
+        vitals: "Trial_Quest_Seraphim_Boss_Breathless_Seraph",
+        event_after_ms: Some(2_333),
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::InIntro(2_266),
+    },
+    IntroEnd {
+        vitals: "Trial_Quest_Seraphim_Boss_Heartless_Seraph",
+        event_after_ms: Some(3_333),
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::InIntro(2_701),
+    },
+    IntroEnd {
+        vitals: "Trial_Quest_Seraphim_Boss_Mute_Seraph",
+        event_after_ms: Some(3_367),
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::InIntro(2_734),
+    },
+    IntroEnd {
+        vitals: "Naga_AncientGuardian_IceGuardian_Solo",
+        event_after_ms: Some(4_778),
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::InIntro(4_480),
+    },
+    IntroEnd {
+        vitals: "Season_02_Flamekeeper_Boss_Q12",
+        event_after_ms: Some(1_250),
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::InIntro(1_050),
+    },
+    IntroEnd {
+        vitals: "Hercyne_Broodmother",
+        event_after_ms: Some(8_880),
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::InIntro(8_515),
+    },
+    IntroEnd {
+        vitals: "Hercyne_Echidna",
+        event_after_ms: Some(7_284),
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::WithIntroEnd,
+    },
+    IntroEnd {
+        vitals: "Hercyne_Typhon",
+        event_after_ms: Some(8_200),
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::InIntro(6_970),
+    },
+    IntroEnd {
+        vitals: "IoN_Lost_Monarch_Elite",
+        event_after_ms: Some(1_684),
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::WithIntroEnd,
+    },
+    IntroEnd {
+        vitals: "Isabella_MSQ2",
+        event_after_ms: None,
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::InIntro(14_530),
+    },
+    IntroEnd {
+        vitals: "Werewolf_Asena_MSQ_Pt1",
+        event_after_ms: None,
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::WithIntroEnd,
+    },
+    IntroEnd {
+        vitals: "Dryad_Siren",
+        event_after_ms: None,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::WithIntroEnd,
+    },
+    IntroEnd {
+        vitals: "Corrupted_Leviathan",
+        event_after_ms: None,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::WithIntroEnd,
+    },
+    IntroEnd {
+        vitals: "Naga_AngryEarth",
+        event_after_ms: None,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::WithIntroEnd,
+    },
+    IntroEnd {
+        vitals: "AnubianGuardian_Horus_Boss",
+        event_after_ms: None,
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::AfterStage("03 - Intro - Horus Goliath", 5_517),
+    },
+    IntroEnd {
+        vitals: "Brother_Umberto",
+        event_after_ms: None,
+        bar_trigger: "Marker",
+        bar: BarTime::AfterStage("Intro 0.1 - Play", 5_950),
+    },
+    IntroEnd {
+        vitals: "Trial_Quest_Dracula_Cecilia",
+        event_after_ms: None,
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::AfterStage("Wave 3 - Interlude I - Alecksi vs. Cecilia", 19_849),
+    },
+    IntroEnd {
+        vitals: "Sandworm",
+        event_after_ms: None,
+        bar_trigger: "Nameplate_On",
+        bar: BarTime::AfterStage("Stage1_Sandworm", 13_706),
+    },
+    IntroEnd {
+        vitals: "Evil_Knight_Gruntmaster",
+        event_after_ms: None,
+        bar_trigger: "Enable_Nameplate",
+        bar: BarTime::AfterStage("Phase 01 - Main Phase", 2_668),
+    },
+    IntroEnd {
+        vitals: "AngryEarth_Dryad_Siren_Boss_Catacombs",
+        event_after_ms: None,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::AfterStage(CATACOMBS_INTRO, 3_000),
+    },
+    IntroEnd {
+        vitals: "Evil_Knight_Flamekeeper_Boss_Catacombs",
+        event_after_ms: None,
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::AfterStage(CATACOMBS_INTRO, 1_068),
+    },
+    IntroEnd {
+        vitals: "IceGolem_Boss_Catacombs",
+        event_after_ms: None,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::AfterStage(CATACOMBS_INTRO, 1_614),
+    },
+    IntroEnd {
+        vitals: "Wildlife_GorillaElemental_Boss_Catacombs",
+        event_after_ms: None,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::AfterStage(CATACOMBS_INTRO, 4_984),
+    },
+    IntroEnd {
+        vitals: "Dryad_Fulgoris_Boss_Catacombs",
+        event_after_ms: None,
+        bar_trigger: ENABLE_NAMEPLATE,
+        bar: BarTime::AfterStage(CATACOMBS_INTRO, 5_548),
+    },
+    IntroEnd {
+        vitals: "WB_Corrupted_ShatterMtn_WingedIsabella",
+        event_after_ms: None,
+        bar_trigger: ENABLE_MARKER,
+        bar: BarTime::AfterStage("Wave_01 - Objective: Kill Boss", 1_349),
     },
 ];
 /// The game modes whose bosses take these rules: the expeditions and the trials (their ids
@@ -293,18 +487,18 @@ pub(super) struct LinkedBosses {
 }
 
 impl LinkedBosses {
-    /// The trigger that shows the bar of boss `boss` of intro `end`, at its time in a stage of
-    /// `awaited` (each event with its stage's start), one time in each stage.
+    /// The trigger that shows the bar of boss `boss` of intro `end`, `after_ms` after one of the
+    /// stage starts `started`, one time for each start.
     fn bar_trigger_due(
         &mut self,
         boss: u64,
         end: &IntroEnd,
-        awaited: &[(String, u64)],
+        (started, after_ms): (&[u64], u64),
         now_ms: u64,
     ) -> Option<&'static str> {
-        let &(_, started_ms) = awaited
+        let &started_ms = started
             .iter()
-            .find(|(_, started_ms)| now_ms >= started_ms.saturating_add(end.bar_after_ms))?;
+            .find(|started_ms| now_ms >= started_ms.saturating_add(after_ms))?;
         let shown = self.bars_shown.insert(boss, started_ms);
         (shown != Some(started_ms)).then_some(end.bar_trigger)
     }
@@ -325,9 +519,14 @@ fn boss_rules_apply(game_mode: &str) -> bool {
 /// The intro that no tree of ours ends of a boss of vitals row `vitals` (CRC-32 of the lowercase
 /// id); `None` for another boss.
 fn intro_end(vitals: u32) -> Option<&'static IntroEnd> {
-    INTRO_ENDS
-        .iter()
-        .find(|end| lowercase_crc32(end.vitals) == vitals)
+    // asked for every mob of the open world's encounters in each tick
+    static BY_ROW: LazyLock<HashMap<u32, &IntroEnd>> = LazyLock::new(|| {
+        let by_row = INTRO_ENDS.iter();
+        by_row
+            .map(|end| (lowercase_crc32(end.vitals), end))
+            .collect()
+    });
+    BY_ROW.get(&vitals).copied()
 }
 
 /// The events of `awaited` (each with its stage's start) that a boss of intro `end` sends at
@@ -335,12 +534,76 @@ fn intro_end(vitals: u32) -> Option<&'static IntroEnd> {
 fn intro_events_due(end: &IntroEnd, awaited: Vec<(String, u64)>, now_ms: u64) -> Vec<String> {
     awaited
         .into_iter()
-        .filter(|(_, started_ms)| now_ms >= started_ms.saturating_add(end.event_after_ms))
+        .filter(|(_, started_ms)| {
+            end.event_after_ms
+                .is_some_and(|after_ms| now_ms >= started_ms.saturating_add(after_ms))
+        })
         .map(|(event, _)| event)
         .collect()
 }
 
+/// The bar trigger that a boss of intro `end` runs with encounter event `event`.
+fn bar_with_event(end: &IntroEnd, event: &str) -> Option<&'static str> {
+    (matches!(end.bar, BarTime::WithIntroEnd) && event == INTRO_COMPLETE).then_some(end.bar_trigger)
+}
+
 impl SimWorld {
+    /// What the bosses of [`INTRO_ENDS`] do at `now_ms` in the encounters that run here.
+    pub(super) fn tick_boss_intros(&mut self, now_ms: u64) {
+        let mut intros = Vec::new();
+        let mut here = Vec::new();
+        for run in [&self.dungeon_run, &self.world_events]
+            .into_iter()
+            .flatten()
+        {
+            for boss in run.mobs() {
+                let Some(end) = self.mobs.vitals_of(boss).and_then(intro_end) else {
+                    continue;
+                };
+                if !self.mobs.lives(boss) {
+                    continue;
+                }
+                here.push(boss);
+                let awaited = run.awaited_intro_events(boss);
+                let bar = match end.bar {
+                    BarTime::InIntro(after_ms) => {
+                        let started = awaited.iter().map(|(_, started_ms)| *started_ms);
+                        (started.collect(), after_ms)
+                    }
+                    BarTime::WithIntroEnd => (Vec::new(), 0),
+                    BarTime::AfterStage(stage, after_ms) => {
+                        let started = run.stage_started_ms(boss, stage);
+                        (started.into_iter().collect(), after_ms)
+                    }
+                };
+                intros.push((boss, end, awaited, bar));
+            }
+        }
+        let linked = &mut self.linked_bosses;
+        linked.bars_shown.retain(|boss, _| here.contains(boss));
+        for (boss, end, awaited, (started, after_ms)) in intros {
+            if let Some(trigger) = linked.bar_trigger_due(boss, end, (&started, after_ms), now_ms) {
+                tracing::info!(boss, trigger, "boss health bar shown");
+                self.mobs.run_slice_triggers(boss, trigger);
+            }
+            for event in intro_events_due(end, awaited, now_ms) {
+                tracing::info!(boss, event, "boss intro event");
+                linked.events.push((boss, event));
+            }
+        }
+    }
+
+    /// The bars that come with the intro ends in `events` ([`BarTime::WithIntroEnd`]).
+    pub(super) fn show_bars_of_intro_ends(&mut self, events: &[(u64, String)]) {
+        for (boss, event) in events {
+            let end = self.mobs.vitals_of(*boss).and_then(intro_end);
+            if let Some(trigger) = end.and_then(|end| bar_with_event(end, event)) {
+                tracing::info!(boss, trigger, "boss health bar shown");
+                self.mobs.run_slice_triggers(*boss, trigger);
+            }
+        }
+    }
+
     /// The linked boss rules at `now_ms` (module text): the intros of the bosses of the
     /// instance's expedition or trial, and the Goliaths' fight.
     pub(super) fn tick_linked_bosses(&mut self, now_ms: u64) {
@@ -356,24 +619,6 @@ impl SimWorld {
             .filter_map(|mob| Some((mob, run.boss_intro_over(mob)?)))
             .filter(|(mob, _)| self.mobs.lives(*mob))
             .collect();
-        let intros: Vec<_> = bosses
-            .iter()
-            .filter_map(|&(mob, _)| {
-                let end = intro_end(self.mobs.vitals_of(mob)?)?;
-                Some((mob, end, run.awaited_intro_events(mob)))
-            })
-            .collect();
-        for (boss, end, awaited) in intros {
-            let linked = &mut self.linked_bosses;
-            if let Some(trigger) = linked.bar_trigger_due(boss, end, &awaited, now_ms) {
-                tracing::info!(boss, trigger, "boss health bar shown");
-                self.mobs.run_slice_triggers(boss, trigger);
-            }
-            for event in intro_events_due(end, awaited, now_ms) {
-                tracing::info!(boss, event, "boss intro event");
-                linked.events.push((boss, event));
-            }
-        }
         let brute_row = lowercase_crc32(BRUTE);
         let horus_row = lowercase_crc32(HORUS);
         let of_row = |row: u32| {
@@ -403,9 +648,6 @@ impl SimWorld {
         self.linked_bosses
             .intro_ended
             .retain(|mob| living.contains(mob));
-        self.linked_bosses
-            .bars_shown
-            .retain(|mob, _| living.contains(mob));
         match pair {
             Some(((brute, brute_intro), (horus, _))) => {
                 let over = self.intro_due(brute, brute_intro, now_ms);
@@ -600,21 +842,43 @@ mod tests {
         let end = end_of("Lost_Monarch");
         let mut linked = LinkedBosses::default();
         let mut due = |started: u64, now_ms: u64| {
-            linked.bar_trigger_due(BOSS, end, &awaited(started), now_ms)
+            linked.bar_trigger_due(BOSS, end, (&[started], BAR_MS), now_ms)
         };
         assert_eq!(due(STARTED, STARTED + BAR_MS - 1), None);
         assert_eq!(due(STARTED, STARTED + BAR_MS), Some(ENABLE_NAMEPLATE));
         assert_eq!(due(STARTED, STARTED + BAR_MS + 1), None, "one time");
         assert_eq!(due(NEXT_TRY, NEXT_TRY + BAR_MS), Some(ENABLE_NAMEPLATE));
-        assert_eq!(linked.bar_trigger_due(BOSS, end, &[], NEXT_TRY), None);
+        assert_eq!(
+            linked.bar_trigger_due(BOSS, end, (&[], BAR_MS), NEXT_TRY),
+            None
+        );
     }
 
     /// A stage ends with its event, so a later bar would never come.
     #[test]
     fn no_bar_comes_after_the_event_that_ends_its_intro() {
         for end in &INTRO_ENDS {
-            assert!(end.bar_after_ms <= end.event_after_ms, "{}", end.vitals);
+            if let (BarTime::InIntro(bar_ms), Some(event_ms)) = (end.bar, end.event_after_ms) {
+                assert!(bar_ms <= event_ms, "{}", end.vitals);
+            }
         }
+    }
+
+    /// Retail `The Siren` expedition: her bar comes with the end of her intro. Another event, or a
+    /// boss with a time of its own, shows none.
+    #[test]
+    fn a_bar_comes_with_the_intro_end_only() {
+        let siren = end_of("Dryad_Siren");
+        assert_eq!(
+            bar_with_event(siren, INTRO_COMPLETE),
+            Some(ENABLE_NAMEPLATE)
+        );
+        assert_eq!(bar_with_event(siren, "Start_Phase_2_Tornado"), None);
+        assert_eq!(bar_with_event(end_of("Lost_Monarch"), INTRO_COMPLETE), None);
+        assert!(
+            intro_events_due(siren, awaited(STARTED), u64::MAX).is_empty(),
+            "her tree sends it"
+        );
     }
 
     /// Each boss's slice has its bar trigger in the content data, at the address of the retail
@@ -622,7 +886,7 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn the_slice_of_each_boss_has_its_bar_trigger() {
-        const SLICES: [(&str, &str, u64, u64); 7] = [
+        const SLICES: [(&str, &str, u64, u64); 39] = [
             (
                 "FL_Mammoth_Boss_DG_FirstLight_01",
                 "slices/characters/mammoth_boss_dg_firstlight_01.dynamicslice",
@@ -648,6 +912,12 @@ mod tests {
                 0x7be5_2466_d7cc_d2a2,
             ),
             (
+                "FL_Medusa",
+                "slices/characters/namedcharacters/ai_fl_medusa_daily.dynamicslice",
+                0x000a_0000_0000,
+                0x7be5_2466_d7cc_d2a2,
+            ),
+            (
                 "Werewolf_Asena_MSQ_Pt2",
                 "slices/characters/werewolf_lord_pt2.dynamicslice",
                 0x0074_0000_0000,
@@ -665,17 +935,210 @@ mod tests {
                 0x0019_0000_0000,
                 0xc1eb_640d_26db_ac29,
             ),
+            (
+                "Dynasty_Empress_Solo",
+                "slices/characters/dynasty_empress_solo.dynamicslice",
+                0x000d_0000_0000,
+                0x13e7_fa96_b345_b3a6,
+            ),
+            (
+                "Medea_Caster",
+                "slices/encounters/msq/ai_ww_medea_caster_console.dynamicslice",
+                0x0019_c8c2_9385,
+                0xdeac_2695_070f_653d,
+            ),
+            (
+                "Upyr_Morgaine",
+                "slices/characters/soultrial/morgaine/upyr_morgaine.dynamicslice",
+                0x0000_0000_0000,
+                0xbeef_a6dc_e92c_c660,
+            ),
+            (
+                "Trial_Quest_Seraphim_Boss_Blind_Seraph",
+                "slices/characters/trials/seraphim/trial_quest_seraphim_boss_blind_seraph.dynamicslice",
+                0x0025_6950_ea27,
+                0xee39_227a_c920_03f9,
+            ),
+            (
+                "Trial_Quest_Seraphim_Boss_Breathless_Seraph",
+                "slices/characters/trials/seraphim/trial_quest_seraphim_boss_breathless_seraph.dynamicslice",
+                0x0025_6950_ea27,
+                0xee39_227a_c920_03f9,
+            ),
+            (
+                "Trial_Quest_Seraphim_Boss_Heartless_Seraph",
+                "slices/characters/trials/seraphim/trial_quest_seraphim_boss_heartless_seraph.dynamicslice",
+                0x0025_6950_ea27,
+                0xee39_227a_c920_03f9,
+            ),
+            (
+                "Trial_Quest_Seraphim_Boss_Mute_Seraph",
+                "slices/characters/trials/seraphim/trial_quest_seraphim_boss_mute_seraph.dynamicslice",
+                0x0025_6950_ea27,
+                0xee39_227a_c920_03f9,
+            ),
+            (
+                "Naga_AncientGuardian_IceGuardian_Solo",
+                "slices/characters/seasons/season_04/ancient_ice_guardian_trial_boss_solo.dynamicslice",
+                0x000b_0000_0000,
+                0xee39_227a_c920_03f9,
+            ),
+            (
+                "Naga_AncientGuardian_IceGuardian_Solo",
+                "slices/characters/seasons/season_04/ancient_ice_guardian_trial_boss_solo_daily.dynamicslice",
+                0x000b_0000_0000,
+                0xee39_227a_c920_03f9,
+            ),
+            (
+                "Season_02_Flamekeeper_Boss_Q12",
+                "slices/characters/seasons/season_02/season_02_flamekeeper_boss_q12.dynamicslice",
+                0x033a_9cf5_50fd,
+                0x0ec2_d83c_faa1_3482,
+            ),
+            (
+                "Hercyne_Broodmother",
+                "slices/characters/expeditions/hercyneraid/broodmother/hercyne_broodmother.dynamicslice",
+                0x0039_0000_0000,
+                0x7be5_2466_d7cc_d2a2,
+            ),
+            (
+                "Hercyne_Echidna",
+                "slices/characters/hercyne_echidna.dynamicslice",
+                0x0021_bfb5_9d6b,
+                0x140a_3751_233e_0e01,
+            ),
+            (
+                "Hercyne_Typhon",
+                "slices/characters/hercyne_typhon.dynamicslice",
+                0x0069_e0b6_4389,
+                0x22a3_9e6c_ad58_c8ac,
+            ),
+            (
+                "IoN_Lost_Monarch_Elite",
+                "slices/dungeon/raid_monarchbluff/ld_characters/ion_lost_monarch_elite_chapter2.dynamicslice",
+                0x0201_ab38_5501,
+                0xc1eb_640d_26db_ac29,
+            ),
+            (
+                "IoN_Lost_Monarch_Elite",
+                "slices/dungeon/raid_monarchbluff/ld_characters/ion_lost_monarch_elite_chapter2.dynamicslice",
+                0x6b1e_ba72_6523_9432,
+                0x56e7_981c_349e_aa72,
+            ),
+            (
+                "Isabella_MSQ2",
+                "slices/characters/isabella_msq2.dynamicslice",
+                0x0000_0000_0000,
+                0x181f_aa29_4247_db47,
+            ),
+            (
+                "Werewolf_Asena_MSQ_Pt1",
+                "slices/encounters/msq/werewolf_lord.dynamicslice",
+                0x003e_6db6_6243,
+                0x26ae_ba74_d302_ec16,
+            ),
+            (
+                "Dryad_Siren",
+                "slices/characters/dryad_siren.dynamicslice",
+                0x003e_0000_0000,
+                0x4acc_4b37_9bf2_2072,
+            ),
+            (
+                "Corrupted_Leviathan",
+                "slices/characters/corrupted_leviathan.dynamicslice",
+                0x0003_0000_0000,
+                0x059a_9bcf_46c6_e616,
+            ),
+            (
+                "Naga_AngryEarth",
+                "slices/characters/naga_angry_earth.dynamicslice",
+                0x5d3d_8ac9_f7f0_cba1,
+                0x059a_9bcf_46c6_e616,
+            ),
+            (
+                "AnubianGuardian_Horus_Boss",
+                "slices/characters/anubianguardian_horus_boss.dynamicslice",
+                0x2c9b_d82a_cef0_fc47,
+                0x051f_1468_c8fe_3853,
+            ),
+            (
+                "Brother_Umberto",
+                "slices/characters/brother_umberto.dynamicslice",
+                0x0000_0000_0000,
+                0x0050_a658_8878_08b8,
+            ),
+            (
+                "Trial_Quest_Dracula_Cecilia",
+                "slices/characters/trials/dracula/trial_quest_dracula_cecilia.dynamicslice",
+                0x0000_0000_0000,
+                0x3406_c8fe_d93f_78d6,
+            ),
+            (
+                "Sandworm",
+                "slices/characters/sandworm.dynamicslice",
+                0x0000_0000_0000,
+                0xdc9f_1b27_cd26_cbc2,
+            ),
+            (
+                "Evil_Knight_Gruntmaster",
+                "slices/characters/evil_knight_gruntmaster_boss.dynamicslice",
+                0x026e_1a31_7685,
+                0x21e7_c6fd_d03a_bb54,
+            ),
+            (
+                "AngryEarth_Dryad_Siren_Boss_Catacombs",
+                "slices/characters/catacombsboss/dryadsiren/catacombs_dryad_siren_boss.dynamicslice",
+                0x001b_0000_0000,
+                0x4acc_4b37_9bf2_2072,
+            ),
+            (
+                "Evil_Knight_Flamekeeper_Boss_Catacombs",
+                "slices/characters/catacombsboss/flamekeeper/catacombs_flamekeeper_boss.dynamicslice",
+                0x0007_0000_0000,
+                0x0ec2_d83c_faa1_3482,
+            ),
+            (
+                "IceGolem_Boss_Catacombs",
+                "slices/characters/catacombsboss/icegolem/catacombs_icegolem_boss.dynamicslice",
+                0x0000_0000_0000,
+                0x6a29_2260_0b3e_8435,
+            ),
+            (
+                "Wildlife_GorillaElemental_Boss_Catacombs",
+                "slices/characters/catacombsboss/gorillaelemental/catacombs_gorillaelemental_boss.dynamicslice",
+                0x003c_0000_0000,
+                0xebbb_e416_ab4f_ae4d,
+            ),
+            (
+                "Dryad_Fulgoris_Boss_Catacombs",
+                "slices/characters/catacombsboss/fulgoris/catacombs_fulgoris_boss.dynamicslice",
+                0x01eb_ea50_96fe,
+                0xa395_eca6_9002_52b1,
+            ),
+            (
+                "WB_Corrupted_ShatterMtn_WingedIsabella",
+                "slices/worldevents/dunwood/gimmicks/arcanatarot/tarottower_bossfight/worldevent_ai_corruption_isabella_10223.dynamicslice",
+                0x0063_e637_c242,
+                0xb4a7_1754_3e1a_d195,
+            ),
         ];
         let data = nw_ai::data::AiData::load(&nw_content::layout::repo_layout())
             .expect("run `content-tool ai-data` first");
         for (vitals, slice, child, component) in SLICES {
             let arch = data.archetype(slice).expect(slice);
             let trigger = end_of(vitals).bar_trigger;
-            let found: Vec<(u64, u64)> = arch
-                .triggers_named(trigger, |id| data.name(id))
-                .map(|found| (found.child, found.component))
-                .collect();
-            assert_eq!(found, [(child, component)], "{slice}");
+            let mut found = arch.triggers_named(trigger, |id| data.name(id));
+            assert!(
+                found.any(|found| (found.child, found.component) == (child, component)),
+                "{slice}"
+            );
+        }
+        for end in &INTRO_ENDS {
+            assert!(
+                SLICES.iter().any(|(vitals, ..)| *vitals == end.vitals),
+                "{} has no address",
+                end.vitals
+            );
         }
     }
 
@@ -688,6 +1151,112 @@ mod tests {
         }
         for mode in ["Arena3v3", "OutpostRush", ""] {
             assert!(!boss_rules_apply(mode), "{mode}");
+        }
+    }
+
+    /// Echidna's intro ends and shows her bar, and the winged Isabella of the open world shows hers
+    /// after her stage starts, each one time, in the times of the retail recordings.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_boss_of_a_running_encounter_shows_its_bar_one_time() {
+        use nw_world::dungeon_scripts::{LevelScript, ObjectiveSpec, Spawn, Stage, StageObjective};
+
+        use crate::combat::test_support::{TEST_LEVEL, test_source};
+        use crate::mob_ai::{AiRates, MobAi};
+        use crate::world::dungeon_script::{DungeonRun, OpenWorldRules};
+        use crate::world::spell_areas::tests::world_with_ai;
+        use crate::world::tests::{NOW, SERVER_TIME, admit_at, table, test_spawn};
+        const TICK_MS: u64 = 33;
+        const RUN_MS: u64 = 12_000;
+        const PLAYER: u64 = 7;
+        const AT: [f32; 3] = [0.0, 10.0, 50.0];
+        for (vitals, stage, asset, bar_ms) in [
+            (
+                "Hercyne_Echidna",
+                "Intro 1 Intro Anim",
+                0x931a_127b_2a75_504f_89d6_1638_6728_bb44_u128,
+                7_284,
+            ),
+            (
+                "WB_Corrupted_ShatterMtn_WingedIsabella",
+                "Wave_01 - Objective: Kill Boss",
+                0x69c1_f78f_3789_5a19_96b9_2143_2677_6452_u128,
+                1_349,
+            ),
+        ] {
+            let data = nw_ai::data::AiData::load(&nw_content::layout::repo_layout())
+                .expect("run `content-tool ai-data` first");
+            let looks = [(lowercase_crc32(vitals), asset.to_be_bytes())]
+                .into_iter()
+                .collect();
+            let ai = std::sync::Arc::new(MobAi::new(data, AiRates::default(), looks));
+            let mut source = test_source();
+            let plain = source.base_types[0].1.clone();
+            source.base_types.push((vitals.to_owned(), plain));
+            let mut world = world_with_ai(source, test_spawn(AT[0]), ai);
+            world.set_table(&table(&["sim-a"])).expect("one sim");
+            let mut encounter = crate::world::run_plan::tests::boss_encounter();
+            let boss = &mut encounter.targets[1].slices[0];
+            boss.percent = 100;
+            let mob = boss.mob.as_mut().expect("the boss");
+            vitals.clone_into(&mut mob.vitals_id);
+            mob.level = TEST_LEVEL;
+            encounter.auto_activate = true;
+            encounter.position = AT;
+            encounter.stages = vec![Stage {
+                name: stage.to_owned(),
+                spawns: vec![Spawn {
+                    target: 1,
+                    count: 1,
+                    locations: vec![AT],
+                    ..Spawn::default()
+                }],
+                objectives: vec![StageObjective {
+                    time_limit_s: 0,
+                    succeed_on_timeout: false,
+                    failure: false,
+                    kind: ObjectiveSpec::EncounterEvent {
+                        event: INTRO_COMPLETE.to_owned(),
+                    },
+                }],
+                ..Stage::default()
+            }];
+            world.settings.world_events = true;
+            world.world_events = Some(DungeonRun::of_open_world(
+                LevelScript {
+                    encounters: vec![encounter],
+                    ..LevelScript::default()
+                },
+                OpenWorldRules {
+                    near_m: 100.0,
+                    respawn_ms: 600_000,
+                },
+                &|_| false,
+            ));
+            world
+                .admit(&admit_at(PLAYER, AT[0], true), NOW, SERVER_TIME)
+                .expect("admit");
+            let (mut started_ms, mut shown) = (None, Vec::new());
+            for now_ms in (NOW..NOW + RUN_MS).step_by(TICK_MS as usize) {
+                world.last_now_ms = now_ms;
+                world.tick_boss_intros(now_ms);
+                world.tick_dungeon_script(now_ms);
+                let run = world.world_events.as_ref().expect("the encounter");
+                if let Some(boss) = run.mobs().next() {
+                    started_ms = started_ms.or_else(|| run.stage_started_ms(boss, stage));
+                }
+                let ran = world.mobs.take_triggers();
+                shown.extend(ran.into_iter().map(|(_, trigger)| (now_ms, trigger)));
+            }
+            let started_ms = started_ms.expect("its stage starts");
+            let [(at_ms, _)] = shown[..] else {
+                panic!("{vitals}: {shown:?}");
+            };
+            let after_ms = at_ms - started_ms;
+            assert!(
+                (bar_ms..=bar_ms + 2 * TICK_MS).contains(&after_ms),
+                "{vitals}: {after_ms} ms"
+            );
         }
     }
 
