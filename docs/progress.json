@@ -3368,6 +3368,10 @@
             {
               "check": "The third arrow of Rapid Shot, the shapes of a dagger ability and of a heart rune, and the range of the shrapnel upgrade follow the game data (2026-12-27, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "A mob's arrow, bolt or bomb stops at the first rock or wall on its way, so a player behind cover takes no hit, as retail shots end on the level (169 retail recordings, `SQ-Elysian-Wilds-1` 344.49 s; 2026-12-28, tests). A mob does not yet walk to a place where it sees the player: its sight check is open.",
+              "proof": "tests"
             }
           ]
         },
@@ -7942,6 +7946,10 @@
             {
               "check": "An overdue house can still be entered, left and entered again, and its tax paid late (retail enter_into_a_disabled_house).",
               "proof": "tests"
+            },
+            {
+              "check": "A house preview lets the player into the plot and back out with no house of its own, and leaving shows no loading screen, as retail (client `FUN_14359a0e0`, retail house plot recordings; 2026-12-28, tests). No retail recording of a real preview is known.",
+              "proof": "tests"
             }
           ]
         },
@@ -8468,5 +8476,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-28",
-  "lastCommit": "027e8e88"
+  "lastCommit": "ee9d45e5"
 }
