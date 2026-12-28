@@ -5836,6 +5836,10 @@
               "proof": "tests"
             },
             {
+              "check": "Closing the bait window keeps it closed when the bait choice and the close arrive in either order. A repeated cancel preserves the bait and a new press after acknowledgement opens the window again (2026-12-29, tests only).",
+              "proof": "tests"
+            },
+            {
               "check": "Result of the live run: Unknown.",
               "proof": "none"
             },

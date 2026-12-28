@@ -142,6 +142,8 @@ pub(super) struct FishingKeys {
     pub(super) toggle: bool,
     /// The bait window key was pressed.
     pub(super) bait_window: bool,
+    /// The input was recorded while the client still showed the bait window.
+    from_bait_window: bool,
     /// The attack key was pressed.
     pub(super) press: bool,
     /// The attack key is held.
@@ -156,6 +158,8 @@ impl FishingKeys {
         Self {
             toggle: record.fishing_toggle_pressed(),
             bait_window: record.bait_window_pressed(),
+            from_bait_window: record.row_14.map(u32::from)
+                == Some(FishingState::ApplyingBait.value()),
             press: record.attack_pressed(),
             held: record.attack_held(),
             release: record.attack_released(),
@@ -500,7 +504,7 @@ impl PlayerFishing {
         if keys.toggle {
             self.toggle(pole, now_ms, &mut actions);
         } else if keys.bait_window {
-            self.bait_window();
+            self.bait_window(keys.from_bait_window);
         } else if keys.press {
             self.press(now_ms, &mut actions);
         } else if keys.release
@@ -536,18 +540,32 @@ impl PlayerFishing {
         }
     }
 
-    fn bait_window(&mut self) {
+    fn bait_window(&mut self, from_bait_window: bool) {
         match self.phase {
-            Phase::Equipped => {
+            // Observed in 25810808 fishing.luac: OnApplyBaitPressed sends
+            // RequestApplyBait and closes the window via RequestCloseBaitBox.
+            // The toggle can arrive after 2309 has already closed the window.
+            // Row 14 only vetoes a stale press. It cannot set the server phase.
+            Phase::Equipped if !from_bait_window && !self.bait_close_in_flight() => {
                 self.enter(FishingState::ApplyingBait);
                 self.phase = Phase::ApplyingBait;
             }
-            Phase::ApplyingBait => {
-                self.enter(FishingState::FishingEquipped);
-                self.phase = Phase::Equipped;
-            }
+            Phase::ApplyingBait => self.apply_bait(None),
             _ => {}
         }
+    }
+
+    /// Until the client acknowledges the close, another toggle can belong to
+    /// the old window even when that input has no fishing state.
+    fn bait_close_in_flight(&self) -> bool {
+        let Some((last, earlier)) = self.steps.unacknowledged.split_last() else {
+            return false;
+        };
+        let previous = earlier
+            .last()
+            .map(|step| step.state)
+            .or_else(|| self.steps.acknowledged.last().copied());
+        last.state == FishingState::FishingEquipped && previous == Some(FishingState::ApplyingBait)
     }
 
     /// The bait window closes on bait `item` (2309); `None` for a bait the player does not carry,
@@ -1698,6 +1716,69 @@ mod tests {
         );
         fishing.acknowledge(fishing.steps.next);
         (fishing, 2)
+    }
+
+    #[test]
+    fn applying_bait_and_closing_the_window_work_in_either_order() {
+        // Observed in Fishing, 1782652288392..1782652290576 (fish_bait.toml):
+        // toggleFishingBaitWindow (265) and ApplyBait (2309). Exercise both
+        // arrival orders, including a late close after acknowledgement.
+        use nw_messages::ClientControls;
+
+        let idle = ClientControls::default();
+        let press = idle.clone().with_recorded(&[265]);
+        let mut record = InputRecord::of_controls(1, &press, &idle);
+        let toggle = FishingKeys::of(&record);
+        record.row_14 = Some(u8::try_from(FishingState::ApplyingBait.value()).expect("state"));
+        let close = FishingKeys::of(&record);
+        for apply_first in [true, false] {
+            let (mut fishing, n) = equipped();
+            fishing.keys(n, toggle, true, NOW);
+            assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
+            fishing.acknowledge(fishing.next_sequence());
+            let item = "BaitFreshFireflyT3";
+            if apply_first {
+                fishing.apply_bait(Some(item.to_owned()));
+                fishing.keys(n + 1, close, true, NOW);
+            } else {
+                fishing.keys(n + 1, close, true, NOW);
+                fishing.apply_bait(Some(item.to_owned()));
+            }
+            assert_eq!(fishing.bait(), Some(item));
+            assert_eq!(states(&fishing), [FishingState::FishingEquipped]);
+            fishing.acknowledge(fishing.next_sequence());
+            fishing.keys(n + 2, close, true, NOW);
+            assert!(
+                states(&fishing).is_empty(),
+                "late close after acknowledgement"
+            );
+            fishing.keys(n + 3, toggle, true, NOW);
+            assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
+        }
+    }
+
+    #[test]
+    fn repeated_cancel_waits_for_the_close_ack_and_keeps_the_bait() {
+        let (mut fishing, n) = equipped();
+        fishing.apply_bait(Some("BaitFreshFireflyT3".to_owned()));
+        let toggle = FishingKeys {
+            bait_window: true,
+            ..FishingKeys::default()
+        };
+        for offset in 0..5 {
+            fishing.keys(n + offset, toggle, true, NOW);
+        }
+        assert_eq!(
+            states(&fishing),
+            [FishingState::ApplyingBait, FishingState::FishingEquipped]
+        );
+        fishing.acknowledge(fishing.next_sequence().wrapping_sub(1));
+        fishing.keys(n + 5, toggle, true, NOW);
+        assert_eq!(states(&fishing), [FishingState::FishingEquipped]);
+        assert_eq!(fishing.bait(), Some("BaitFreshFireflyT3"));
+        fishing.acknowledge(fishing.next_sequence());
+        fishing.keys(n + 6, toggle, true, NOW);
+        assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
     }
 
     #[test]
