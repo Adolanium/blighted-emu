@@ -872,6 +872,18 @@
             {
               "check": "An admin teleport shows the loading screen, so the player does not fall through the ground (2026-12-27, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "The gear page lists a player's worn and bag items with their names, icons, tier, gear score and count (2026-12-28, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A game master removes a chosen stack, or a chosen count of it, from a player in the game or out of it, with a confirm and a plain result message (2026-12-28, tests). Out of the game needs the `[staff]` settings.",
+              "proof": "tests"
+            },
+            {
+              "check": "The item list shows the items with a name in the game first, and an icon path with a space before `.png` finds its icon (2026-12-28, tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -2639,6 +2651,10 @@
             },
             {
               "check": "Some hits land in a dodge and on an immune mob, as the game data says; other burns, poisons and siege areas miss there. The Immune text goes to the attacker and names the target (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "The check of where an attack is aimed reads each input record once, with 2.5 cm past a body's side, as the client's rule (2026-12-28, tests). It only writes a log line; whether a gap lost a hit is Unknown.",
               "proof": "tests"
             }
           ]
@@ -6121,6 +6137,10 @@
             {
               "check": "An unstuck lands on the player's own trail also when mobs are near, as retail: 7 of 18 retail landings had mobs within 30 m, the nearest 4.9 m away (checked 2026-12-11; the owner keeps the retail rule).",
               "proof": "tests"
+            },
+            {
+              "check": "After a fast travel channel the server sends the stand-up of the travel animation with the move itself, as the retail recording `unstuck-0fc7d2f4f5c14d81` does (2026-12-28, tests). Before, the client kept the kneel for about 5 s after the arrival and was taken over again and again.",
+              "proof": "tests"
             }
           ]
         },
@@ -7972,7 +7992,7 @@
               "proof": "tests"
             },
             {
-              "check": "A worn rune (paperdoll slot 41) turns on the rune ability list; Detonate starts at a full charge and takes it.",
+              "check": "A worn rune (paperdoll slot 45, the client's `HEART_GEM_SLOT`, `FUN_145d1af70`) turns on the rune ability list; Detonate starts at a full charge and takes it (2026-12-28, tests). Before, the server read slot 41, the mandolin slot, so a worn rune gave no ability.",
               "proof": "tests"
             },
             {
@@ -7999,6 +8019,7 @@
     }
   ],
   "nextSteps": [
+    "**Capture list from the play of 2026-12-28 (no proof yet, no change made):** the client leaves the ice gauntlet Ice Storm aim, a sprint start with the ice gauntlet and a longsword attack end one or more records before the server; the client does not move itself in a flail Blast right after Defensive Strike or in the sword leap near a mob. A client trace that writes the values the script reads for each record is needed. The upper body flinch take-overs after mob hits are the client's own (`FUN_14486c3b0`).",
     "**Play check of the fix batch of 2026-12-27 (tests ran, not played).**\n\n- Mobs: lions hit only when they are close, damage taken at level 70, gorillas and lions land where they pounce.\n- Weapons: hammer Q and R damage numbers, ability cooldown timers, the splitting grenade.\n- Quests: the mount quest at level 20, the hunt reward, the event goal text, the glyph lock page.\n- Network: the network warning pop-up, rollbacks at the water's edge and after an admin teleport.",
     "**Play check of the big join of 2026-12-27 (tests ran, not played).**\n\n- Mobs: they turn, walk and run in that order, hit only where the swing is, stay on bridges and on the ground, and go home or die when they can not get home.\n- Bosses: each one starts again after a wipe, calls its helpers one time, and its ground areas, beams and thrown shots hurt only where you see them.\n- Players: hold a hit without a jump back, dodge with a shield, step off ledges and small drops, swim in and out of water, drink and eat on a mount.\n- Dungeons and trials: gates, fog walls, kill pits and the downed state.",
     "**Play check of the mob fight fixes (2026-12-26, not played).**\n\n- Fight wolves, bison, an alligator and a dryad soldier: hits land when the swing touches you, no jump back, no slide in an idle pose, animals run away.\n- Walk behind a risen, a boar or a swamp fiend: it turns first, then walks, then runs.\n- Claw Shot in a group of mobs pulls only the one it hits; mortar and grenade blasts hurt.\n- Use the last potion of a quick slot: the slot is empty, and a new stack works.\n- A glyph chest has a lid that is there and solid.",
@@ -8034,7 +8055,8 @@
     "**GM commands, anti-cheat and admin site:** `!help`, `!level`, `!coins` and `!where` show their answers; a teleporter, inn, storage and shrine still work with anti-cheat on; a player report reaches the staff page; the live page works through a relay; the public site shows status and leaderboard rows.",
     "**Light bots:** play the beach, the first town and the tour; then teach bots to wear gear, spend points and fight with abilities.",
     "**Speed:** the player scripts run on all cores. Next: batched saves and slower thinking for mobs nobody sees, under a real load.",
-    "**Shared captures:** work through what the shared retail captures still show. Systems with no capture must be recorded before 2027-01-31."
+    "**Shared captures:** work through what the shared retail captures still show. Systems with no capture must be recorded before 2027-01-31.",
+    "**Target lock pick on retail:** our first lock takes the nearest mob inside a small circle around the crosshair, as the client code does (`FUN_142c8b350`). Check it on retail: stand near 2 mobs close together, aim at the farther one, lock."
   ],
   "done": [
     "**Fix batch and input time (2026-12-27):** fixes for damage of mobs at high level, lions and gorillas, hammer damage numbers, cooldown timers, the splitting grenade, the mount quest, the hunt reward, a glyph page and rollbacks; a player state now takes the time at which the input arrived. Tests only; not played live yet.",
@@ -8446,5 +8468,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-28",
-  "lastCommit": "2689dc38"
+  "lastCommit": "027e8e88"
 }
