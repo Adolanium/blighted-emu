@@ -139,7 +139,9 @@ test('the held stacks are the worn ones in slot order and the bag by name', () =
 
 test('a held stack shows its slot, tier, gear score, count and lock', () => {
   assert.equal(slotName({ Worn: 24 }), 'Weapon 1');
-  assert.equal(slotName({ Worn: 41 }), 'Worn');
+  assert.equal(slotName({ Worn: 41 }), 'Mandolin');
+  assert.equal(slotName({ Worn: 45 }), 'Heart rune');
+  assert.equal(slotName({ Worn: 44 }), 'Worn');
   assert.equal(slotName({ Bag: 0 }), '');
   assert.equal(heldFacts(HELD[1]), 'Weapon 1 · Tier 2 · Gear score 590 · ×1 · Locked');
   assert.equal(heldFacts(HELD[2]), '×40');

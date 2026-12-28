@@ -23,7 +23,7 @@ const SLOT_NAMES = Object.freeze({
   24: 'Weapon 1', 25: 'Weapon 2', 26: 'Weapon 3', 27: 'Off hand 1', 28: 'Off hand 2', 29: 'Off hand 3',
   30: 'Bag 1', 31: 'Bag 2', 32: 'Bag 3',
   33: 'Logging tool', 34: 'Skinning tool', 35: 'Harvesting tool', 36: 'Mining tool', 37: 'Fishing pole', 38: 'Azoth staff',
-  39: 'Flute', 40: 'Guitar', 42: 'Upright bass', 43: 'Drums', 45: 'Heart rune', 48: 'Mount gear 1', 49: 'Mount gear 2',
+  39: 'Flute', 40: 'Guitar', 41: 'Mandolin', 42: 'Upright bass', 43: 'Drums', 45: 'Heart rune', 48: 'Mount gear 1', 49: 'Mount gear 2',
 });
 
 /** The name of rarity `rarity`: its game name, else `Rarity <n>`. */

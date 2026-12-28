@@ -2043,6 +2043,24 @@ pub(crate) mod tests {
         );
     }
 
+    // client enum PaperdollSlotTypes, FUN_145d1af70 in both sweeps, build 25810808:
+    // HEART_GEM_SLOT is 45, 41 is the mandolin
+    #[test]
+    fn a_heart_rune_is_read_in_the_slot_the_client_equips_it_into() {
+        const RUNE: &str = "HeartgemRune";
+        const CLIENT_HEART_GEM_SLOT: u32 = 45;
+        let kits = kits_with(&[(RUNE, "HeartGem")]);
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
+        assert!(gear.add(kits.item(RUNE).expect("rune"), 1, ItemReason::GmGive));
+        let bag_slot = gear.bag_slot_of(RUNE).expect("in the bag");
+        let instance = gear.bag_item(bag_slot).expect("bag item").1.instance;
+        assert_eq!(
+            gear.equip(bag_slot, CLIENT_HEART_GEM_SLOT, 1, instance, none_disabled),
+            Ok(RUNE.to_owned())
+        );
+        assert_eq!(gear.worn_item(slot::HEART_GEM), Some(RUNE));
+    }
+
     #[test]
     fn the_bag_gear_of_an_empty_worn_slot_is_worn_and_the_rest_stays_in_the_bag() {
         const HELM: &str = "HeavyHead_T1";
