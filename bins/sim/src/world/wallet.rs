@@ -71,6 +71,12 @@ impl CoinReason {
             Self::GmSet => "gm_set",
         }
     }
+
+    /// Whether the staff made the change (a game master's set, a staff take): no part of the
+    /// player's own play.
+    pub(super) const fn is_staff(self) -> bool {
+        matches!(self, Self::StaffTake | Self::GmSet)
+    }
 }
 
 /// One change of a player's coins.

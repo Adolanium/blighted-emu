@@ -266,7 +266,9 @@ impl WalletWatch {
 
     /// Looks at the wallet of `coins` at `now_ms`, with the coin `changes` since the last look:
     /// the hour's rise and its rises by reason when it passed [`GOLD_PER_HOUR_FLAG`] (the hour
-    /// then starts again). A fall is no rise.
+    /// then starts again). A fall is no rise, and neither is a rise the staff made
+    /// ([`CoinReason::is_staff`]; owner live test 2026-12-28: a game master's set of its own
+    /// coins flagged it).
     fn look(
         &mut self,
         coins: u64,
@@ -278,11 +280,22 @@ impl WalletWatch {
             self.gained = 0;
             self.gained_by.clear();
         }
-        self.gained = self
-            .gained
-            .saturating_add(coins.saturating_sub(self.last_coins));
+        let staff_rise = changes
+            .iter()
+            .filter(|change| change.delta > 0 && change.reason.is_staff())
+            .fold(0_u64, |rise, change| {
+                rise.saturating_add(change.delta.unsigned_abs())
+            });
+        self.gained = self.gained.saturating_add(
+            coins
+                .saturating_sub(self.last_coins)
+                .saturating_sub(staff_rise),
+        );
         self.last_coins = coins;
-        for change in changes.iter().filter(|change| change.delta > 0) {
+        for change in changes
+            .iter()
+            .filter(|change| change.delta > 0 && !change.reason.is_staff())
+        {
             let gained = self.gained_by.entry(change.reason).or_default();
             *gained = gained.saturating_add(change.delta.unsigned_abs());
         }
@@ -1375,6 +1388,39 @@ mod tests {
                     0
                 ),
             ]
+        );
+    }
+
+    /// Owner live test 2026-12-28 (game VM, 20:20:29Z): a game master's set of its own coins
+    /// flagged it `above_rate`.
+    #[test]
+    fn a_staff_rise_is_no_rise_of_play() {
+        let mut watch = WalletWatch::new(0, START_MS);
+        let set = |reason, delta| CoinChange { reason, delta };
+        let grant = i64::try_from(2 * GOLD_PER_HOUR_FLAG).expect("coins");
+        assert_eq!(
+            watch.look(
+                2 * GOLD_PER_HOUR_FLAG,
+                &[set(CoinReason::GmSet, grant)],
+                START_MS + 1
+            ),
+            None,
+            "a game master's set"
+        );
+        let sale = i64::try_from(GOLD_PER_HOUR_FLAG + 1).expect("coins");
+        let flagged = watch
+            .look(
+                3 * GOLD_PER_HOUR_FLAG + 1,
+                &[set(CoinReason::Trade, sale)],
+                START_MS + 2,
+            )
+            .expect("play past the flag");
+        assert_eq!(
+            flagged,
+            (
+                GOLD_PER_HOUR_FLAG + 1,
+                BTreeMap::from([(CoinReason::Trade, GOLD_PER_HOUR_FLAG + 1)])
+            )
         );
     }
 
