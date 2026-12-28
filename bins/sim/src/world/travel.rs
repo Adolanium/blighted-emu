@@ -736,7 +736,7 @@ impl SimWorld {
                 self.note_house_visit(entity, facet);
                 self.enter_plot(entity, number);
             }
-            TravelClientMsg::ExitPlot { plot, .. } => self.exit_plot(entity, number, &plot),
+            TravelClientMsg::ExitPlot { plot, .. } => self.exit_plot(entity, &plot),
             TravelClientMsg::BuyHome { .. } => self.buy_home(entity, number),
             TravelClientMsg::AbandonHome { .. } => self.abandon_home(entity, number),
             TravelClientMsg::ResetCooldown { plot, .. } => {
@@ -1751,17 +1751,20 @@ impl SimWorld {
         self.send_loading_screen(entity, number);
     }
 
-    /// Player `number` leaves the house it is in; an empty plot (outside one) changes nothing.
-    fn exit_plot(&mut self, entity: Entity, number: u64, plot: &PlotRef) {
-        if plot.is_none() {
+    /// The player leaves the house it is in; outside one nothing changes. The client may name no
+    /// plot. Observed: 5 of 11 retail leaves name none (`Hive house plot` 1782815139593,
+    /// `enter_into_a_disabled_house` 1783297553299), the state goes out 0.1 s later, and a
+    /// loading screen comes only with the next entry
+    fn exit_plot(&mut self, entity: Entity, plot: &PlotRef) {
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        if player.travel.inside.is_none() {
             return;
         }
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.travel.named_home(plot);
-            player.travel.inside = None;
-            player.travel.due.housing = true;
-        }
-        self.send_loading_screen(entity, number);
+        player.travel.named_home(plot);
+        player.travel.inside = None;
+        player.travel.due.housing = true;
     }
 
     /// The client's loading screen and the end of the channel, ahead of a move: the client
@@ -2492,7 +2495,9 @@ impl SimWorld {
 /// The housing state of `travel` at `unix_ms` with the furniture of `rules`: retail's channeling
 /// flag alone without a house; with houses, the purchase flag and the owned houses (each with
 /// its trophies and decoration score, [`house_decoration`]); inside a house, the plot and the
-/// house entity, and in another player's house its owner.
+/// house entity, and in another player's house its owner. A preview is a plot with no house entity:
+/// the client's `RequestEnterPlot(-1)` names none (`FUN_14359a0e0`), and retail states a plot so
+/// once its house is given up (Observed: `Hive house plot` 1782815139359)
 fn housing_state(travel: &TravelState, rules: &TravelRules, unix_ms: u64) -> PlayerHousingState {
     let homes = &travel.saved.homes;
     let houses = homes
@@ -2524,13 +2529,16 @@ fn housing_state(travel: &TravelState, rules: &TravelRules, unix_ms: u64) -> Pla
     let visit = travel.inside.and(travel.houses.visit());
     let inside = match visit {
         Some(visit) => Some((visit.plot_facet, visit.house_data_facet)),
-        None => travel
-            .inside
-            .and_then(|plot| travel.home(&plot))
-            .map(|home| (home_ref(home).facet, home.record.house_data_facet)),
+        None => travel.inside.map(|plot| {
+            travel
+                .home(&plot)
+                .map_or((id_of_raw(&plot), NO_PHASED_ENTITY), |home| {
+                    (home_ref(home).facet, home.record.house_data_facet)
+                })
+        }),
     };
-    // A visitor without a house of its own is phased too (Inferred: no capture shows one).
-    let phased = owned || travel.houses.visit().is_some();
+    // A player at a plot without a house of its own is phased too (Inferred: no capture shows one).
+    let phased = owned || travel.plot.is_some();
     PlayerHousingState {
         has_purchased_house: owned.then_some(true),
         owned_houses: owned.then_some(FullList {
@@ -4086,6 +4094,64 @@ mod tests {
             0,
             "a handoff keeps the client where it is"
         );
+    }
+
+    /// discord bug: a house preview loads for long and ends outside
+    #[test]
+    fn a_preview_is_inside_the_plot_until_the_player_leaves() {
+        let (mut world, entity) = at_purchase_screen(TIER_2_COST);
+        travel_answers(&mut world, NOW);
+        let states = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            let state = housing_state(&player.travel, &world.content.travel, NOW);
+            (
+                state.is_within_a_plot,
+                state.phased_plot,
+                state.phased_house_data,
+            )
+        };
+        let outside = (Some(false), Some(NO_PHASED_ENTITY), Some(NO_PHASED_ENTITY));
+        assert_eq!(states(&world), outside);
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::EnterPlot {
+                header,
+                id: [0; RAW_ID_LEN],
+                facet: NO_PHASED_ENTITY,
+            },
+            NOW + 1,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 1)), TRANSITION);
+        assert_eq!(
+            states(&world),
+            (Some(true), Some(id_of_raw(&PLOT)), Some(NO_PHASED_ENTITY))
+        );
+        // the client names no plot as it leaves
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::ExitPlot {
+                header,
+                plot: PlotRef {
+                    id: [0; RAW_ID_LEN],
+                    facet: NO_PHASED_ENTITY,
+                    extra: 0,
+                },
+            },
+            NOW + 2,
+        );
+        assert_eq!(
+            plot_transitions(&answers(&mut world, NOW + 2)),
+            0,
+            "no loading screen on the way out"
+        );
+        assert_eq!(states(&world), outside);
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::BuyHome { header },
+            NOW + 3,
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.travel.home(&PLOT).is_some(), "it can buy it after");
     }
 
     #[test]
