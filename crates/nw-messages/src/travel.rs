@@ -177,11 +177,6 @@ pub struct PlotRef {
 }
 
 impl PlotRef {
-    /// Whether the call names no plot (all-zero id).
-    pub fn is_none(&self) -> bool {
-        self.id == [0; RAW_ID_LEN]
-    }
-
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         Ok(Self {
             id: reader.raw_id()?,
@@ -1370,12 +1365,12 @@ mod tests {
         else {
             panic!("a home travel");
         };
-        assert!(!plot.is_none());
+        assert_ne!(plot.id, [0; RAW_ID_LEN]);
         assert_eq!(plot.facet, 0x6a41_43a0_cd66_37c7);
         let TravelClientMsg::ExitPlot { plot, .. } = client(EXIT_PLOT_TYPE_INDEX, &NO_PLOT) else {
             panic!("an exit");
         };
-        assert!(plot.is_none());
+        assert_eq!(plot.id, [0; RAW_ID_LEN]);
         for type_index in [
             CANCEL_FAST_TRAVEL_TYPE_INDEX,
             FAST_TRAVEL_TIMEOUT_TYPE_INDEX,
