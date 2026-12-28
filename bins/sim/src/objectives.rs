@@ -2332,6 +2332,8 @@ impl ObjectiveRun {
                         | TaskKind::RequireGather { count, .. }
                         | TaskKind::CyclicState { count, .. }
                         | TaskKind::CraftAnyRecipe { count, .. }
+                        | TaskKind::Fishing { count, .. }
+                        | TaskKind::CatchFish { count, .. }
                         | TaskKind::UseItems { count, .. }
                         | TaskKind::Die { count }
                         | TaskKind::ControlPoint { count, .. },
@@ -3931,7 +3933,7 @@ pub(crate) mod tests {
             },
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
-        let (mut run, _) = ObjectiveRun::start(tree, 0);
+        let (mut run, _) = ObjectiveRun::start(Arc::clone(&tree), 0);
         run.event(Event::Fishing(FishingStep::Cast), 0);
         assert!(run.is_active("Equip"), "a cast before the pole is out");
         run.event(Event::Fishing(FishingStep::Equip), 0);
@@ -3943,6 +3945,40 @@ pub(crate) mod tests {
         assert!(!run.finished(), "two casts and a hook");
         run.event(Event::Fishing(FishingStep::Cast), 0);
         assert!(run.finished(), "three casts");
+        assert_eq!(status_of(&run, "Cast"), Some((3, TaskStatus::Done)));
+        let resumed = ObjectiveRun::resume(tree, &run.export(0), 1).expect("resume");
+        assert_eq!(resumed.progress(), run.progress());
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn undreamed_shores_keeps_three_casts_hooks_and_reels_at_turn_in() {
+        // Observed in the sim log on 2026-12-28 at 19:29:54 UTC: the last hook
+        // finished C91_FQ_02_UndreamedShores. Its saved run has all seven tasks
+        // done in this listing order. The three client rows set TargetQty to 3
+        // and StayActive to 1. The journal should keep those counts on login.
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let book = TaskBook::new(task_rows(&bundle.tables));
+        let tree = book.tree("C91_container_00_FQ_02").expect("fishing quest");
+        let save = QuestRun {
+            tasks: vec![QuestTask::Done; 7],
+            listed: vec![2, 1, 3, 4, 5, 0, 6],
+            mission: None,
+        };
+        let run = ObjectiveRun::resume(Arc::new(tree), &save, 1).expect("resume");
+        assert!(run.finished());
+        for id in [
+            "C91_FQ_02_02_TaskFishingCast",
+            "C91_FQ_02_03_TaskFishingHook",
+            "C91_FQ_02_04_TaskFishingReel",
+        ] {
+            assert_eq!(
+                status_of(&run, id),
+                Some((3, TaskStatus::DoneActive)),
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -3987,6 +4023,7 @@ pub(crate) mod tests {
             run.finished(),
             "long, heavy, at a hotspot and the second fish"
         );
+        assert_eq!(status_of(&run, "Any"), Some((2, TaskStatus::Done)));
     }
 
     #[test]
