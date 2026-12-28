@@ -453,7 +453,7 @@ Secrets come from environment variables:
 | `NW_SECRET_BOT_PASSWORD` | Password of the test account (`old-client-bot` only) |
 
 ```bash
-cargo run -p rep-gateway -- serve
+cargo run --release -p rep-gateway -- serve
 cargo run -p old-client-bot
 ```
 
@@ -515,14 +515,14 @@ Secrets:
 | `NW_SECRET_BOT_PASSWORD_B` | Password of the second test account (`old-client-bot pair` only) |
 | `NW_SECRET_BOT_SWARM_PASSWORD` | Password of every bot account (`old-client-bot swarm`, `hunt` and `gather` only) |
 
-Start the director and the social service, then the `sim` processes, then the gateway. Each `sim` needs its own `sim_id` and `metrics_listen`. Override them with environment variables:
+Start the director and the social service, then the `sim` processes, then the gateway. Run them with `--release`: without it, a `sim` is slow. It can fall behind the input of its players and pull them back. Each `sim` needs its own `sim_id` and `metrics_listen`. Override them with environment variables:
 
 ```bash
-cargo run -p world-director
-NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run -p social
-NW_SIM_SIM_ID=sim-1 NW_SIM_METRICS_LISTEN=127.0.0.1:9102 cargo run -p sim
-NW_SIM_SIM_ID=sim-2 NW_SIM_METRICS_LISTEN=127.0.0.1:9104 cargo run -p sim
-cargo run -p rep-gateway -- serve
+cargo run --release -p world-director
+NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run --release -p social
+NW_SIM_SIM_ID=sim-1 NW_SIM_METRICS_LISTEN=127.0.0.1:9102 cargo run --release -p sim
+NW_SIM_SIM_ID=sim-2 NW_SIM_METRICS_LISTEN=127.0.0.1:9104 cargo run --release -p sim
+cargo run --release -p rep-gateway -- serve
 cargo run -p old-client-bot -- pair
 ```
 
@@ -588,7 +588,7 @@ To see how the map is cut, run `cargo run --release -p content-tool -- map-cut -
 `social` runs once per world. It keeps the social state of the world (chat, friends, blocks, groups, companies, voice setup). It takes the social calls and the presence that the sims send, and it sends each sim the messages for its players. It reads `config/social.toml`: `world_id`, `nats_url`, the world database, `game_dir` and `client_build_config`. `game_dir` is the game install, because the profanity lists come from its paks. `client_build_config` names the pinned build, whose `services/territory-names.json` (`content-tool territory-names`) gives the territory names of the system chat lines: a war declared (to every online player) and the start and end of an influence race (to the players in that territory). It serves metrics on `metrics_listen` (`127.0.0.1:9111`).
 
 ```bash
-NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run -p social
+NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run --release -p social
 ```
 
 Voice chat needs a Vivox-compatible voice service and the `[voice]` section. Its token key comes from the variable named by `voice.key_env` (`NW_SECRET_VOICE_KEY` in the example). Without that section, the client keeps its voice chat off.
