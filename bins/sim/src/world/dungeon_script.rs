@@ -6056,6 +6056,36 @@ mod tests {
         assert_eq!(stage_status(&run, 0), StageStatus::Done);
     }
 
+    /// Retail Medusa (`09a_m12_fightmedusa-Garden-of-the-Gorgon`): `Setup 1 - Play` waits for her
+    /// `Intro_Complete`, 238.158 -> 251.907 s. An event of another name is no intro end.
+    #[test]
+    fn a_stage_with_no_intro_in_its_name_can_wait_for_an_intro_end() {
+        const BOSS_MOB: u64 = 1;
+        let awaited = |event: &str| {
+            let mut encounter = boss_encounter();
+            encounter.stages[2].name = "Setup 1 - Play".to_owned();
+            encounter.stages[2].objectives = vec![objective(
+                ObjectiveSpec::EncounterEvent {
+                    event: event.to_owned(),
+                },
+                0,
+                false,
+            )];
+            let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+            let mut host = Host::default();
+            for now_ms in T0..=T0 + 2 {
+                run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+            }
+            assert_eq!(stage_status(&run, 2), StageStatus::Running);
+            run.awaited_intro_events(BOSS_MOB)
+        };
+        assert_eq!(
+            awaited("Intro_Complete"),
+            [("Intro_Complete".to_owned(), T0)]
+        );
+        assert!(awaited("Start_Phase_2_Tornado").is_empty());
+    }
+
     /// The Lost Legacy trial's slice ([`AREA_STAGE_ENDS`]).
     const GAWAIN_SLICE: &str =
         "slices/encounters/msq/ai_mb_sirgawain_encounter_nointro.dynamicslice";
