@@ -72,6 +72,13 @@ below are for agents and people. Most bad pull requests break one of them.
 - The server runs 30 ticks per second (`nw_sim_core::tick::TICKS_PER_SECOND`). `TICK_MS` is 34:
   it is 1000 / 30, rounded up. For a time on the retail clock, count whole ticks of 1/30 s
   (3 ticks are 100 ms, not 102 ms).
+- Retail is 30 Hz too. Its server sends about 60 datagram bursts a second, but one mob or player
+  gets a new state about every 33 ms of server time; the 16 ms sends in between repeat the last
+  state (measured on raw retail recordings, 2026-12-27).
+- A player's state, its script's now and the cooldowns it starts take one time: when the
+  gateway got the input message, at most 100 ms old (`record_time` in `bins/sim/src/world.rs`).
+  Retail does the same. Do not stamp player states by the client's frame times: that rule was
+  wrong.
 
 ### Mob movement
 

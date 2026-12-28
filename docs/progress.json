@@ -2183,10 +2183,6 @@
               "proof": "tests"
             },
             {
-              "check": "Another player's states carry its client's time (tests only, 2026-11-18): retail stamps them exactly 33.3 or 50.0 ms apart, by the client's frame times; ours stamped the time each input record came, and a controller's records in bursts left stamps up to 1,132 ms old, then a jump. The stamp now steps by the records' frame times, at most 100 ms behind the sim's clock.",
-              "proof": "tests"
-            },
-            {
               "check": "Another player's anchor and the high bytes of its number and time go again in the 4 states after a change (tests only, 2026-11-18): retail repeats them in 3 to 6 states; ours sent them once on the unreliable channel, and one lost state left the viewer's clock 256 ms off.",
               "proof": "tests"
             },
@@ -2240,10 +2236,6 @@
             },
             {
               "check": "Another player's upper-body animation plays through (tests only, 2026-11-19): retail sends the second slot's sequence time (child 4) in 151,132 of 151,536 remote states while it plays; ours sent it only after a start (538 of 3,949), so hip fire, reloads, blocks and casts stayed at their first frame. Each upper slot now keeps its own clock in every remote state.",
-              "proof": "tests"
-            },
-            {
-              "check": "Another player's state stamps stay near the send time (tests only, 2026-11-19): some clients' frame times ran slow and our stamps drifted up to 100 ms behind (age -136/-107/-13 ms against retail's -36/-23/-12); the input clock now catches up an eighth of its lag a record (replay: -20/-11/0 ms).",
               "proof": "tests"
             },
             {
@@ -2323,7 +2315,7 @@
               "proof": "tests"
             },
             {
-              "check": "A player's new state takes the server time at which its input came, as retail does (2026-12-27, tests, not played): in retail open-world and war recordings 5 % of the new player states came 15 to 18 ms apart, though the client's frame times are never under 33 ms; ours took the client's frame clock and had 1 %. Mob states stay on 33 ms steps in retail; how ours space now needs a fresh recording.",
+              "check": "A player's new state takes the server time at which its input came, at most 100 ms before it goes out, as retail does (2026-12-27, tests, not played). In retail open-world and war recordings 5 % of the new player states came 15 to 18 ms apart, though the client's frame times are never under 33 ms; the old rule that retail stamps by the client's frame times (2026-11-18) was wrong, and ours then had 1 %. The 100 ms limit keeps states fresh when inputs come in bursts (live 2026-11-18: stamps up to 1,132 ms old without it). Mob states stay on 33 ms steps in retail; how ours space now needs a fresh recording.",
               "proof": "tests"
             }
           ]

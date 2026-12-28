@@ -20,8 +20,12 @@ bodies; no capture bytes kept in the repo besides the test vectors below); the c
 | Remote ALC gap p50 / p90 / p99 | 17 / 36 / 317 ms | 16 / 19 / 50 ms | 33 / 135 / 849 ms |
 | Bundle bytes p50 / p99 | 280 / 788 | 183 / 473 | 791 / 1,028 |
 
-- A nearby remote player gets a type-11 state in every retail tick (about 60 Hz). In the war,
-  far players come less often and every datagram stays under about 1 KB.
+- A nearby remote player gets a type-11 state about every 16 ms (the gap above), but most of
+  these repeat the last state: a NEW state (`idRel` + 1) comes about every 33 ms, and 5 % come
+  15 to 18 ms apart, at the time the player's input came (2026-12-27 measure of the open-world
+  ledger `20261203-131304-193` and the war ledger `CK_offensive_war_2`; the server sends about 60
+  datagram bursts a second). In the war, far players come less often and every datagram stays
+  under about 1 KB.
 - Remote ALC children: `idRel` 0 and `timeOffsetRel` 1 on almost every state, `worldPosRel` 10,
   `rotation` 11, `lookDir` 12, the slayer children 13-24, the Mannequin scope children 28, 33
   and 34, `idAbs`/`timeOffsetAbs` 25/26, `worldPosAbs` 27 now and then, `timeAnchor` 40.
@@ -191,7 +195,9 @@ autorun capture (`brim_runtoggle_spam`), scratch scanners in `local-data/scratch
   server moved the body by (39,955 of 39,955 distinct own numbers; 36 ms median after the
   record); a state repeats unchanged until a newer record comes. `slayerStateIdStarted` is the
   counter of the record that started the state. The sim numbers own and remote states so
-  (`StateNumber`, members.rs); clients that number no records keep the 33 ms clock.
+  (`StateNumber`, members.rs); clients that number no records keep the 33 ms clock. The state's
+  time is the server time at which its input message came, at most 100 ms before it goes out
+  (`record_time`, world.rs; the cooldowns the record starts take the same time).
 - **Observed:** child 2 (`slayerSeqTimeRel`) and child 3 (`slayerSeqTimeAbs`, a `half`) give the
   time into the slot-1 sequence: `abs + (rel - 0x7f) × 4/255 s`, the sum of the record frame
   times since the start record. A new `abs` comes with each start and every 2 s. The own states
