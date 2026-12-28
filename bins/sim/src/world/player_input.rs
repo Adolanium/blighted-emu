@@ -48,6 +48,13 @@ const ONE_THREAD: usize = 1;
 pub(super) const FOES_MEET_M: f32 = 28.0;
 /// How near the side of a mob's body is to the player for the debug line of its place, m.
 const LOGGED_BODY_GAP_M: f32 = 1.0;
+/// slack past a body side for an attack place, m: retail places fit the client's rule to 2.5 cm
+const TARGET_SIDE_M: f32 = 0.025;
+
+/// false for an old copy of a record already read
+fn is_new_record(read: Option<u16>, counter: u16) -> bool {
+    read.is_none_or(|last| attack::counter_is_newer(counter, last))
+}
 
 /// The result of a move and the place checked.
 type Moved = (Result<GroundCheck, MoveError>, Position);
@@ -390,6 +397,7 @@ impl SimWorld {
         let server_at = self.world.get::<Body>(entity)?.motion.position();
         let player = self.world.get::<Player>(entity)?;
         let round_trip = player.script.round_trip.held();
+        let read = player.input_counter;
         // The other players it fights stop no body. In a sanctuary no mob does: the client skips
         // each touch of a body whose `hasSanctuary` is set (Observed: `FUN_141682ec0`, flag 2,
         // which `FUN_14484ccd0` sets from the `FactionComponent`).
@@ -418,7 +426,12 @@ impl SimWorld {
                 );
             }
         }
-        for record in records {
+        // new records only, an old copy meets the mobs where they are later
+        for record in records
+            .iter()
+            .rev()
+            .filter(|record| is_new_record(read, record.u16_after_mask))
+        {
             self.note_attack_target(entity, record);
         }
         Some(BeforeMove {
@@ -487,7 +500,7 @@ impl SimWorld {
         let mut nearest: Option<(f32, bool)> = None;
         let mut meet = |middle_m: f32, radius_m: f32| {
             if nearest.is_none_or(|(least_m, _)| middle_m < least_m) {
-                nearest = Some((middle_m, middle_m <= radius_m));
+                nearest = Some((middle_m, middle_m <= radius_m + TARGET_SIDE_M));
             }
         };
         for (mob, place, _) in self.mobs.awake_near(at) {
@@ -734,10 +747,7 @@ fn run_move(
             continue;
         };
         let counter = record.u16_after_mask;
-        if player
-            .input_counter
-            .is_some_and(|last| !attack::counter_is_newer(counter, last))
-        {
+        if !is_new_record(player.input_counter, counter) {
             continue;
         }
         player.input_counter = Some(counter);
@@ -1051,6 +1061,30 @@ mod tests {
         }
     }
 
+    /// live 2026-12-28: one record was checked again and again while its mob hopped back
+    #[test]
+    fn an_old_copy_of_an_attack_record_is_not_checked_again() {
+        const FOUND_BY_CLIENT: u8 = 2;
+        const AHEAD_M: f32 = 5.0;
+        let mut world = crowd(2, THREADS);
+        let mut sent = input(&world, 1, 1);
+        let at = place(&world, 1);
+        sent.records[0].row_4 = Some(FOUND_BY_CLIENT);
+        sent.records[0].row_5_position = InputPosition::from_metres(at.x, at.y + AHEAD_M, at.z);
+        let lines = Arc::new(crate::log_lines::Lines::default());
+        tracing::subscriber::with_default(Arc::clone(&lines), || {
+            for now_ms in [NOW, NOW + 1] {
+                world.client_input(&connection(1), &sent, now_ms);
+            }
+        });
+        let checked = lines
+            .taken()
+            .iter()
+            .filter(|line| line.contains("message=attack target"))
+            .count();
+        assert_eq!(checked, 1);
+    }
+
     /// The place an attack goes to is on the body of a player there, and on none beside it; the
     /// own body does not count.
     #[test]
@@ -1067,6 +1101,7 @@ mod tests {
         assert_eq!(world.nearest_body(own, at), Some((0.0, true)));
         for (off_m, on_body) in [
             (PLAYER_RADIUS_M - STEP_M, true),
+            (PLAYER_RADIUS_M + TARGET_SIDE_M / 2.0, true),
             (PLAYER_RADIUS_M + STEP_M, false),
         ] {
             let (middle_m, on) = world.nearest_body(own, aside(off_m)).expect("a body");
