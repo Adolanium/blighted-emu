@@ -48,7 +48,9 @@ below are for agents and people. Most bad pull requests break one of them.
   guess never changes game code by itself.
 - A change must not make worse a thing that matches retail now. Give the numbers before and after.
 - A test counts as proof only when it names its retail source (capture and time, client trace or
-  client function). A green test that does not name one proves nothing about retail.
+  client function). A green test that does not name one proves nothing about retail. Automated
+  tests still run as a check, but live play by a person in the real client is the final judge for
+  in-game behaviour because test tools and harnesses can be outdated or broken.
 
 ### Player movement
 
