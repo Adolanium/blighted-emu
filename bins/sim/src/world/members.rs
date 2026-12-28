@@ -1202,14 +1202,21 @@ pub(super) fn own_group(
         InputPosition::from_metres(position.x, position.y, position.z),
         group.members.last_mut(),
     ) {
-        alc.state = MemberState::Alc(AlcState::teleport(
-            teleport.stamp,
-            pos,
-            teleport.facing,
-            teleport.number,
-            teleport.step,
-            tick.slayer.time,
-        ));
+        // the tick takes the slayer change, so a move must send it or it never goes
+        // (live 2026-12-28 04:29:42, the travel kneel stayed on the client for 5 s)
+        alc.state = MemberState::Alc(
+            AlcState::teleport(
+                teleport.stamp,
+                pos,
+                teleport.facing,
+                teleport.number,
+                teleport.step,
+                tick.slayer.time,
+            )
+            .with_slayer_state(tick.slayer.state)?
+            .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
+            .with_upper_times(tick.slayer.upper_times)?,
+        );
     } else if let Some(alc) = group.members.last_mut() {
         alc.state = own_step_state(position, tick, places)?;
     }
@@ -1339,8 +1346,8 @@ mod tests {
     use nw_messages::vitals::NO_CATEGORY_ID;
     use nw_messages::{
         ENCUMBERED_QUANTIZATION, EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT,
-        PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD, PlayerLook, SPAWN_TELEPORT, SlotRead,
-        TemporaryAffiliationState,
+        PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD, PlayerLook, SPAWN_TELEPORT, SlayerState,
+        SlotRead, TemporaryAffiliationState,
     };
     use nw_reflect::Envelope;
     use uuid::Uuid;
@@ -1726,6 +1733,58 @@ mod tests {
         with_position: false,
         ..STILL
     };
+
+    /// retail `unstuck-0fc7d2f4f5c14d81`: the stand `13=1f 14=0211 15=b910` went with the move
+    #[test]
+    fn a_move_of_the_own_player_carries_its_slayer_change() {
+        const STATE_CHILD: usize = 13;
+        const STARTED_CHILD: usize = 14;
+        const SEQUENCE_CHILD: usize = 15;
+        let stand = SlayerState {
+            state: Some(0x1f),
+            started: Some(0x0211),
+            sequence: 1081,
+            second: None,
+        };
+        let moved = OwnTick {
+            slayer: SlayerDue {
+                state: Some(stand),
+                ..REFUSED.slayer
+            },
+            ..REFUSED
+        };
+        for step in [
+            TeleportStep::Place,
+            TeleportStep::Confirm,
+            TeleportStep::Hold,
+        ] {
+            let group = own_group(
+                OWN,
+                own_states(),
+                at(),
+                OwnCard::Without,
+                Some(OwnTeleport::of((1, 0), SPAWN_CLOCK, None, step)),
+                moved,
+                &mut OwnPlaces::default(),
+            )
+            .expect("encode")
+            .expect("finite");
+            let Some(MemberState::Alc(state)) = group.members.last().map(|member| &member.state)
+            else {
+                panic!("an own state");
+            };
+            let children = state.slot0_children().expect("walks");
+            let sent = |child: usize| {
+                children
+                    .iter()
+                    .find(|(number, _)| *number == child)
+                    .map(|(_, bytes)| bytes.clone())
+            };
+            assert_eq!(sent(STATE_CHILD), Some(vec![0x1f]), "{step:?}");
+            assert_eq!(sent(STARTED_CHILD), Some(vec![0x02, 0x11]), "{step:?}");
+            assert_eq!(sent(SEQUENCE_CHILD), Some(vec![0xb9, 0x10]), "{step:?}");
+        }
+    }
 
     #[test]
     fn the_own_clock_runs_on_the_server_time_and_anchors_each_minute() {

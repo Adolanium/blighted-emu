@@ -2182,6 +2182,19 @@ impl AlcState {
         Ok(Self::of_slot0(children, place.and_then(StepPlace::pos10)))
     }
 
+    /// slot 0 with the slayer change too, for a move of the own player (retail `unstuck-0fc7d2f4f5c14d81`)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when a slayer value does not fit the prefix code or the body does
+    /// not walk.
+    pub fn with_slayer_state(self, slayer: Option<SlayerState>) -> Result<Self, MessageError> {
+        match slayer {
+            Some(slayer) => self.with_slot0_children(slayer.children()?),
+            None => Ok(self),
+        }
+    }
+
     /// The same own state with the ground and water under the player in slot 1: `distGround`
     /// (child 0) when `ground_distance` is given and `waterDepth` (child 1) when `water_depth`
     /// is (run-15 movement study: retail sends each in an own state when it changes; the client
