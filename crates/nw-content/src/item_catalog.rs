@@ -116,14 +116,15 @@ impl ItemCatalog {
 
 /// The icon file name of an `IconPath` cell: its last part without the extension, lower case;
 /// `None` for an empty cell or one with a character other than an ASCII letter, a digit, `_`
-/// or `-` (no file name of ours holds another).
+/// or `-` (no file name of ours holds another). Spaces around the name go: build 25810808 has
+/// `1hThrowingAxeLostT2 .png`, the look of the tier 2 throwing axes.
 pub fn icon_stem(icon_path: &str) -> Option<String> {
     let name = icon_path
         .trim()
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default();
-    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem).trim();
     is_icon_stem(stem).then(|| stem.to_ascii_lowercase())
 }
 
@@ -626,6 +627,10 @@ mod tests {
         );
         assert_eq!(icon_stem("icons\\items\\Bed_A").as_deref(), Some("bed_a"));
         assert_eq!(icon_stem("Mount-Lion_10").as_deref(), Some("mount-lion_10"));
+        assert_eq!(
+            icon_stem("items/Weapon/1hThrowingAxeLostT2 .png").as_deref(),
+            Some("1hthrowingaxelostt2")
+        );
         for bad in ["", "  ", "items/", "a b", "a.b.png", "a%2f"] {
             assert_eq!(icon_stem(bad), None, "{bad:?}");
         }
