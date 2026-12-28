@@ -988,6 +988,10 @@
               "proof": "tests"
             },
             {
+              "check": "A game master's set of coins does not count toward the wallet flag (2026-12-28, tests only).",
+              "proof": "tests"
+            },
+            {
               "check": "Coin and item changes have no reason codes: the wallet has many write paths and no single one.",
               "proof": "none"
             },
@@ -7956,6 +7960,10 @@
               "proof": "tests"
             },
             {
+              "check": "The house enter screen of a plot gets the plot's house info at once, as on retail, so its enter button shows (2026-12-28, tests only).",
+              "proof": "tests"
+            },
+            {
               "check": "Live test with the game client: the purchase screen, the furniture placement view, a furniture move, trophies, travel home, a visit of another player's house.",
               "proof": "none"
             },
@@ -8502,5 +8510,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-28",
-  "lastCommit": "ee9d45e5"
+  "lastCommit": "d45f0030"
 }
