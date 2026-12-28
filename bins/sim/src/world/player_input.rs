@@ -29,8 +29,8 @@ use super::script_step::{self, BodyRun, RecordFacts, WorldFacts};
 use super::{
     Body, HandWeapon, INPUT_TIME_KEPT_S, InputOutcome, MAX_INPUT_FRAME_S, MoveError,
     OWN_STATE_LEAD_RETAIL, Placement, Player, SimWorld, WorldSettings, anti_cheat, attack, facing,
-    input_clock_after, may_hold_camera, opens_before_its_records, own_state_counter, passives,
-    server_time_of, stick_strafes,
+    may_hold_camera, opens_before_its_records, own_state_counter, passives, record_time,
+    server_time_of, sim_time_of, stick_strafes,
 };
 use crate::camera::{RecordView, RightClick, record_views};
 use crate::player_content::PlayerContent;
@@ -128,8 +128,8 @@ impl SimWorld {
     }
 
     /// Notes when the gateway got the input message of `connection` that runs next
-    /// (`received_unix_ms`, ms since the Unix epoch): the state of its records takes that time
-    /// ([`super::state_time`]).
+    /// (`received_unix_ms`, ms since the Unix epoch): its records take that time
+    /// ([`super::record_time`]).
     pub fn input_arrived(&mut self, connection: &ConnectionRef, received_unix_ms: u64) {
         let Some(entity) = self.by_connection.get(connection).copied() else {
             return;
@@ -767,7 +767,6 @@ fn run_move(
                 clock_ahead = Some((counter, input.dt_s));
             }
         }
-        player.input_clock_ms = Some(input_clock_after(player.input_clock_ms, input.dt_s, now_ms));
         read_any = true;
         // The player's script reads the record and moves the body, the inventory open or not.
         // Observed (local live 2026-12-10 15:26:29.159 to 15:26:31.199 UTC, client trace
@@ -775,8 +774,14 @@ fn run_move(
         // played `Sprint` and moved.
         crate::tail_trace::input_record();
         let body_started = Instant::now();
-        let clock_ms = player.input_clock_ms.unwrap_or(now_ms);
-        let record_server_ms = server_time_of(clock_ms, shared.server_clock_ms);
+        let server_now_ms = server_time_of(now_ms, shared.server_clock_ms);
+        let record_server_ms = record_time(
+            player.input_arrived_ms,
+            player.record_server_ms,
+            server_now_ms,
+        );
+        player.record_server_ms = Some(record_server_ms);
+        let clock_ms = sim_time_of(record_server_ms, (now_ms, server_now_ms));
         let BodyRun {
             tracked,
             hand_move,

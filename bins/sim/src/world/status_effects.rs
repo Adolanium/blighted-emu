@@ -49,7 +49,7 @@ use super::mob_effects::Stepped;
 use super::passives::EventCause;
 use super::standing::StandingState;
 use super::tradeskill::ONE_FIRING;
-use super::{MAX_INPUT_CLOCK_LAG_MS, Player, SimWorld, send_now};
+use super::{MAX_RECORD_LAG_MS, Player, SimWorld, send_now};
 use crate::combat::AttackOutcome;
 use crate::mob_ai::{EffectChange, HeldEffects};
 use crate::objectives::Event;
@@ -257,7 +257,7 @@ impl Held {
     /// records it ends at the most their clock may lag.
     fn over_ms(&self) -> Option<u64> {
         let late_ms = if self.ends_record.is_some() {
-            MAX_INPUT_CLOCK_LAG_MS
+            MAX_RECORD_LAG_MS
         } else {
             0
         };
@@ -3455,7 +3455,7 @@ mod tests {
         }
 
         let mut held = put_on(1178, 30);
-        let latest_ms = START_MS + DELAY_MS + MAX_INPUT_CLOCK_LAG_MS;
+        let latest_ms = START_MS + DELAY_MS + MAX_RECORD_LAG_MS;
         held.tick(&rules, latest_ms, MAX_HEALTH);
         assert!(!held.holds(sprint), "a client without records keeps none");
     }

@@ -138,7 +138,7 @@ const JUMP_FRAGMENTS: [&str; 12] = [
 ];
 /// The least speed on an axis that a climb's search goes along, m/s (`0x147fdfc80`).
 const CLIMB_WAY_MIN_MPS: f32 = 1e-4;
-/// Microseconds in a millisecond of the input clock.
+/// Microseconds in a millisecond of the record clock.
 const US_PER_MS: u64 = 1_000;
 
 /// What the script asks of the world around a player.

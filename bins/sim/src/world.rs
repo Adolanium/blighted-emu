@@ -322,63 +322,36 @@ const MAX_BORDER_WALKS_PER_TICK: usize = 32;
 /// first `04 08 00`, median 60,016 ms; game modes kept bodies longer, their time is Unknown).
 pub(crate) const LINGER_MS: u64 = 60_000;
 
-/// How far a player's input clock, and the time of its state ([`state_time`]), may fall behind
-/// the sim's clock, ms (our choice, near retail's stamp age: in the 2026-11-18 timing study of
-/// 398 ledgers retail stamped another player's states 4 to 28 ms before it first sent them).
-const MAX_INPUT_CLOCK_LAG_MS: u64 = 100;
-/// The share of its lag behind a record's arrival that a player's input clock closes at each
-/// record: one part in this many (our choice, Inferred: it closes a lag to a third in about 9
-/// records, 0.3 s at 30 Hz, and moves a stamp 1 to 3 ms for the 10 to 20 ms arrival jitter of
-/// the live 2026-11-19c records). Without it a clock that fell behind stayed behind: the frame
-/// times, in whole ms, of some clients count fewer ms than the server's clock (live 2026-11-19e,
-/// player 185: its stamps fell from 13 to 70 ms before its states went out over 20:39:23 to
-/// 20:39:27 UTC, about 14 ms a second, then stayed 65 to 115 ms before them on the
-/// [`MAX_INPUT_CLOCK_LAG_MS`] floor; 19c player 184 the same from 17:36:26; Inferred cause: a
-/// 1/30 s frame time rounds to 33 ms, 1 % short, and the client's frame times may run slow).
-/// The viewer's client saw stamp ages of -136/-107/-13 ms, p10/50/90, where retail's were
-/// -36/-23/-12 ms, and set its delay for the player to 154 ms at the median, retail 71 ms.
-const INPUT_CLOCK_CATCH_UP_RECORDS: u64 = 8;
-/// Milliseconds per second, for the input clock.
-const INPUT_CLOCK_MS_PER_S: f32 = 1_000.0;
+/// How far the time of a player's input record ([`record_time`]) may fall behind the server's
+/// clock, ms (our choice, near retail's stamp age: in the 2026-11-18 timing study of 398 ledgers
+/// retail stamped another player's states 4 to 28 ms before it first sent them; live 2026-11-18,
+/// a stamp with no such floor was up to 1,132 ms old when a controller's records came in bursts).
+const MAX_RECORD_LAG_MS: u64 = 100;
 
-/// The client's time of its next input record on the sim's clock: the time of the record before
-/// (`clock`) plus the record's frame time (`frame_s`) and a share of its lag behind `now_ms`
-/// ([`INPUT_CLOCK_CATCH_UP_RECORDS`]), at most `now_ms` and at least [`MAX_INPUT_CLOCK_LAG_MS`]
-/// before it; `now_ms` for the first record. Retail stamps a player's states by its client's
-/// frame times (Observed, 2026-11-18 timing study: exactly 33.3 or 50.0 ms per state number);
-/// ours stamped the server time each record came at, and when a controller's records came in
-/// bursts its states carried stamps up to 1,132 ms old, then jumped (live 2026-11-18: other
-/// players saw it late and jerky).
-fn input_clock_after(clock: Option<u64>, frame_s: f32, now_ms: u64) -> u64 {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a frame time of a fraction of a second"
-    )]
-    let frame_ms = (frame_s.max(0.0) * INPUT_CLOCK_MS_PER_S).round() as u64;
-    clock.map_or(now_ms, |clock| {
-        let stepped = clock + frame_ms;
-        let catch_up = now_ms.saturating_sub(stepped) / INPUT_CLOCK_CATCH_UP_RECORDS;
-        (stepped + catch_up)
-            .min(now_ms)
-            .max(now_ms.saturating_sub(MAX_INPUT_CLOCK_LAG_MS))
-    })
+/// The server time of a player's input record that runs at server time `now_ms`: when its input
+/// message came (`arrived_ms`), at most [`MAX_RECORD_LAG_MS`] before `now_ms` and never after it
+/// (`now_ms` with no arrival: a sim with no gateway), and always after the record before
+/// (`previous_ms`). It is the script's now, the start of the cooldowns the record starts and the
+/// time of its state. Observed (retail open-world `20261203-131304-193` and war
+/// `CK_offensive_war_2` ledgers, 2026-12-27): 5 % of the new player states came 15 to 18 ms
+/// after the one before, though the client's frame times are never under 33 ms, and a fast own
+/// state lined up with a fast client send in 46 % of 3,412, against 18 % at a control lag; no new
+/// own state of the open-world ledger had the time of the one before (0 of 132,230). Mob states
+/// stayed on 33 ms steps. A cooldown starts at its record's state time (8,383 of 8,492 starts in
+/// 46 retail ledgers).
+fn record_time(arrived_ms: Option<u64>, previous_ms: Option<u64>, now_ms: u64) -> u64 {
+    let arrived = arrived_ms.map_or(now_ms, |arrived| {
+        arrived.clamp(now_ms.saturating_sub(MAX_RECORD_LAG_MS), now_ms)
+    });
+    previous_ms.map_or(arrived, |previous| arrived.max(previous + 1))
 }
 
-/// The server time of a player's new state that goes out at `server_time`: when its input message
-/// came (`arrived_ms`), at most [`MAX_INPUT_CLOCK_LAG_MS`] before `server_time` and never after
-/// it; `server_time` with no arrival (a sim with no gateway). Observed (retail open-world
-/// `20261203-131304-193` and war `CK_offensive_war_2` ledgers, 2026-12-27): 5 % of the new
-/// player states came 15 to 18 ms after the one before, though the client's frame times are never
-/// under 33 ms, and a fast own state lined up with a fast client send in 46 % of 3,412, against
-/// 18 % at a control lag. Mob states stayed on 33 ms steps.
-fn state_time(arrived_ms: Option<u64>, server_time: u64) -> u64 {
-    arrived_ms.map_or(server_time, |arrived| {
-        arrived.clamp(
-            server_time.saturating_sub(MAX_INPUT_CLOCK_LAG_MS),
-            server_time,
-        )
-    })
+/// The sim time of the server time `server_ms`, where `server_now_ms` is that of `now_ms`: the
+/// inverse of [`server_time_of`].
+const fn sim_time_of(server_ms: u64, (now_ms, server_now_ms): (u64, u64)) -> u64 {
+    now_ms
+        .saturating_add(server_ms)
+        .saturating_sub(server_now_ms)
 }
 
 /// The server time (ms since 2000-01-01) of the sim time `sim_ms`, where `server_ms` is that of
@@ -1208,13 +1181,12 @@ struct Player {
     first_input_to: Option<u16>,
     /// Its body moved since the server last gave its client the body's place ([`StopSync`]).
     stop_sync: StopSync,
-    /// The client's time of that record on the sim's clock ([`input_clock_after`]); on the server
-    /// clock ([`server_time_of`]) it is its script's now and the start of the cooldowns the record
-    /// starts.
-    input_clock_ms: Option<u64>,
-    /// When the gateway got the input message that ran last, on the server clock (ms since
-    /// 2000-01-01): the time of the state of its records ([`state_time`]).
+    /// When the gateway got the input message that runs, on the server clock (ms since
+    /// 2000-01-01).
     input_arrived_ms: Option<u64>,
+    /// The server time of the record that ran last ([`record_time`]): its script's now, the
+    /// start of the cooldowns it starts and the time of its state.
+    record_server_ms: Option<u64>,
     /// The number of its ALC states from that counter ([`StateNumber`]).
     state_number: Option<StateNumber>,
     /// The ALC fields frozen when its state moved on to its number at the tick
@@ -6094,7 +6066,7 @@ impl SimWorld {
             player.state_number = Some(StateNumber::after(
                 player.state_number,
                 own_state_counter(lead, counter),
-                state_time(player.input_arrived_ms, server_time),
+                player.record_server_ms.unwrap_or(server_time),
             ));
         }
         let clock = Self::alc_clock(player, server_time);
@@ -6411,8 +6383,8 @@ impl SimWorld {
                     first_input_to: None,
                     stop_sync: StopSync::default(),
                     script: script_step::PlayerScript::default(),
-                    input_clock_ms: None,
                     input_arrived_ms: None,
+                    record_server_ms: None,
                     state_number: None,
                     state_snapshot: None,
                     view: None,
@@ -14239,7 +14211,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             old,
-            SERVER_MS + LATE_TICK_MS - MAX_INPUT_CLOCK_LAG_MS,
+            SERVER_MS + LATE_TICK_MS - MAX_RECORD_LAG_MS,
             "at most the lag before the state goes out"
         );
         let ahead = state_at(
@@ -18195,60 +18167,6 @@ pub(crate) mod tests {
             controls,
             before,
         )
-    }
-
-    #[test]
-    fn the_input_clock_steps_by_the_client_frame_times() {
-        // Retail: 33.3 or 50.0 ms per state number. Live 2026-11-18: records in bursts left
-        // stamps up to 1,132 ms old.
-        const FRAME_S: f32 = 1.0 / 30.0;
-        const FRAME_MS: u64 = 33;
-        const ARRIVED_MS: u64 = 10_000;
-        const BURST_MS: u64 = 1_200;
-        let first = input_clock_after(None, FRAME_S, ARRIVED_MS);
-        assert_eq!(first, ARRIVED_MS);
-        // Three records arrive together: they keep most of the client's spacing, not the
-        // arrival time.
-        let second = input_clock_after(Some(first - 3 * FRAME_MS), FRAME_S, ARRIVED_MS);
-        assert_eq!(
-            second,
-            ARRIVED_MS - 2 * FRAME_MS + 2 * FRAME_MS / INPUT_CLOCK_CATCH_UP_RECORDS
-        );
-        // The clock never runs ahead of the sim's.
-        assert_eq!(
-            input_clock_after(Some(first), FRAME_S, ARRIVED_MS),
-            ARRIVED_MS
-        );
-        // After a long gap it catches up to within the lag.
-        assert_eq!(
-            input_clock_after(Some(first), FRAME_S, ARRIVED_MS + BURST_MS),
-            ARRIVED_MS + BURST_MS - MAX_INPUT_CLOCK_LAG_MS
-        );
-    }
-
-    #[test]
-    fn an_input_clock_behind_the_records_catches_up() {
-        // Live 2026-11-19c, player 184 after 17:36:26 UTC: records every 33 ms, stamps 65 to
-        // 115 ms before their states went out for the rest of the session; retail's stamp age
-        // at the viewer was -23 ms at the median.
-        const FRAME_S: f32 = 1.0 / 30.0;
-        const ARRIVAL_MS: [u64; 3] = [33, 33, 34];
-        const SECOND_RECORDS: usize = 30;
-        const MINUTE_RECORDS: usize = 1_800;
-        const CAUGHT_UP_MS: u64 = 10;
-        let run = |mut clock: u64, mut now_ms: u64, records: usize| {
-            for record in 0..records {
-                now_ms += ARRIVAL_MS[record % ARRIVAL_MS.len()];
-                clock = input_clock_after(Some(clock), FRAME_S, now_ms);
-            }
-            now_ms - clock
-        };
-        let start_ms = 10_000;
-        let behind = run(start_ms - MAX_INPUT_CLOCK_LAG_MS, start_ms, SECOND_RECORDS);
-        assert!(behind < CAUGHT_UP_MS, "{behind} ms behind after 1 s");
-        // 1/30 s frames in whole ms count 33 ms for 33.3: the clock no longer drifts to the floor.
-        let behind = run(start_ms, start_ms, MINUTE_RECORDS);
-        assert!(behind < CAUGHT_UP_MS, "{behind} ms behind after a minute");
     }
 
     #[test]
