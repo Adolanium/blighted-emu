@@ -2321,6 +2321,10 @@
             {
               "check": "A drawn musket's or void gauntlet's jump shows its jump start to the other players (2026-11-21, tests): the sequence table had no jump for them, so the others saw the body rise with straight legs (live 2026-11-22 01:47:53 to 01:48:22 UTC); retail others jump with 14/2022 (musket, 213 of 247 jumps) and 14/1208 (void gauntlet, 279 jumps). Dodges that the other player sometimes does not see: the server read, started and sent all 6 of a controller player's dodges in that log (cause Unknown; needs a viewer trace).",
               "proof": "tests"
+            },
+            {
+              "check": "A player's new state takes the server time at which its input came, as retail does (2026-12-27, tests, not played): in retail open-world and war recordings 5 % of the new player states came 15 to 18 ms apart, though the client's frame times are never under 33 ms; ours took the client's frame clock and had 1 %. Mob states stay on 33 ms steps in retail; how ours space now needs a fresh recording.",
+              "proof": "tests"
             }
           ]
         },
@@ -8407,5 +8411,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-27",
-  "lastCommit": "7e64d01c"
+  "lastCommit": "bde49cbd"
 }
