@@ -5445,6 +5445,10 @@
               "proof": "bots"
             },
             {
+              "check": "A clear request sends an empty pending reward list on the same component, including a repeated clear. A later lookup and the saved state agree (2026-12-29, tests only).",
+              "proof": "tests"
+            },
+            {
               "check": "Not done: a bot charts few areas (it teleports and reports only the areas of its quest steps), so most map achievements of a retail player are missing in a bot run. The area shapes are client data.",
               "proof": "none"
             }

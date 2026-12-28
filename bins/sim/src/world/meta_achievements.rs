@@ -3,8 +3,8 @@
 //! counters its kills, gathers and deaths raise, the completed meta achievements in completion
 //! order, and the client's calls of the window: the summary (3092, answered by 1679), a tab's
 //! progress (3794, answered by 3800), the waiting rewards (843, answered by 3802) and their
-//! clearing (3227). A completion goes to the client as a 331 notice, and so does 75 % of a meta
-//! achievement whose `NotificationVerbosity` asks for it.
+//! clearing (3227, answered with an empty 3802). A completion goes to the client as a 331
+//! notice, and so does 75 % of a meta achievement whose `NotificationVerbosity` asks for it.
 //!
 //! What a meta achievement measures comes from `MetaAchievementData` ([`MetaKind`]): kills,
 //! gathers and deaths are counted here; the level, the categorical progression ranks, the
@@ -211,7 +211,7 @@ impl SimWorld {
         let answer = match *request {
             MetaAchievementRequest::Summary { header } => {
                 let summary = summary(&content, &self.achievement_rules, &player, header);
-                Some(ServerMessage::MetaAchievementSummary(summary))
+                ServerMessage::MetaAchievementSummary(summary)
             }
             MetaAchievementRequest::CategoryProgress { header, category } => {
                 let tab = content.meta_achievements.in_category(category);
@@ -232,24 +232,27 @@ impl SimWorld {
                     .filter(|rule| player.meta.is_completed(&rule.id))
                     .map(|rule| rule.crc)
                     .collect();
-                Some(ServerMessage::MetaAchievementProgress(
-                    MetaAchievementProgressMsg {
-                        header,
-                        progress,
-                        completed,
-                    },
-                ))
+                ServerMessage::MetaAchievementProgress(MetaAchievementProgressMsg {
+                    header,
+                    progress,
+                    completed,
+                })
             }
-            MetaAchievementRequest::ClearPending { .. } => {
+            MetaAchievementRequest::ClearPending { header, .. } => {
                 for (_, pending) in &mut player.meta.completed {
                     *pending = false;
                 }
-                None
+                // Observed in 25810808 metaachievements.luac: OnClaimRewards (923)
+                // requests a summary and leaves pendingMetaAchievementData in place.
+                // OnReceiveRewardPendingMetaAchievements (836) clears it for an
+                // empty list. Unknown whether retail sends 3802 after every clear.
+                ServerMessage::PendingMetaAchievements(PendingMetaAchievementsMsg {
+                    header,
+                    achievements: Vec::new(),
+                })
             }
         };
-        if let Some(answer) = answer {
-            send_now(&mut self.combat_messages, connection, &[answer]);
-        }
+        send_now(&mut self.combat_messages, connection, &[answer]);
     }
 
     /// The answer to 843: the completed meta achievements of player `entity` whose reward
@@ -645,13 +648,20 @@ mod tests {
                 achievements: vec![first],
             })
         );
-        world.meta_achievement_call(
-            &connection(PLAYER),
-            &MetaAchievementRequest::ClearPending {
-                header: HEADER,
-                flag: 0,
-            },
-        );
+        for _ in 0..2 {
+            world.meta_achievement_call(
+                &connection(PLAYER),
+                &MetaAchievementRequest::ClearPending {
+                    header: HEADER,
+                    flag: 0,
+                },
+            );
+            assert!(matches!(
+                &messages_to(&world.take_messages(), PLAYER)[..],
+                [ServerMessage::PendingMetaAchievements(none)]
+                    if none.header == HEADER && none.achievements.is_empty()
+            ));
+        }
         world.lookup(
             &connection(PLAYER),
             &LookupRequest::PendingMetaAchievements { header: HEADER },

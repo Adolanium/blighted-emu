@@ -10,7 +10,7 @@
 //! |---|---|
 //! | 3092 `ServerRequestMetaAchievementsSummary` (header alone) | 1679 `ClientReceiveMetaAchievementsSummaryInformation` |
 //! | 3794 `ServerRequestMetaAchievementsProgressForCategory` (a tab) | 3800 `ClientReceiveMetaAchievementsProgress` |
-//! | 3227 `ServerRequestClearPendingMetaAchievements` (one byte) | none |
+//! | 3227 `ServerRequestClearPendingMetaAchievements` (one byte) | sim sends an empty pending list (3802) to clear the UI cache |
 //!
 //! The server also tells of a progress (331 `ClientOnChangedProgressStatus`) when a meta
 //! achievement completes (Observed, S8 ledger: 8 notices, each with the meta achievement's
