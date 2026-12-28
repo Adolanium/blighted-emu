@@ -112,7 +112,7 @@ target/release/edge-http serve
 target/release/world-director
 target/release/social
 NW_SIM_SIM_ID=sim-1 NW_SIM_METRICS_LISTEN=127.0.0.1:9102 target/release/sim
-NW_SIM_SIM_ID=tut-1 NW_SIM_LEVEL=ftue_v2 NW_SIM_METRICS_LISTEN=127.0.0.1:9106 target/release/sim
+NW_SIM_SIM_ID=tut-1 NW_SIM_LEVEL=ftue_v2 NW_SIM_METRICS_LISTEN=127.0.0.1:9112 target/release/sim
 target/release/rep-gateway serve
 ```
 
