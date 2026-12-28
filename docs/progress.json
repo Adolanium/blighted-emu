@@ -2385,6 +2385,10 @@
             {
               "check": "The swim and wade depths are the client's own levels (2026-12-27, tests, not played): no more pull backs at the water's edge.",
               "proof": "tests"
+            },
+            {
+              "check": "A player who swims ashore runs, jumps, lands and stops on the beach just as a player who was never in the water, and no swim comes back on land (2026-12-28, tests, not played). The idle swim, the drop into the water and the climb out each play one time and do not start again.",
+              "proof": "tests"
             }
           ]
         },

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Replay keys through the installed Slayer script and check both movement and clip changes.
-//! The two built-in scenarios run in the player_drive group. File replays are opt-in.
+//! The built-in scenarios run in the player_drive group. File replays are opt-in.
 
 use nw_messages::{LevelSpec, OPEN_WORLD_LEVEL, TUTORIAL_LEVEL};
-use nw_sim_core::character::{SPRINT_SPEED_MPS, swim_floor};
+use nw_sim_core::character::{
+    PLAYER_CAPSULE_LINE_M, PLAYER_RADIUS_M, SPRINT_SPEED_MPS, swim_floor,
+};
 use nw_sim_core::test_support::installed_player_ground;
 use nw_sim_core::tick::TICKS_PER_SECOND;
 
@@ -16,6 +18,29 @@ const RECORD_S: f32 = 1.0 / 30.0;
 /// Observed: a retail own position has a 1/64 m step (see
 /// the_move_into_the_water_drops_the_player_into_the_sea).
 const PLACE_STEP_M: f32 = 1.0 / 64.0;
+
+// how much a run's speed may be off, m/s
+const SPEED_TOLERANCE_MPS: f32 = 0.05;
+
+/// Observed: FUN_1423f5430 brakes a jump by 5 m/s² (0x147f9fe60) while no move key is held.
+const RELEASED_JUMP_BRAKE_MPS2: f32 = 5.0;
+
+/// Observed: retail plays Land_SprintV2 for 4 records in 3,737 of 4,064 landings.
+const SPRINT_LANDING_RECORDS: u16 = 4;
+
+/// Observed: a retail swimmer's Swim_Nav stays at 0.033 s in all 3,366 states of one capture,
+/// so the script starts it again on every record. Every other clip plays on in one run.
+const RESTARTED_EACH_RECORD: &str = "Swim_Nav";
+
+// a shore route that worked goes further than this
+const SHORE_ROUTE_M: f32 = 5.0;
+
+// the beach of the tutorial shore, and the look up it out of the sea
+const BEACH_XY: [f32; 2] = [735.0549, 350.641_17];
+const SHOREWARD: LookDir = LookDir {
+    yaw: 1.12,
+    pitch: 0.0,
+};
 
 fn on_level(level: LevelSpec, at: Position) -> Drive {
     let (ground, sea) = installed_player_ground(level.folder);
@@ -84,9 +109,18 @@ fn two_running_jumps_land_once_each() {
     let mut sprint_land_start = None;
     let mut resumed = false;
     let mut saw_stop = false;
+    const RUNNING_JUMP: u16 = 45;
+    const STOPPING_JUMP: u16 = 125;
+    const LAST_RUN: u16 = 130;
+    const IN_THE_AIR_UNTIL: u16 = 139;
+    const STOPPED_MPS: f32 = 0.01;
     for counter in 1..=180u16 {
-        let mut keys = if counter < 131 { running() } else { standing() };
-        if matches!(counter, 45 | 125) {
+        let mut keys = if counter <= LAST_RUN {
+            running()
+        } else {
+            standing()
+        };
+        if matches!(counter, RUNNING_JUMP | STOPPING_JUMP) {
             keys.keys.push(ClientKey::Jump);
         }
         frame(&mut drive, keys);
@@ -94,10 +128,11 @@ fn two_running_jumps_land_once_each() {
         let lifted = tracked.is_lifted();
         let [x, y] = tracked.velocity();
         let speed = x.hypot(y);
-        if (131..=139).contains(&counter) {
-            let expected = SPRINT_SPEED_MPS - 5.0 * f32::from(counter - 130) * RECORD_S;
+        if (LAST_RUN + 1..=IN_THE_AIR_UNTIL).contains(&counter) {
+            let braked_s = f32::from(counter - LAST_RUN) * RECORD_S;
+            let expected = SPRINT_SPEED_MPS - RELEASED_JUMP_BRAKE_MPS2 * braked_s;
             assert!(
-                (speed - expected).abs() < 0.05,
+                (speed - expected).abs() < SPEED_TOLERANCE_MPS,
                 "released at {counter}: {speed}"
             );
         }
@@ -106,28 +141,28 @@ fn two_running_jumps_land_once_each() {
         }
         let (clip, run) = body_clip(&drive);
         match clip {
-            "Land_SprintV2" if counter < 125 => {
+            "Land_SprintV2" if counter < STOPPING_JUMP => {
                 let (_, first_run) = sprint_land_start.get_or_insert((counter, run));
                 assert_eq!(*first_run, run, "landing restarted at {counter}");
                 assert!(
-                    (speed - SPRINT_SPEED_MPS).abs() < 0.05,
+                    (speed - SPRINT_SPEED_MPS).abs() < SPEED_TOLERANCE_MPS,
                     "landing at {counter}: {speed}"
                 );
             }
-            "Sprint" if !resumed && counter < 125 => {
+            "Sprint" if !resumed && counter < STOPPING_JUMP => {
                 if let Some((start, _)) = sprint_land_start {
-                    assert_eq!(counter - start, 4);
+                    assert_eq!(counter - start, SPRINT_LANDING_RECORDS);
                     assert!(!lifted, "sprint resumed in the air at {counter}");
                     resumed = true;
                 }
             }
-            "Land" if counter >= 125 => saw_stop = true,
+            "Land" if counter >= STOPPING_JUMP => saw_stop = true,
             _ => {}
         }
         if let Some(&touch) = landings.get(1)
             && counter == touch + 2
         {
-            assert!(speed < 0.01, "still sliding at {counter}: {speed}");
+            assert!(speed < STOPPED_MPS, "still sliding at {counter}: {speed}");
         }
         air = lifted;
     }
@@ -177,18 +212,10 @@ fn swimming_stays_idle_then_drops_in_and_returns_to_shore() {
     let idle = drive.ends("idle");
     assert!(idle.is_empty(), "idle restarted: {idle:?}");
     let water = Position::of_point(tutorial_flow::tests::WATER_AT);
-    let beach = Position {
-        x: 735.0549,
-        y: 350.64117,
-        z: at.z,
-    };
-    drive.view = LookDir {
-        yaw: 1.12,
-        pitch: 0.0,
-    };
+    drive.view = SHOREWARD;
     for (start, keys, count, clips) in [
         (water, standing(), 119, ["Swim_DropIn", "Swim_Idle"]),
-        (beach, running(), 161, ["Swim_Nav", "Swim_Exit"]),
+        (beach(), running(), 161, ["Swim_Nav", "Swim_Exit"]),
     ] {
         drive.world.carry_out(
             PLAYER,
@@ -197,13 +224,24 @@ fn swimming_stays_idle_then_drops_in_and_returns_to_shore() {
         );
         // A sequence can change inside one state. Layer::starts_after
         // only reports state starts, so read the active clip each tick.
-        let mut seen = Vec::new();
-        for _ in 0..count {
+        let mut seen: Vec<String> = Vec::new();
+        let mut run_before = 0;
+        let mut ashore = false;
+        for tick in 0..count {
             frame(&mut drive, keys.clone());
-            let (name, _) = body_clip(&drive);
+            let (name, run) = body_clip(&drive);
             if seen.last().map(String::as_str) != Some(name) {
                 seen.push(name.to_owned());
+            } else if name != RESTARTED_EACH_RECORD {
+                assert_eq!(run, run_before, "{name} restarted at {tick}");
             }
+            run_before = run;
+            // the drop also leaves a swim, the one before the move
+            ashore |= name == "Swim_Exit" && clips.contains(&name);
+            assert!(
+                !(ashore && drive.player().tracked.is_swimming()),
+                "swims again at {tick} in {name}"
+            );
         }
         drive.ends(clips[0]);
         let mut plays = seen.iter();
@@ -215,6 +253,92 @@ fn swimming_stays_idle_then_drops_in_and_returns_to_shore() {
         }
     }
     assert_no_error(&drive.errors);
+}
+
+fn beach() -> Position {
+    let [x, y] = BEACH_XY;
+    Position {
+        x,
+        y,
+        z: swim_floor(OCEAN_LEVEL_M),
+    }
+}
+
+/// A swim leaves nothing behind on land: the same run, jump and stop along the beach for a player
+/// who swam ashore and for one who was never in the water.
+#[test]
+fn a_swimmer_ashore_runs_and_jumps_as_one_who_never_swam() {
+    const SWIM_ASHORE: u32 = 148;
+    const SETTLE: u32 = 60;
+    const JUMP: u32 = 50;
+    const RUN: u32 = 100;
+    const STOP: u32 = 20;
+    let mut swam = on_level(TUTORIAL_LEVEL, beach());
+    swam.view = SHOREWARD;
+    let mut was_swimming = false;
+    for _ in 0..SWIM_ASHORE {
+        frame(&mut swam, running());
+        was_swimming |= swam.player().tracked.is_swimming();
+    }
+    assert!(was_swimming, "the route starts in the water");
+    for _ in 0..SETTLE {
+        frame(&mut swam, standing());
+    }
+    let mut dry = on_level(TUTORIAL_LEVEL, swam.at());
+    dry.view = SHOREWARD;
+    for _ in 0..SETTLE {
+        frame(&mut dry, standing());
+    }
+    let gap = |swam: &Drive, dry: &Drive| {
+        let (a, b) = (swam.at(), dry.at());
+        a.horizontal_distance(b).hypot(a.z - b.z)
+    };
+    // an arrival settles a few cm off on the slope, so only a growing gap counts
+    let settled_gap = gap(&swam, &dry);
+    let along_the_beach = LookDir {
+        yaw: SHOREWARD.yaw - std::f32::consts::FRAC_PI_2,
+        ..SHOREWARD
+    };
+    let from = swam.at();
+    let mut clips = Vec::new();
+    for tick in 0..RUN + STOP {
+        let mut keys = if tick < RUN { running() } else { standing() };
+        if tick == JUMP {
+            keys.keys.push(ClientKey::Jump);
+        }
+        for drive in [&mut swam, &mut dry] {
+            drive.view = along_the_beach;
+            frame(drive, keys.clone());
+            assert!(
+                !drive.player().tracked.is_swimming(),
+                "swims on land at {tick}"
+            );
+        }
+        let (clip, _) = body_clip(&swam);
+        assert_eq!(clip, body_clip(&dry).0, "at {tick}");
+        if clips.last().map(String::as_str) != Some(clip) {
+            clips.push(clip.to_owned());
+        }
+        let now = gap(&swam, &dry);
+        assert!(
+            now < settled_gap + PLACE_STEP_M,
+            "apart at {tick}: {now} m, {settled_gap} m before"
+        );
+    }
+    assert_eq!(
+        clips,
+        [
+            "Sprint_Start",
+            "Sprint",
+            "JumpV2",
+            "Land_SprintV2",
+            "Sprint",
+            "Nav_Stop"
+        ]
+    );
+    assert!(swam.at().horizontal_distance(from) > SHORE_ROUTE_M);
+    assert_no_error(&swam.errors);
+    assert_no_error(&dry.errors);
 }
 
 /// The camera position and optional support fields in older logs are deliberately
@@ -306,6 +430,9 @@ fn replay_reads_keys_and_look_without_camera_position_or_ground() {
 /// Local traces can come from a different build. Report drift by default and
 /// opt into an exact comparison for a trace made with this server and level.
 fn replay(level: LevelSpec, frames: &[Frame], ends_swimming: Option<bool>) {
+    const BODY_MIDDLE_M: f32 = PLAYER_CAPSULE_LINE_M / 2.0 + PLAYER_RADIUS_M;
+    // one record at the 3 m/s of a swim is 0.10 m
+    const SWIM_STEP_LIMIT_M: f32 = 0.11;
     let first = frames.first().expect("empty route");
     let mut drive = on_level(level, first.at);
     let mut expected = first.counter;
@@ -357,14 +484,14 @@ fn replay(level: LevelSpec, frames: &[Frame], ends_swimming: Option<bool>) {
         if ends_swimming.is_some() {
             assert!(
                 !drive.world.ground.inside_solid(Position {
-                    z: at.z + 0.91,
+                    z: at.z + BODY_MIDDLE_M,
                     ..at
                 }),
                 "inside a blocker at {counter} {at:?}"
             );
             if player.tracked.is_swimming() {
                 assert!(
-                    prior.horizontal_distance(at) < 0.11,
+                    prior.horizontal_distance(at) < SWIM_STEP_LIMIT_M,
                     "swim jump at {counter}, {prior:?} to {at:?}"
                 );
             }
@@ -377,7 +504,7 @@ fn replay(level: LevelSpec, frames: &[Frame], ends_swimming: Option<bool>) {
     );
     if let Some(swimming) = ends_swimming {
         assert!(
-            drive.at().horizontal_distance(first.at) > 5.0,
+            drive.at().horizontal_distance(first.at) > SHORE_ROUTE_M,
             "no progress on shore route"
         );
         assert_eq!(
