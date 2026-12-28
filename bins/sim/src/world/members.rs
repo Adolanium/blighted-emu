@@ -950,10 +950,16 @@ pub(super) struct StateNumber {
 
 impl StateNumber {
     /// The number after the client's newest record `counter` at server time `server_ms`: the same
-    /// state again until the counter moves on.
+    /// state again until the counter moves on. A new number is always a later time than the one
+    /// before (Observed: 0 of 132,230 new own states of the retail open-world ledger
+    /// `20261203-131304-193` had the time of the state before).
     pub(super) const fn after(this: Option<Self>, counter: u16, server_ms: u64) -> Self {
         match this {
             Some(number) if number.number == counter => number,
+            Some(number) if server_ms <= number.since_ms => Self {
+                number: counter,
+                since_ms: number.since_ms + 1,
+            },
             _ => Self {
                 number: counter,
                 since_ms: server_ms,

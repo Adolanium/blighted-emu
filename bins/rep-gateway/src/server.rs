@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
 use nw_bus::LayerWish;
 use nw_carrier::LinkCounts;
-use nw_common::time::unix_seconds;
+use nw_common::time::{unix_ms, unix_seconds};
 use nw_dtls::{DtlsServerConfig, FirstDatagram};
 use nw_login::queue::{EntryRecord, QueueStore};
 use nw_login::secrets::SigningKey;
@@ -219,6 +219,7 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
     async fn datagram(&mut self, address: SocketAddr, bytes: &[u8]) {
         count_in(bytes);
         let now = self.now_ms();
+        let received_unix_ms = unix_ms();
         let Some(peer) = self.peers.get_mut(&address) else {
             self.first_datagram(address, bytes, now).await;
             return;
@@ -232,9 +233,12 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
                             self.check(address, connection, claims);
                         }
                         PeerEvent::ClientMessage { envelope, reliable } => {
-                            self.gateway
-                                .world
-                                .client_message(connection, envelope, reliable);
+                            self.gateway.world.client_message(
+                                connection,
+                                envelope,
+                                reliable,
+                                received_unix_ms,
+                            );
                         }
                         PeerEvent::RoundTrip { ms } => {
                             metrics::histogram!(METRIC_ROUND_TRIP_MS).record(ms as f64);

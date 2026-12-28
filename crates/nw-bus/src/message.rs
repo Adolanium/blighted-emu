@@ -128,6 +128,9 @@ pub enum SimInput {
         connection: ConnectionRef,
         /// The envelope bytes.
         envelope: Vec<u8>,
+        /// When the gateway got the datagram that carried it: ms since the Unix epoch, on the
+        /// gateway's clock. A player's state takes this time.
+        received_unix_ms: u64,
     },
     /// The round trip of a connection, on the gateway's own clock: one for each echoed ping, so
     /// a sim that takes a player over has it soon.
@@ -2533,6 +2536,7 @@ mod tests {
         0x56,
     ];
     const STARTED_AT_MS: u64 = 1_800_000_000_000;
+    const RECEIVED_UNIX_MS: u64 = 1_800_000_000_017;
     const MISSES: u32 = 3;
 
     fn connection() -> ConnectionRef {
@@ -2604,6 +2608,7 @@ mod tests {
         round_trip(SimInput::ClientMessage {
             connection: connection(),
             envelope: vec![1, 2, 3],
+            received_unix_ms: RECEIVED_UNIX_MS,
         });
         round_trip(SimInput::RoundTrip {
             connection: connection(),
@@ -3343,6 +3348,7 @@ mod tests {
         let input = SimInput::ClientMessage {
             connection: connection(),
             envelope: vec![0; third],
+            received_unix_ms: RECEIVED_UNIX_MS,
         };
         assert!(input.size_bytes() >= third);
     }

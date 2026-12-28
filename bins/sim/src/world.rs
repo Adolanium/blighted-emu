@@ -322,9 +322,9 @@ const MAX_BORDER_WALKS_PER_TICK: usize = 32;
 /// first `04 08 00`, median 60,016 ms; game modes kept bodies longer, their time is Unknown).
 pub(crate) const LINGER_MS: u64 = 60_000;
 
-/// How far a player's input clock may fall behind the sim's clock, ms (our choice, near retail's
-/// stamp age: in the 2026-11-18 timing study of 398 ledgers retail stamped another player's
-/// states 4 to 28 ms before it first sent them).
+/// How far a player's input clock, and the time of its state ([`state_time`]), may fall behind
+/// the sim's clock, ms (our choice, near retail's stamp age: in the 2026-11-18 timing study of
+/// 398 ledgers retail stamped another player's states 4 to 28 ms before it first sent them).
 const MAX_INPUT_CLOCK_LAG_MS: u64 = 100;
 /// The share of its lag behind a record's arrival that a player's input clock closes at each
 /// record: one part in this many (our choice, Inferred: it closes a lag to a third in about 9
@@ -362,6 +362,22 @@ fn input_clock_after(clock: Option<u64>, frame_s: f32, now_ms: u64) -> u64 {
         (stepped + catch_up)
             .min(now_ms)
             .max(now_ms.saturating_sub(MAX_INPUT_CLOCK_LAG_MS))
+    })
+}
+
+/// The server time of a player's new state that goes out at `server_time`: when its input message
+/// came (`arrived_ms`), at most [`MAX_INPUT_CLOCK_LAG_MS`] before `server_time` and never after
+/// it; `server_time` with no arrival (a sim with no gateway). Observed (retail open-world
+/// `20261203-131304-193` and war `CK_offensive_war_2` ledgers, 2026-12-27): 5 % of the new
+/// player states came 15 to 18 ms after the one before, though the client's frame times are never
+/// under 33 ms, and a fast own state lined up with a fast client send in 46 % of 3,412, against
+/// 18 % at a control lag. Mob states stayed on 33 ms steps.
+fn state_time(arrived_ms: Option<u64>, server_time: u64) -> u64 {
+    arrived_ms.map_or(server_time, |arrived| {
+        arrived.clamp(
+            server_time.saturating_sub(MAX_INPUT_CLOCK_LAG_MS),
+            server_time,
+        )
     })
 }
 
@@ -1192,11 +1208,13 @@ struct Player {
     first_input_to: Option<u16>,
     /// Its body moved since the server last gave its client the body's place ([`StopSync`]).
     stop_sync: StopSync,
-    /// The client's time of that record on the sim's clock ([`input_clock_after`]).
+    /// The client's time of that record on the sim's clock ([`input_clock_after`]); on the server
+    /// clock ([`server_time_of`]) it is its script's now and the start of the cooldowns the record
+    /// starts.
     input_clock_ms: Option<u64>,
-    /// The same time on the server clock ([`server_time_of`]): its script's now, the start of the
-    /// cooldowns the record starts and the time of its state.
-    record_server_ms: Option<u64>,
+    /// When the gateway got the input message that ran last, on the server clock (ms since
+    /// 2000-01-01): the time of the state of its records ([`state_time`]).
+    input_arrived_ms: Option<u64>,
     /// The number of its ALC states from that counter ([`StateNumber`]).
     state_number: Option<StateNumber>,
     /// The ALC fields frozen when its state moved on to its number at the tick
@@ -6073,11 +6091,10 @@ impl SimWorld {
     /// this state number is frozen in [`Player::state_snapshot`].
     fn step_state(player: &mut Player, place: Position, server_time: u64, lead: u16) {
         if let Some(counter) = player.input_counter {
-            // The state's time is its record's on the client's clock, as retail stamps it.
             player.state_number = Some(StateNumber::after(
                 player.state_number,
                 own_state_counter(lead, counter),
-                player.record_server_ms.unwrap_or(server_time),
+                state_time(player.input_arrived_ms, server_time),
             ));
         }
         let clock = Self::alc_clock(player, server_time);
@@ -6395,7 +6412,7 @@ impl SimWorld {
                     stop_sync: StopSync::default(),
                     script: script_step::PlayerScript::default(),
                     input_clock_ms: None,
-                    record_server_ms: None,
+                    input_arrived_ms: None,
                     state_number: None,
                     state_snapshot: None,
                     view: None,
@@ -14149,6 +14166,88 @@ pub(crate) mod tests {
             own_state_counter(TEST_OWN_STATE_LEAD, RECORDS[1] + 1).to_be_bytes(),
             "the next record's"
         );
+    }
+
+    #[test]
+    fn a_players_new_state_takes_the_time_its_input_came() {
+        // Retail open-world and war ledgers (2026-12-27): 5 % of the new player states came 15 to
+        // 18 ms after the one before, though the client's frame times are never under 33 ms. A
+        // state takes the time its input message came, not the client's frame clock.
+        const SERVER_MS: u64 = 50_000;
+        const FAST_MS: u64 = 17;
+        const ARRIVED_MS: u64 = 5;
+        const LATE_TICK_MS: u64 = 500;
+        const EARLY_TICK_MS: u64 = 600;
+        const AHEAD_MS: u64 = 300;
+        const LONG_AGO_MS: u64 = 1_000;
+        const FIRST_RECORD: u16 = 6497;
+        let mut world = two_players();
+        let a = connection(1);
+        let entity = world.by_connection[&a];
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let view = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        let _ = world.tick(NOW, SERVER_MS).expect("tick");
+        let mut counter = FIRST_RECORD;
+        // One input message that came at `arrived_ms` (server time), then a tick at `tick_ms`:
+        // the time of the new state.
+        let mut state_at = |world: &mut SimWorld, arrived_ms: u64, tick_ms: u64| {
+            world.input_arrived(&a, nw_messages::SERVER_EPOCH_UNIX_MS + arrived_ms);
+            let record = camera_record(counter, at, view, [0.0; 2], &standing(), &standing());
+            counter += 1;
+            let _ = world.move_from_input(&a, &[record], NOW + (tick_ms - SERVER_MS));
+            let _ = world
+                .tick(NOW + (tick_ms - SERVER_MS), tick_ms)
+                .expect("tick");
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .state_number
+                .expect("number")
+                .since_ms
+        };
+        let first = state_at(&mut world, SERVER_MS + ARRIVED_MS, SERVER_MS + 2 * FAST_MS);
+        assert_eq!(first, SERVER_MS + ARRIVED_MS, "the time it came");
+        let fast = state_at(
+            &mut world,
+            SERVER_MS + ARRIVED_MS + FAST_MS,
+            SERVER_MS + 3 * FAST_MS,
+        );
+        assert_eq!(
+            fast - first,
+            FAST_MS,
+            "17 ms after the one before, as retail"
+        );
+        let same = state_at(
+            &mut world,
+            SERVER_MS + ARRIVED_MS + FAST_MS,
+            SERVER_MS + 4 * FAST_MS,
+        );
+        assert_eq!(same, fast + 1, "never the time of the state before");
+        let old = state_at(
+            &mut world,
+            SERVER_MS - LONG_AGO_MS,
+            SERVER_MS + LATE_TICK_MS,
+        );
+        assert_eq!(
+            old,
+            SERVER_MS + LATE_TICK_MS - MAX_INPUT_CLOCK_LAG_MS,
+            "at most the lag before the state goes out"
+        );
+        let ahead = state_at(
+            &mut world,
+            SERVER_MS + EARLY_TICK_MS + AHEAD_MS,
+            SERVER_MS + EARLY_TICK_MS,
+        );
+        assert_eq!(ahead, SERVER_MS + EARLY_TICK_MS, "never after it goes out");
     }
 
     #[test]

@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::events::{Delivery, EventReceiver, EventSender, event_queue};
 use crate::registration::{Admission, Refusal};
-use crate::routes::{Hold, Resume, Routes, Stray};
+use crate::routes::{HeldInput, Hold, Resume, Routes, Stray};
 use crate::workers::worker_of;
 
 /// Input batches that may wait for the publishing task: about 0.3 s of batches of eight sims.
@@ -107,8 +107,15 @@ pub trait World: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Admission, Refusal>> + Send;
 
     /// Forwards one client message envelope, unchanged, without waiting; `reliable` when the
-    /// client sent it reliably (the world must not lose it).
-    fn client_message(&self, connection: u64, envelope: Vec<u8>, reliable: bool);
+    /// client sent it reliably (the world must not lose it). `received_unix_ms` is when its
+    /// datagram came (ms since the Unix epoch).
+    fn client_message(
+        &self,
+        connection: u64,
+        envelope: Vec<u8>,
+        reliable: bool,
+        received_unix_ms: u64,
+    );
 
     /// Tells the world the round trip of a connection, as this gateway measured it, without
     /// waiting.
@@ -368,13 +375,14 @@ impl BusWorld {
     }
 
     /// Queues a client message of `connection` for `sim`.
-    fn send_client_message(&self, sim: &BusId, connection: u64, envelope: Vec<u8>, kind: Backlog) {
+    fn send_client_message(&self, sim: &BusId, connection: u64, input: HeldInput, kind: Backlog) {
         self.input(
             sim,
             connection,
             SimInput::ClientMessage {
                 connection: self.connection(connection),
-                envelope,
+                envelope: input.envelope,
+                received_unix_ms: input.received_unix_ms,
             },
             kind,
         );
@@ -533,11 +541,11 @@ impl BusWorld {
                 let mut routes = self.routes();
                 match routes.resumed(&job, sim.clone(), generation) {
                     Some(held) => {
-                        for envelope in held {
+                        for input in held {
                             self.send_client_message(
                                 &sim,
                                 job.connection,
-                                envelope,
+                                input,
                                 Backlog::Reliable,
                             );
                         }
@@ -604,7 +612,17 @@ impl World for BusWorld {
         }
     }
 
-    fn client_message(&self, connection: u64, envelope: Vec<u8>, reliable: bool) {
+    fn client_message(
+        &self,
+        connection: u64,
+        envelope: Vec<u8>,
+        reliable: bool,
+        received_unix_ms: u64,
+    ) {
+        let input = HeldInput {
+            envelope,
+            received_unix_ms,
+        };
         let mut routes = self.routes();
         if let Some(sim) = routes.target(connection).cloned() {
             drop(routes);
@@ -613,11 +631,11 @@ impl World for BusWorld {
             } else {
                 Backlog::Droppable
             };
-            self.send_client_message(&sim, connection, envelope, kind);
+            self.send_client_message(&sim, connection, input, kind);
             return;
         }
         let hold = if reliable {
-            routes.hold(connection, envelope)
+            routes.hold(connection, input)
         } else {
             Hold::Unknown
         };
@@ -792,7 +810,7 @@ pub(crate) mod tests {
             Ok(Admission::default())
         }
 
-        fn client_message(&self, connection: u64, envelope: Vec<u8>, _: bool) {
+        fn client_message(&self, connection: u64, envelope: Vec<u8>, _: bool, _: u64) {
             self.sent
                 .lock()
                 .expect("lock")
@@ -881,6 +899,7 @@ mod bus_tests {
     const GENERATION: u64 = 1_800_000_000_000;
     const ENTITY: u64 = 12;
     const ENVELOPE: [u8; 2] = [4, 5];
+    const RECEIVED_UNIX_MS: u64 = 1_800_000_000_033;
     const ROUND_TRIP_MS: u64 = 40;
 
     fn id(prefix: &str) -> BusId {
@@ -1082,7 +1101,7 @@ mod bus_tests {
     async fn reaches(world: &BusWorld, inputs: &mut Inputs, connection: u64) {
         let reached = async {
             loop {
-                world.client_message(connection, ENVELOPE.to_vec(), true);
+                world.client_message(connection, ENVELOPE.to_vec(), true, RECEIVED_UNIX_MS);
                 if let Ok(Some(Ok(_))) = tokio::time::timeout(PAUSE, inputs.batches.next()).await {
                     return;
                 }
@@ -1204,12 +1223,12 @@ mod bus_tests {
         director(&bus, settings.world_id, joined(&sim), joined(&sim)).await;
         let mut inputs = inputs_of(&bus, settings.world_id, &sim).await;
         let (world, mut events) = start_one(&bus, settings.clone()).await;
-        world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
+        world.client_message(CONNECTION, ENVELOPE.to_vec(), true, RECEIVED_UNIX_MS);
         world
             .join(CONNECTION, &record(), LayerWish::default())
             .await
             .expect("join");
-        world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
+        world.client_message(CONNECTION, ENVELOPE.to_vec(), true, RECEIVED_UNIX_MS);
         world.round_trip(CONNECTION, ROUND_TRIP_MS);
         world.left(CONNECTION);
         world.unknown(UNKNOWN_CONNECTION, &sim);
@@ -1222,6 +1241,7 @@ mod bus_tests {
             SimInput::ClientMessage {
                 connection: connection(CONNECTION),
                 envelope: ENVELOPE.to_vec(),
+                received_unix_ms: RECEIVED_UNIX_MS,
             }
         );
         assert_eq!(

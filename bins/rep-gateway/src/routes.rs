@@ -63,8 +63,18 @@ struct Route {
     bundles_sent: u64,
     resuming: bool,
     /// The reliable inputs that came during a resume, in order, and their bytes.
-    held: Vec<Vec<u8>>,
+    held: Vec<HeldInput>,
     held_bytes: usize,
+}
+
+/// A reliable input that came during a resume: its envelope and when its datagram came (ms since
+/// the Unix epoch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldInput {
+    /// The envelope bytes.
+    pub envelope: Vec<u8>,
+    /// When the gateway got its datagram.
+    pub received_unix_ms: u64,
 }
 
 /// A connection to resume through the director.
@@ -131,17 +141,17 @@ impl Routes {
             .map(|route| &route.sim)
     }
 
-    /// Keeps the reliable input `envelope` of a resuming `connection` for its new sim.
-    pub fn hold(&mut self, connection: u64, envelope: Vec<u8>) -> Hold {
+    /// Keeps the reliable input `input` of a resuming `connection` for its new sim.
+    pub fn hold(&mut self, connection: u64, input: HeldInput) -> Hold {
         let Some(route) = self.routes.get_mut(&connection) else {
             return Hold::Unknown;
         };
-        let bytes = route.held_bytes.saturating_add(envelope.len());
+        let bytes = route.held_bytes.saturating_add(input.envelope.len());
         if bytes > MAX_HELD_INPUT_BYTES {
             return Hold::Full;
         }
         route.held_bytes = bytes;
-        route.held.push(envelope);
+        route.held.push(input);
         Hold::Held
     }
 
@@ -199,7 +209,7 @@ impl Routes {
 
     /// The director put the player of `job` on `sim`. Returns the reliable inputs held during
     /// the resume, in order; `None` when the connection left during the resume.
-    pub fn resumed(&mut self, job: &Resume, sim: BusId, generation: u64) -> Option<Vec<Vec<u8>>> {
+    pub fn resumed(&mut self, job: &Resume, sim: BusId, generation: u64) -> Option<Vec<HeldInput>> {
         let route = self.routes.get_mut(&job.connection)?;
         self.strays.remove(&(job.connection, sim.clone()));
         route.sim = sim;
@@ -250,6 +260,14 @@ mod tests {
     const GENERATION: u64 = 5;
     const ENTITY: u64 = 40;
     const PAUSE: Duration = Duration::from_millis(1);
+    const RECEIVED_UNIX_MS: u64 = 1_800_000_000_000;
+
+    fn held(envelope: Vec<u8>) -> HeldInput {
+        HeldInput {
+            envelope,
+            received_unix_ms: RECEIVED_UNIX_MS,
+        }
+    }
 
     fn sim(name: &str) -> BusId {
         BusId::try_from(name.to_owned()).expect("id")
@@ -341,12 +359,12 @@ mod tests {
         assert_eq!(jobs[0].handoffs, 3 + RESUME_SEQUENCE_STEP);
         assert_eq!(routes.target(1), None);
         assert!(!routes.apply_route(1, sim("sim-b"), GENERATION, 4));
-        assert_eq!(routes.hold(1, vec![1]), Hold::Held);
-        assert_eq!(routes.hold(1, vec![2]), Hold::Held);
-        assert_eq!(routes.hold(9, vec![3]), Hold::Unknown);
+        assert_eq!(routes.hold(1, held(vec![1])), Hold::Held);
+        assert_eq!(routes.hold(1, held(vec![2])), Hold::Held);
+        assert_eq!(routes.hold(9, held(vec![3])), Hold::Unknown);
         assert_eq!(
             routes.resumed(&jobs[0], sim("sim-c"), GENERATION),
-            Some(vec![vec![1], vec![2]])
+            Some(vec![held(vec![1]), held(vec![2])])
         );
         assert_eq!(routes.target(1), Some(&sim("sim-c")));
         assert!(
@@ -364,8 +382,11 @@ mod tests {
         let mut routes = Routes::default();
         routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         routes.lost(&table(&[]));
-        assert_eq!(routes.hold(1, vec![0; MAX_HELD_INPUT_BYTES]), Hold::Held);
-        assert_eq!(routes.hold(1, vec![0]), Hold::Full);
+        assert_eq!(
+            routes.hold(1, held(vec![0; MAX_HELD_INPUT_BYTES])),
+            Hold::Held
+        );
+        assert_eq!(routes.hold(1, held(vec![0])), Hold::Full);
     }
 
     #[test]

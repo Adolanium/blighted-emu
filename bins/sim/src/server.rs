@@ -471,8 +471,9 @@ enum WaitingInput {
     Whole(SimInput),
     /// One whose older records run before it ([`SimWorld::older_inputs`]).
     Cut(SimInput),
-    /// Older records of the next [`Self::Cut`].
-    Records(ClientInputMsg),
+    /// Older records of the next [`Self::Cut`], and when their message came (ms since the Unix
+    /// epoch).
+    Records(ClientInputMsg, u64),
 }
 
 /// The subscriptions of one sim.
@@ -1160,26 +1161,30 @@ impl Loop {
         let started = Instant::now();
         while started.elapsed() < INPUT_SHARE && !self.waiting_inputs.is_empty() {
             let batch = self.next_batch(started);
+            for (client, _, received_unix_ms) in &batch {
+                self.world.input_arrived(client, *received_unix_ms);
+            }
             let inputs: Vec<_> = batch
                 .iter()
-                .map(|(client, input)| (client, input))
+                .map(|(client, input, _)| (client, input))
                 .collect();
             let now_ms = self.now_ms();
             run_client_inputs(&mut self.world, &inputs, now_ms);
         }
     }
 
-    /// The input messages of the next clients in turn, at most one of each. Every other message
-    /// whose turn comes runs at once, up to [`INPUT_SHARE`] after `started`.
-    fn next_batch(&mut self, started: Instant) -> Vec<(ConnectionRef, ClientInputMsg)> {
+    /// The input messages of the next clients in turn, at most one of each, with when each came
+    /// (ms since the Unix epoch). Every other message whose turn comes runs at once, up to
+    /// [`INPUT_SHARE`] after `started`.
+    fn next_batch(&mut self, started: Instant) -> Vec<(ConnectionRef, ClientInputMsg, u64)> {
         let most = self.world.inputs_at_once();
-        let mut batch: Vec<(ConnectionRef, ClientInputMsg)> = Vec::new();
+        let mut batch: Vec<(ConnectionRef, ClientInputMsg, u64)> = Vec::new();
         while batch.len() < most && started.elapsed() < INPUT_SHARE {
             // A client with an input in the batch takes its next turn after it.
             let twice = self
                 .waiting_inputs
                 .next_client()
-                .is_some_and(|client| batch.iter().any(|(known, _)| known == client));
+                .is_some_and(|client| batch.iter().any(|(known, _, _)| known == client));
             if twice {
                 break;
             }
@@ -1187,14 +1192,15 @@ impl Loop {
                 break;
             };
             let (input, whole) = match waiting {
-                WaitingInput::Records(records) => {
-                    batch.push((connection, records));
+                WaitingInput::Records(records, received_unix_ms) => {
+                    batch.push((connection, records, received_unix_ms));
                     continue;
                 }
                 WaitingInput::Cut(input) => (input, false),
                 WaitingInput::Whole(input) => (input, true),
             };
-            let Some((message, bytes)) = self.input_message(&connection, &input) else {
+            let Some((message, bytes, received_unix_ms)) = self.input_message(&connection, &input)
+            else {
                 self.input(input);
                 continue;
             };
@@ -1211,11 +1217,11 @@ impl Loop {
                         .wire
                         .count(Way::Handled, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX);
                 });
-                batch.push((connection, message));
+                batch.push((connection, message, received_unix_ms));
             } else {
                 let parts = older
                     .into_iter()
-                    .map(WaitingInput::Records)
+                    .map(|records| WaitingInput::Records(records, received_unix_ms))
                     .chain([WaitingInput::Cut(input)])
                     .collect();
                 self.waiting_inputs.put_first(&connection, parts);
@@ -1224,15 +1230,20 @@ impl Loop {
         batch
     }
 
-    /// The input message (1589) that `input` holds, with the length of its envelope; `None` for
-    /// everything else, for bytes that do not read and for a handed-off client, whose input goes
-    /// on to its new sim whole.
+    /// The input message (1589) that `input` holds, with the length of its envelope and when it
+    /// came (ms since the Unix epoch); `None` for everything else, for bytes that do not read and
+    /// for a handed-off client, whose input goes on to its new sim whole.
     fn input_message(
         &mut self,
         connection: &ConnectionRef,
         input: &SimInput,
-    ) -> Option<(ClientInputMsg, usize)> {
-        let SimInput::ClientMessage { envelope, .. } = input else {
+    ) -> Option<(ClientInputMsg, usize, u64)> {
+        let SimInput::ClientMessage {
+            envelope,
+            received_unix_ms,
+            ..
+        } = input
+        else {
             return None;
         };
         if self.forwards.target(connection, self.now_ms()).is_some() {
@@ -1242,7 +1253,7 @@ impl Loop {
             .ok()
             .filter(|envelope| envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX))
             .and_then(|envelope| ClientInputMsg::decode(&envelope.body).ok())?;
-        Some((message, envelope.len()))
+        Some((message, envelope.len(), *received_unix_ms))
     }
 
     /// Queues the inputs of one batch, in order. A forwarded client message of a connection that
@@ -1298,9 +1309,11 @@ impl Loop {
             SimInput::ClientMessage {
                 connection,
                 envelope,
+                received_unix_ms,
             } => {
                 self.world.note_received(&connection, envelope.len());
                 self.world.input_here(&connection);
+                self.world.input_arrived(&connection, received_unix_ms);
                 self.client_message(&connection, &envelope);
             }
             SimInput::RoundTrip { connection, ms } => self.world.round_trip(&connection, ms),
@@ -4675,7 +4688,7 @@ mod tests {
             .collect()
     }
 
-    /// A client message of `type_index` with `body`, as the gateway forwards it.
+    /// A client message of `type_index` with `body`, as the gateway forwards it, received now.
     fn client_message(connection: ConnectionRef, type_index: u64, body: Vec<u8>) -> SimInput {
         let envelope = Envelope::message(TypeId::FileSlot(type_index), body)
             .encode()
@@ -4683,6 +4696,7 @@ mod tests {
         SimInput::ClientMessage {
             connection,
             envelope,
+            received_unix_ms: unix_ms(),
         }
     }
 

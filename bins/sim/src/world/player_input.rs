@@ -13,8 +13,8 @@ use bevy_ecs::entity::Entity;
 use bevy_ecs::world::Mut;
 use nw_bus::ConnectionRef;
 use nw_content::combat::CombatData;
-use nw_messages::InputRecord;
 use nw_messages::client_input::{ClientInputMsg, InteractionRequest};
+use nw_messages::{InputRecord, SERVER_EPOCH_UNIX_MS};
 use nw_sim_core::among::AmongCharacters;
 use nw_sim_core::character::PLAYER_RADIUS_M;
 use nw_sim_core::movement::{Ground, Position};
@@ -124,6 +124,18 @@ impl SimWorld {
         match self.settings.tick_threads {
             0 | ONE_THREAD => ONE_THREAD,
             threads => threads * INPUTS_PER_THREAD,
+        }
+    }
+
+    /// Notes when the gateway got the input message of `connection` that runs next
+    /// (`received_unix_ms`, ms since the Unix epoch): the state of its records takes that time
+    /// ([`super::state_time`]).
+    pub fn input_arrived(&mut self, connection: &ConnectionRef, received_unix_ms: u64) {
+        let Some(entity) = self.by_connection.get(connection).copied() else {
+            return;
+        };
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.input_arrived_ms = Some(received_unix_ms.saturating_sub(SERVER_EPOCH_UNIX_MS));
         }
     }
 
@@ -765,7 +777,6 @@ fn run_move(
         let body_started = Instant::now();
         let clock_ms = player.input_clock_ms.unwrap_or(now_ms);
         let record_server_ms = server_time_of(clock_ms, shared.server_clock_ms);
-        player.record_server_ms = Some(record_server_ms);
         let BodyRun {
             tracked,
             hand_move,

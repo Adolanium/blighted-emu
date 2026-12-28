@@ -179,6 +179,7 @@ impl OfflineSim {
     pub fn client_message(&mut self, envelope: &[u8]) {
         self.world.note_received(&self.connection, envelope.len());
         self.world.input_here(&self.connection);
+        self.world.input_arrived(&self.connection, self.unix_ms());
         let now_ms = self.now_ms;
         let Some(dispatched) =
             client_message(&mut self.world, &self.connection, envelope, || now_ms)
