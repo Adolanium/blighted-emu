@@ -32,12 +32,13 @@ use uuid::Uuid;
 
 use crate::access::session::Actor;
 use crate::gm::api::{Gm, gm, kick_account, send_to_every_sim};
+use crate::gm::gear::{catalog_rows, icon_on_disk};
 use crate::live::lock;
 use crate::server::AppState;
 use crate::staff::{
-    ACTION_ROLES, ActionRole, CLEAR_TOTP, CONTACT, JAIL, KICK, LOGIN_BANS, MOVE_OFFLINE, MUTE,
-    PERM_BAN, REPORTS, ROLLBACK, ReportFilter, ReportStateFilter, Staff, TEMP_BAN, WARN,
-    WORLD_AUDIT, role_name, rollback_change,
+    ACTION_ROLES, ActionRole, CLEAR_TOTP, CONTACT, EconomyView, JAIL, KICK, LOGIN_BANS,
+    MOVE_OFFLINE, MUTE, PERM_BAN, REPORTS, ROLLBACK, ReportFilter, ReportStateFilter, Staff,
+    TEMP_BAN, WARN, WORLD_AUDIT, role_name, rollback_change,
 };
 
 /// `GET`: the reports queue.
@@ -96,6 +97,11 @@ const MS_PER_MINUTE: u64 = 60_000;
 const MS_PER_HOUR: u64 = 3_600_000;
 /// The answer of every staff route on a site without `[staff]`.
 const NO_STAFF: &str = "the staff pages need [staff] in the configuration";
+/// The answer for a character id that is not in the world database.
+pub(crate) const NO_SUCH_CHARACTER: &str = "the world has no such character";
+/// The answer when it is not known whether a character is in the game.
+pub(crate) const NO_LIVE_LINK: &str =
+    "no live link to the sims: whether the character is in the game is not known";
 
 /// The staff routes.
 pub fn staff_routes() -> Router<AppState> {
@@ -375,7 +381,7 @@ struct RoleView {
 }
 
 /// The 404 of a site without the staff pages.
-fn no_staff() -> Response {
+pub(crate) fn no_staff() -> Response {
     (StatusCode::NOT_FOUND, NO_STAFF).into_response()
 }
 
@@ -559,17 +565,58 @@ async fn economy(
         .economy(params.character, params.before, rows(params.limit))
         .await
     {
-        Ok(rows) => Json(rows).into_response(),
+        Ok(rows) => Json(shown(&state, rows).await).into_response(),
         Err(error) => failed(&error),
     }
 }
 
-/// Whether a player named `name` is in the game; `None` without a live link to the sims.
-fn in_game(state: &AppState, name: &str) -> Option<bool> {
+/// An economy row as the page shows it: with its item's name and icon.
+#[derive(Debug, Serialize)]
+struct EconomyShown {
+    #[serde(flatten)]
+    view: EconomyView,
+    /// The name of the row's item; `None` for a coin row or an item the game does not have.
+    item_name: Option<String>,
+    /// The item's icon, when this host has its file.
+    icon: Option<String>,
+}
+
+/// `views` with the name and icon of each row's item.
+async fn shown(state: &AppState, views: Vec<EconomyView>) -> Vec<EconomyShown> {
+    let layer = state.world.get();
+    let items = catalog_rows(
+        layer.items(),
+        views.iter().filter_map(|view| view.row.item.as_deref()),
+    );
+    let mut shown = Vec::with_capacity(views.len());
+    for view in views {
+        let item = view
+            .row
+            .item
+            .as_ref()
+            .and_then(|id| items.get(&id.to_ascii_lowercase()));
+        let item_name = item.map(|item| item.name.clone());
+        let icon = icon_on_disk(
+            state.item_icons.as_deref().map(std::path::PathBuf::as_path),
+            item.and_then(|item| item.icon.clone()),
+        )
+        .await;
+        shown.push(EconomyShown {
+            view,
+            item_name,
+            icon,
+        });
+    }
+    shown
+}
+
+/// The entity of the player named `name` in the game, `Some(None)` when it is not in the game;
+/// `None` without a live link to the sims.
+pub(crate) fn in_game(state: &AppState, name: &str) -> Option<Option<u64>> {
     state
         .live
         .as_ref()
-        .map(|live| lock(live.state()).has_player_named(name))
+        .map(|live| lock(live.state()).player_named(name))
 }
 
 async fn characters(
@@ -595,7 +642,7 @@ async fn characters(
                 .into_iter()
                 .map(|saved| CharacterView {
                     character: saved.character_id,
-                    online: in_game(&state, &saved.name),
+                    online: in_game(&state, &saved.name).map(|entity| entity.is_some()),
                     name: saved.name,
                     place: saved.position.map(|position| PlaceView {
                         level: position.level,
@@ -660,12 +707,7 @@ async fn move_saved(
 ) -> (StatusCode, String) {
     let saved = match staff.saved_character(request.character).await {
         Ok(Some(saved)) => saved,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                "the world has no such character".to_owned(),
-            );
-        }
+        Ok(None) => return (StatusCode::NOT_FOUND, NO_SUCH_CHARACTER.to_owned()),
         Err(error) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -674,20 +716,14 @@ async fn move_saved(
         }
     };
     match in_game(state, &saved.name) {
-        Some(false) => {}
-        Some(true) => {
+        Some(None) => {}
+        Some(Some(_)) => {
             return (
                 StatusCode::CONFLICT,
                 "the character is in the game: move it with the GM teleport".to_owned(),
             );
         }
-        None => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                "no live link to the sims: whether the character is in the game is not known"
-                    .to_owned(),
-            );
-        }
+        None => return (StatusCode::BAD_GATEWAY, NO_LIVE_LINK.to_owned()),
     }
     let Some(stored) = saved.position else {
         return (
@@ -1677,6 +1713,42 @@ mod tests {
         assert!(json_of(&none).as_array().expect("rows").is_empty());
         let (status, _) = send(&staffed, get("/api/staff/world-audit/1")).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_economy_row_shows_the_name_of_its_item() {
+        let staffed = staffed();
+        let item = nw_content::item_catalog::CatalogItem {
+            id: ORE.to_ascii_lowercase(),
+            name: "Iron Ore".to_owned(),
+            named: true,
+            category: "Resources".to_owned(),
+            family: None,
+            group: None,
+            item_type: None,
+            tier: None,
+            gear_score: None,
+            max_gear_score: None,
+            rarity: 0,
+            max_stack: None,
+            icon: Some("oret1".to_owned()),
+            perks: Vec::new(),
+            stats: Vec::new(),
+            housing: false,
+        };
+        staffed.fixture.state.world.set(
+            crate::world::tests::test_layer(1)
+                .with_items(nw_content::item_catalog::ItemCatalog::of_items(vec![item])),
+        );
+        let (_, rows) = send(
+            &staffed,
+            get(&format!("{ECONOMY_ROUTE}?character={CHARACTER}")),
+        )
+        .await;
+        let row = &json_of(&rows)[0];
+        assert_eq!(row["item_name"], "Iron Ore");
+        assert_eq!(row["icon"], Value::Null, "this host has no icon folder");
+        assert!(row["row"]["id"].is_i64(), "the row is kept");
     }
 
     #[tokio::test]

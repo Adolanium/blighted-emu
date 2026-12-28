@@ -22,13 +22,14 @@
       <div class="gm-column">
         <section class="game-panel" aria-label="Player">
           <h2>Player <span class="status" id="player-count"></span></h2>
-          <p class="hint">The player who gets the items. Only a player in the game now can get them: the server puts them in the bag.</p>
-          <form class="gm gear-form">
-            <select id="player" aria-label="player"></select>
+          <p class="hint" id="player-hint"></p>
+          <form class="gm gear-form" id="player-form">
+            <input type="search" id="player-search" aria-label="player name" placeholder="player name" class="wide">
             <label class="bots-toggle"><input type="checkbox" id="show-bots"> Show bots</label>
           </form>
+          <ul class="list player-choices" id="players"></ul>
         </section>
-        <section class="game-panel" aria-label="Filters">
+        <section class="game-panel" aria-label="Filters" id="filter-panel">
           <h2>Find items <span class="status" id="item-total"></span></h2>
           <p class="hint">Every item of the game data. Type a part of a name or an id, or pick a group.</p>
           <form class="gm gear-form" id="filters">
@@ -45,6 +46,22 @@
             <button type="button" id="clear">Clear</button>
           </form>
         </section>
+      </div>
+      <div class="gm-column gm-main">
+        <div class="place-chips" role="group" aria-label="View">
+          <button type="button" class="chip" id="view-give" aria-pressed="true">Give items</button>
+          <button type="button" class="chip" id="view-held" aria-pressed="false">Their items</button>
+        </div>
+        <p class="status game-note" id="status" role="status"></p>
+        <section class="game-panel gear-list" aria-label="Their items" id="held-panel" hidden>
+          <h2><span id="held-title">Their items</span> <span class="status" id="held-count"></span></h2>
+          <p class="hint" id="held-note"></p>
+          <form class="gm gear-form" id="held-form">
+            <input type="search" id="held-text" aria-label="find in their items" placeholder="find in their items">
+            <button type="button" id="held-reload">Reload</button>
+          </form>
+          <div class="held-scroll" id="held"></div>
+        </section>
         <section class="game-panel picked" aria-label="Picked item" id="picked" hidden>
           <h2 id="picked-name"></h2>
           <p class="hint" id="picked-facts"></p>
@@ -52,13 +69,11 @@
           <form class="gm gear-form" id="give">
             <input type="text" id="quantity" inputmode="numeric" aria-label="quantity" placeholder="quantity" value="1">
             <button type="submit">Give</button>
-            <button type="button" id="take" title="Takes every stack of this item from the player, worn ones too">Take all</button>
+            <button type="button" class="danger" id="take" title="Takes every stack of this item from the player, worn ones too">Take all</button>
           </form>
+          <p class="hint" id="give-note"></p>
         </section>
-        <p class="status game-note" id="status" role="status"></p>
-      </div>
-      <div class="gm-column gm-main">
-        <section class="game-panel gear-list" aria-label="Items">
+        <section class="game-panel gear-list" aria-label="Items" id="catalog-panel">
           <h2>Items <span class="status" id="page-label"></span></h2>
           <ul class="list gear-items" id="items"></ul>
           <div class="gear-pager">

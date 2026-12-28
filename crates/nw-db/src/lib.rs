@@ -137,7 +137,7 @@ pub use issues::{
 pub use items::{
     AccountSkins, SavedInventory, SavedItem, SavedItemRolls, SavedLoadout, SavedPlace,
     SavedStoredItem, character_inventory, character_items, collect_account_skins,
-    save_character_items,
+    save_character_items, take_saved_stack,
 };
 pub use layer::{SavedLayer, character_layer, save_character_layer};
 pub use log_out_state::{

@@ -357,6 +357,68 @@ pub async fn character_inventory(
     })
 }
 
+/// Takes `quantity` of the saved stack of item `item_id` (any case) at `place` of a character
+/// that no sim holds, all or nothing; a stack used up is gone. The item list counts as saved at
+/// `taken_at_ms` (Unix ms), so a late save of a `sim` with an older list does not put the items
+/// back. False, with nothing changed, when that place holds another item or fewer of it, or
+/// when `quantity` is 0.
+///
+/// # Errors
+///
+/// Returns [`DbError::OutOfRange`] for a count the columns cannot hold and
+/// [`DbError::Database`] when a query fails; then nothing changed.
+pub async fn take_saved_stack(
+    world: &PgPool,
+    character_id: Uuid,
+    place: SavedPlace,
+    item_id: &str,
+    quantity: u32,
+    taken_at_ms: u64,
+) -> Result<bool, DbError> {
+    let (place, slot) = place.columns();
+    let mut transaction = world.begin().await?;
+    let held: Option<(i64,)> = sqlx::query_as(
+        "SELECT quantity::bigint FROM character_item WHERE character_id = $1 AND place = $2 \
+         AND slot = $3 AND lower(item_id) = lower($4) FOR UPDATE",
+    )
+    .bind(character_id)
+    .bind(place)
+    .bind(slot)
+    .bind(item_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let left = held.and_then(|(held,)| u64::try_from(held).ok()?.checked_sub(quantity.into()));
+    let Some(left) = left.filter(|_| quantity > 0) else {
+        return Ok(false);
+    };
+    let change = if left == 0 {
+        sqlx::query(
+            "DELETE FROM character_item WHERE character_id = $1 AND place = $2 AND slot = $3",
+        )
+    } else {
+        sqlx::query(
+            "UPDATE character_item SET quantity = $4 \
+             WHERE character_id = $1 AND place = $2 AND slot = $3",
+        )
+    };
+    let change = change.bind(character_id).bind(place).bind(slot);
+    let change = if left == 0 {
+        change
+    } else {
+        change.bind(i64::try_from(left).map_err(|_| DbError::OutOfRange { field: "quantity" })?)
+    };
+    change.execute(&mut *transaction).await?;
+    sqlx::query(
+        "UPDATE player_character SET items_saved_at = to_timestamp($2) WHERE character_id = $1",
+    )
+    .bind(character_id)
+    .bind(taken_at_ms as f64 / MILLIS_PER_SECOND)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(true)
+}
+
 /// Saves `items` as the whole item list of a character and `inventory` as its storage chests
 /// and loadouts, taken at `taken_at_ms` (Unix ms), when no list taken at the same time or later
 /// is stored.
@@ -668,6 +730,42 @@ mod tests {
         assert_eq!(after, Some(kit()));
         assert_eq!(stored, inventory);
         assert!(matches!(missing, Err(DbError::NoSuchCharacter)));
+    }
+
+    #[tokio::test]
+    async fn a_saved_stack_loses_only_what_it_holds() {
+        const SOME: u32 = 2;
+        let (too_many, wrong_place, some, rest, after) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let character = new_character(pool).await;
+            save_character_items(pool, character, &kit(), &inventory(), TAKEN_AT_MS)
+                .await
+                .expect("save");
+            let take = async |place, quantity| {
+                take_saved_stack(
+                    pool,
+                    character,
+                    place,
+                    &POTION.to_ascii_lowercase(),
+                    quantity,
+                    TAKEN_AT_MS + LATER_MS,
+                )
+                .await
+                .expect("take")
+            };
+            let too_many = take(SavedPlace::Bag(0), POTIONS + 1).await;
+            let wrong_place = take(SavedPlace::Bag(1), SOME).await;
+            let some = take(SavedPlace::Bag(0), SOME).await;
+            let rest = take(SavedPlace::Bag(0), POTIONS - SOME).await;
+            let after = character_items(pool, character).await.expect("load");
+            (too_many, wrong_place, some, rest, after)
+        })
+        .await;
+        assert!(!too_many);
+        assert!(!wrong_place);
+        assert!(some);
+        assert!(rest);
+        assert_eq!(after, Some(kit()[..1].to_vec()));
     }
 
     #[tokio::test]

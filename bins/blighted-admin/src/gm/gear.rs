@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The gear routes of the GM pages: every item a game master can give
 //! ([`nw_content::item_catalog::ItemCatalog`]), found by name or id and filtered by category,
-//! family, tier, rarity and gear score, a page at a time; the groups for the filters; and the
-//! item icons that `content-tool item-icons` writes. A give goes through
-//! [`crate::gm::api::GIVE_ITEM_ROUTE`]. Each route needs the game master rank (a read is not
+//! family, tier, rarity and gear score, a page at a time; the groups for the filters; the item
+//! icons that `content-tool item-icons` writes; and what one player wears and carries. A give
+//! goes through [`crate::gm::api::GIVE_ITEM_ROUTE`], a remove through
+//! [`crate::gm::api::TAKE_ITEM_ROUTE`]. Each route needs the game master rank (a read is not
 //! audited).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use axum::extract::{Path as UrlPath, Query, State};
@@ -14,12 +15,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
+use nw_bus::{AdminAction, AdminCommand, AdminReply, CarriedItem, ItemPlace, ItemState};
 use nw_content::item_catalog::{CatalogItem, ItemCatalog, is_icon_stem};
+use nw_db::{SavedItem, SavedPlace};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::access::session::Actor;
-use crate::gm::api::GM_RANK;
+use crate::gm::api::{GM_RANK, answer};
+use crate::live::lock;
 use crate::server::{AppState, png_response};
+use crate::staff::Staff;
+use crate::staff::api::{NO_LIVE_LINK, NO_SUCH_CHARACTER, in_game, no_staff};
 
 /// `GET`: one page of the items that match the query ([`ItemQuery`]).
 pub const ITEMS_ROUTE: &str = "/api/gm/items";
@@ -27,6 +34,8 @@ pub const ITEMS_ROUTE: &str = "/api/gm/items";
 pub const ITEM_GROUPS_ROUTE: &str = "/api/gm/item-groups";
 /// `GET`: the PNG icon of one icon name (`/api/gm/item-icons/<icon>`).
 pub const ITEM_ICON_ROUTE: &str = "/api/gm/item-icons/{icon}";
+/// `GET`: what one player wears and carries ([`Holder`]).
+pub const PLAYER_ITEMS_ROUTE: &str = "/api/gm/player-items";
 /// Items a page has when the query names no size.
 pub const DEFAULT_PER_PAGE: usize = 60;
 /// Most items one page has.
@@ -39,6 +48,7 @@ pub fn gear_routes() -> Router<AppState> {
         .route(ITEMS_ROUTE, get(items))
         .route(ITEM_GROUPS_ROUTE, get(item_groups))
         .route(ITEM_ICON_ROUTE, get(item_icon))
+        .route(PLAYER_ITEMS_ROUTE, get(player_items))
 }
 
 /// What a page of items asks for; an empty or missing value does not filter.
@@ -84,7 +94,8 @@ pub struct ItemPage {
     pub per_page: usize,
     /// Pages in all (at least 1).
     pub pages: usize,
-    /// The items of this page, in the sim's index order.
+    /// The items of this page: those with a name in the game first, each part in the sim's
+    /// index order.
     pub items: Vec<CatalogItem>,
 }
 
@@ -96,18 +107,19 @@ impl ItemPage {
     /// with no icon folder.
     pub async fn with_icons_on_disk(mut self, icons: Option<&Path>) -> Self {
         for item in &mut self.items {
-            let on_disk = match (item.icon.as_deref(), icons) {
-                (Some(icon), Some(dir)) => tokio::fs::try_exists(icon_file(dir, icon))
-                    .await
-                    .unwrap_or_default(),
-                _ => false,
-            };
-            if !on_disk {
-                item.icon = None;
-            }
+            item.icon = icon_on_disk(icons, item.icon.take()).await;
         }
         self
     }
+}
+
+/// `icon` when its file is in icon folder `icons`, else none.
+pub(crate) async fn icon_on_disk(icons: Option<&Path>, icon: Option<String>) -> Option<String> {
+    let (dir, icon) = (icons?, icon?);
+    tokio::fs::try_exists(icon_file(dir, &icon))
+        .await
+        .unwrap_or_default()
+        .then_some(icon)
 }
 
 /// The file of icon `icon` in icon folder `dir`.
@@ -151,11 +163,13 @@ impl ItemQuery {
             .per_page
             .unwrap_or(DEFAULT_PER_PAGE)
             .clamp(1, MAX_PER_PAGE);
-        let matching: Vec<&CatalogItem> = catalog
+        let mut matching: Vec<&CatalogItem> = catalog
             .items()
             .iter()
             .filter(|item| self.matches(item))
             .collect();
+        // unnamed ones are mostly mob weapons with no icon, they filled page 1
+        matching.sort_by_key(|item| !item.named);
         let total = matching.len();
         let pages = total.div_ceil(per_page).max(1);
         let page = self.page.unwrap_or_default().min(pages - 1);
@@ -240,6 +254,240 @@ impl ItemGroups {
     }
 }
 
+/// The catalog rows of the item ids `ids` (any case), by lowercase id.
+pub(crate) fn catalog_rows<'a, 'b>(
+    catalog: &'a ItemCatalog,
+    ids: impl IntoIterator<Item = &'b str>,
+) -> HashMap<String, &'a CatalogItem> {
+    let wanted: HashSet<String> = ids.into_iter().map(str::to_ascii_lowercase).collect();
+    catalog
+        .items()
+        .iter()
+        .filter_map(|item| {
+            let id = item.id.to_ascii_lowercase();
+            wanted.contains(&id).then_some((id, item))
+        })
+        .collect()
+}
+
+/// Which player's items a request means: a player in the game by its entity number, or a
+/// character by its id, in the game or not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holder {
+    /// The player's entity number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<u64>,
+    /// The character.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<Uuid>,
+}
+
+/// Where a holder's items are.
+pub(crate) enum ItemsAt<'a> {
+    /// In the game, on the sim of this entity.
+    Game(u64),
+    /// Saved: the character is not in the game.
+    Saved(&'a Staff, Uuid),
+}
+
+impl Holder {
+    /// The holder in the audit log.
+    pub(crate) fn target(&self) -> String {
+        match (self.entity, self.character) {
+            (Some(entity), _) => format!("player {entity}"),
+            (None, Some(character)) => format!("character {character}"),
+            (None, None) => "no player".to_owned(),
+        }
+    }
+
+    /// Where the holder's items are now.
+    pub(crate) async fn locate<'a>(&self, state: &'a AppState) -> Result<ItemsAt<'a>, Response> {
+        if let Some(entity) = self.entity {
+            return Ok(ItemsAt::Game(entity));
+        }
+        let Some(character) = self.character else {
+            return Err((StatusCode::BAD_REQUEST, "no player named").into_response());
+        };
+        let Some(staff) = &state.staff else {
+            return Err(no_staff());
+        };
+        let saved = match staff.saved_character(character).await {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return Err((StatusCode::NOT_FOUND, NO_SUCH_CHARACTER).into_response()),
+            Err(error) => return Err(database_failed(&error)),
+        };
+        match in_game(state, &saved.name) {
+            Some(Some(entity)) => Ok(ItemsAt::Game(entity)),
+            Some(None) => Ok(ItemsAt::Saved(staff, character)),
+            None => Err((StatusCode::BAD_GATEWAY, NO_LIVE_LINK).into_response()),
+        }
+    }
+}
+
+fn database_failed(error: &nw_db::DbError) -> Response {
+    tracing::warn!(%error, "saved items");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("failed: {error}"),
+    )
+        .into_response()
+}
+
+/// The place of a saved item as the sims name it.
+const fn item_place(place: SavedPlace) -> ItemPlace {
+    match place {
+        SavedPlace::Worn(slot) => ItemPlace::Worn(slot),
+        SavedPlace::Bag(slot) => ItemPlace::Bag(slot),
+    }
+}
+
+/// A place the sims name, as a saved item's.
+pub(crate) const fn saved_place(place: ItemPlace) -> SavedPlace {
+    match place {
+        ItemPlace::Worn(slot) => SavedPlace::Worn(slot),
+        ItemPlace::Bag(slot) => SavedPlace::Bag(slot),
+    }
+}
+
+/// A saved item as a player in the game carries it, with what the pages show of it.
+fn carried(saved: SavedItem) -> CarriedItem {
+    CarriedItem {
+        place: item_place(saved.place),
+        state: ItemState {
+            locked: saved.locked,
+            gear_score: saved.rolls.gear_score,
+            ..ItemState::default()
+        },
+        item_id: saved.item_id,
+        quantity: saved.quantity,
+    }
+}
+
+/// One stack a player wears or carries, with what the pages show of its item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldItem {
+    /// Where it is.
+    pub place: ItemPlace,
+    /// The item id.
+    pub item: String,
+    /// Stack size.
+    pub quantity: u32,
+    /// The item's name; its id when the game has no such item.
+    pub name: String,
+    /// The icon, when this host has its file.
+    pub icon: Option<String>,
+    /// The category ([`CatalogItem::category`]); empty when the game has no such item.
+    pub category: String,
+    /// The tier.
+    pub tier: Option<u32>,
+    /// The stack's own gear score, else the item's.
+    pub gear_score: Option<u32>,
+    /// Whether its owner locked it.
+    pub locked: bool,
+}
+
+/// What a player wears and carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldItems {
+    /// Whether the player is in the game; if not, these are the saved items.
+    pub online: bool,
+    /// The stacks, worn and in the bag; `None` when none were saved for this character.
+    pub items: Option<Vec<HeldItem>>,
+}
+
+/// `stacks` with what the pages show of their items.
+async fn held(state: &AppState, stacks: Vec<CarriedItem>) -> Vec<HeldItem> {
+    let layer = state.world.get();
+    let rows = catalog_rows(
+        layer.items(),
+        stacks.iter().map(|stack| stack.item_id.as_str()),
+    );
+    let mut items = Vec::with_capacity(stacks.len());
+    for stack in &stacks {
+        let row = rows.get(&stack.item_id.to_ascii_lowercase()).copied();
+        items.push(HeldItem {
+            place: stack.place,
+            item: stack.item_id.clone(),
+            quantity: stack.quantity,
+            name: row.map_or_else(|| stack.item_id.clone(), |row| row.name.clone()),
+            icon: icon_on_disk(
+                state.item_icons.as_deref().map(PathBuf::as_path),
+                row.and_then(|row| row.icon.clone()),
+            )
+            .await,
+            category: row.map(|row| row.category.clone()).unwrap_or_default(),
+            tier: row.and_then(|row| row.tier),
+            gear_score: stack
+                .state
+                .gear_score
+                .or_else(|| row.and_then(|row| row.gear_score)),
+            locked: stack.state.locked,
+        });
+    }
+    items
+}
+
+/// The items the sim of player `entity` shows, or why not.
+async fn items_in_game(
+    state: &AppState,
+    actor: &Actor,
+    entity: u64,
+) -> Result<Vec<CarriedItem>, Response> {
+    let (Some(commands), Some(live)) = (&state.commands, &state.live) else {
+        return Err((StatusCode::BAD_GATEWAY, "no live link to the sims").into_response());
+    };
+    let Some(sim) = lock(live.state()).sim_of_player(entity) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "the player is not in the game any more",
+        )
+            .into_response());
+    };
+    let command = AdminCommand {
+        request: Uuid::new_v4(),
+        actor: actor.account,
+        action: AdminAction::ListItems { entity },
+    };
+    match commands.send(&sim, &command).await {
+        Ok(AdminReply::Items { items }) => Ok(items),
+        other => Err(answer(other).into_response()),
+    }
+}
+
+async fn player_items(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Query(holder): Query<Holder>,
+) -> Response {
+    if let Some(refused) = refused(&actor) {
+        return refused;
+    }
+    let found = match holder.locate(&state).await {
+        Ok(ItemsAt::Game(entity)) => items_in_game(&state, &actor, entity)
+            .await
+            .map(|items| (true, Some(items))),
+        Ok(ItemsAt::Saved(staff, character)) => staff
+            .saved_items(character)
+            .await
+            .map(|saved| {
+                let items = saved.map(|saved| saved.into_iter().map(carried).collect());
+                (false, items)
+            })
+            .map_err(|error| database_failed(&error)),
+        Err(response) => Err(response),
+    };
+    match found {
+        Ok((online, stacks)) => {
+            let items = match stacks {
+                Some(stacks) => Some(held(&state, stacks).await),
+                None => None,
+            };
+            Json(HeldItems { online, items }).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
 /// 403 when `actor` is below the game master rank (a read is not audited).
 fn refused(actor: &Actor) -> Option<Response> {
     (actor.rank < GM_RANK).then(|| {
@@ -299,14 +547,22 @@ async fn item_icon(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, header};
+    use nw_bus::{STACK_CHANGED, StackTake};
+    use nw_db::{SavedCharacter, SavedItemRolls};
+    use nw_login::test_support::test_contact_keys;
     use tower::ServiceExt;
 
     use super::*;
-    use crate::gm::api::tests::{LISTEN, fixture};
+    use crate::gm::api::TAKE_ITEM_ROUTE;
+    use crate::gm::api::tests::{Fixture, LISTEN, answer_next, fixture, post, results, sent};
     use crate::guard::{ADMIN_HEADER, ADMIN_HEADER_VALUE};
     use crate::server::router;
+    use crate::staff::StaffStore;
+    use crate::staff::memory::{MemoryStaff, lock as lock_staff};
 
     const SWORD: &str = "1hSwordT2";
     const POTION: &str = "HealthPotionT1";
@@ -525,6 +781,205 @@ mod tests {
             send(without, "/api/gm/item-icons/1hSwordT2").await.0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[test]
+    fn items_with_a_name_in_the_game_come_first() {
+        const UNNAMED: &str = "Npc_Weapon_Club";
+        let catalog = ItemCatalog::of_items(vec![
+            CatalogItem {
+                named: false,
+                ..item(UNNAMED, UNNAMED, "Weapons")
+            },
+            item(SWORD, "Iron Sword", "Weapons"),
+            item(POTION, "Minor Health Potion", "Consumables"),
+        ]);
+        let page = ItemQuery::default().page(&catalog);
+        assert_eq!(ids(&page), [SWORD, POTION, UNNAMED]);
+    }
+
+    const CHARACTER: Uuid = Uuid::from_u128(0x300);
+    const ENTITY: u64 = 41;
+    /// The name the fixture's sim shows for [`ENTITY`].
+    const IN_GAME_NAME: &str = "Bot41";
+    const OFFLINE_NAME: &str = "Ada";
+    const UNKNOWN_ITEM: &str = "NoSuchItemT1";
+    const SWORD_SLOT: u32 = 24;
+    const POTIONS: u32 = 5;
+    const TAKEN: u32 = 2;
+    const OWN_GEAR_SCORE: u32 = 590;
+
+    fn saved(item_id: &str, quantity: u32, place: SavedPlace) -> SavedItem {
+        SavedItem {
+            item_id: item_id.to_owned(),
+            quantity,
+            place,
+            instance: None,
+            locked: false,
+            rolls: SavedItemRolls::default(),
+        }
+    }
+
+    /// The fixture site with the test catalog, the sword's icon file and the staff store of one
+    /// character named `name` with a worn sword, potions and an item the game does not have.
+    fn with_character(name: &str, icons: &Path) -> (Fixture, Arc<Mutex<MemoryStaff>>) {
+        std::fs::write(icons.join(format!("{SWORD_ICON}.png")), PNG_BYTES).expect("icon");
+        let mut sword = saved(SWORD, 1, SavedPlace::Worn(SWORD_SLOT));
+        sword.rolls.gear_score = Some(OWN_GEAR_SCORE);
+        let mut memory = MemoryStaff::default();
+        memory.places.push(SavedCharacter {
+            character_id: CHARACTER,
+            account_id: Uuid::nil(),
+            name: name.to_owned(),
+            position: None,
+        });
+        memory.stacks.insert(
+            CHARACTER,
+            vec![
+                sword,
+                saved(POTION, POTIONS, SavedPlace::Bag(0)),
+                saved(UNKNOWN_ITEM, 1, SavedPlace::Bag(1)),
+            ],
+        );
+        let staff = Arc::new(Mutex::new(memory));
+        let mut fixture = fixture();
+        fixture.state = fixture
+            .state
+            .with_item_icons(icons.to_path_buf())
+            .with_staff(Staff::new(
+                Uuid::nil(),
+                StaffStore::Memory(staff.clone()),
+                test_contact_keys(),
+            ));
+        fixture
+            .state
+            .world
+            .set(crate::world::tests::test_layer(1).with_items(catalog()));
+        (fixture, staff)
+    }
+
+    fn take_body(who: serde_json::Value, quantity: u32) -> serde_json::Value {
+        let mut body = who;
+        body["item"] = POTION.into();
+        body["stack"] = serde_json::to_value(StackTake {
+            place: ItemPlace::Bag(0),
+            quantity,
+        })
+        .expect("json");
+        body
+    }
+
+    async fn posted(state: AppState, body: &serde_json::Value) -> (StatusCode, String) {
+        let response = router(state)
+            .oneshot(post(TAKE_ITEM_ROUTE, body))
+            .await
+            .expect("response");
+        let status = response.status();
+        let text = to_bytes(response.into_body(), MAX_BODY)
+            .await
+            .expect("body");
+        (status, String::from_utf8(text.to_vec()).expect("text"))
+    }
+
+    async fn held_by(state: AppState, who: &str) -> serde_json::Value {
+        let (status, body) = send(state, &format!("{PLAYER_ITEMS_ROUTE}?{who}")).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body).expect("json")
+    }
+
+    #[tokio::test]
+    async fn the_items_of_a_character_out_of_the_game_are_its_saved_ones() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (fixture, _staff) = with_character(OFFLINE_NAME, dir.path());
+        let held = held_by(fixture.state.clone(), &format!("character={CHARACTER}")).await;
+        assert_eq!(held["online"], false);
+        let sword = &held["items"][0];
+        assert_eq!(sword["name"], "Iron Sword");
+        assert_eq!(sword["icon"], SWORD_ICON);
+        assert_eq!(sword["tier"], 2);
+        assert_eq!(sword["gear_score"], OWN_GEAR_SCORE);
+        assert_eq!(sword["place"]["Worn"], SWORD_SLOT);
+        assert_eq!(held["items"][1]["quantity"], POTIONS);
+        assert_eq!(held["items"][1]["icon"], serde_json::Value::Null);
+        assert_eq!(held["items"][2]["name"], UNKNOWN_ITEM, "its id is its name");
+        assert!(sent(&fixture).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stack_is_removed_from_a_character_out_of_the_game() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (fixture, staff) = with_character(OFFLINE_NAME, dir.path());
+        let who = serde_json::json!({ "character": CHARACTER });
+        let state = fixture.state.clone();
+        assert_eq!(
+            posted(state.clone(), &take_body(who.clone(), TAKEN)).await,
+            (StatusCode::OK, "done".to_owned())
+        );
+        assert_eq!(
+            lock_staff(&staff).stacks[&CHARACTER][1].quantity,
+            POTIONS - TAKEN
+        );
+        assert_eq!(
+            posted(state.clone(), &take_body(who.clone(), POTIONS)).await,
+            (StatusCode::CONFLICT, STACK_CHANGED.to_owned())
+        );
+        let mut every_stack = who;
+        every_stack["item"] = POTION.into();
+        assert_eq!(
+            posted(state, &every_stack).await.0,
+            StatusCode::CONFLICT,
+            "only one stack at a time leaves a saved character"
+        );
+        assert!(sent(&fixture).is_empty());
+        assert_eq!(results(&fixture)[..2], ["done", STACK_CHANGED]);
+    }
+
+    #[tokio::test]
+    async fn a_character_in_the_game_is_asked_for_on_its_sim() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (fixture, staff) = with_character(IN_GAME_NAME, dir.path());
+        answer_next(
+            &fixture,
+            Some(AdminReply::Items {
+                items: vec![carried(saved(SWORD, 1, SavedPlace::Worn(SWORD_SLOT)))],
+            }),
+        );
+        answer_next(&fixture, Some(AdminReply::Done));
+        let held = held_by(fixture.state.clone(), &format!("character={CHARACTER}")).await;
+        assert_eq!(held["online"], true);
+        assert_eq!(held["items"][0]["gear_score"], 200, "the item's own");
+        let who = serde_json::json!({ "character": CHARACTER });
+        let (status, _) = posted(fixture.state.clone(), &take_body(who, TAKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            sent(&fixture),
+            [
+                AdminAction::ListItems { entity: ENTITY },
+                AdminAction::TakeItem {
+                    entity: ENTITY,
+                    item: POTION.to_owned(),
+                    stack: Some(StackTake {
+                        place: ItemPlace::Bag(0),
+                        quantity: TAKEN,
+                    }),
+                },
+            ]
+        );
+        assert_eq!(
+            lock_staff(&staff).stacks[&CHARACTER][1].quantity,
+            POTIONS,
+            "the sim holds the items"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_character_needs_the_staff_configuration() {
+        let (status, _) = send(
+            state_with_items(None),
+            &format!("{PLAYER_ITEMS_ROUTE}?character={CHARACTER}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[test]

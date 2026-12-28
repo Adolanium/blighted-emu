@@ -116,20 +116,32 @@ The world map with every sim, player, bot and mob, live.
 
 ### Gear
 
-Every item of the game, given to a player in the game. It needs the game master rank.
+What a player wears and carries, and every item of the game to give. It needs the game master
+rank.
 
-- The list holds every item the game servers can give: weapons, armour, jewellery, tools,
-  potions and food, recipes and schematics, resources and ingredients, ammunition, dyes, quest
-  and event items, and the housing items (furniture). Each shows its English name, its id, its
-  group, tier, gear score, rarity and stack size, and its icon when `just item-icons` wrote it.
+- Player: type a part of a name and pick the player. Players in the game come first. With
+  `[staff]` in the configuration the list also has the characters that are not in the game;
+  without it, only the players in the game. Show bots adds the bots.
+- Their items: what the player wears and what is in the bags, each with its icon, name, slot,
+  tier, gear score and count. Find in their items filters the list. Press Remove on an item (for
+  a stack, type the number first) and confirm. The remove takes from that one stack only, and
+  the list is read again. It works for a player in the game, and with `[staff]` for a character
+  that is not in the game (it changes the saved items). The remove is a GM command and writes
+  an audit row.
+- Give items: the list holds every item the game servers can give: weapons, armour, jewellery,
+  tools, potions and food, recipes and schematics, resources and ingredients, ammunition, dyes,
+  quest and event items, and the housing items (furniture). Each shows its English name, its id,
+  its group, tier, gear score, rarity and stack size, and its icon when `just item-icons` wrote
+  it. Items with a name in the game come first. The game data has no icon for some items (for
+  example the weapons of mobs).
 - Find items: type a part of a name or an id, or pick a category and a family (the trading
   groups of the game data; an item with none is in the group of its item type), a tier, a
   rarity, or a gear score range. 60 items show on a page (Previous and Next).
-- Player: pick a player in the game. Only players in the game can get items (the server puts
-  them in the bag). Show bots adds the bots.
-- Click an item, type the quantity and press Give. The line under the form shows the answer of
-  the server (for example a full bag). The give is a GM command and writes an audit row. The
-  item gets its gear score and perks from the game data.
+- Click an item, type the quantity and press Give. The player must be in the game (the server
+  puts the items in the bag). The line above the list shows the answer of the server (for
+  example a full bag). The give is a GM command and writes an audit row. The item gets its gear
+  score and perks from the game data. Take all removes every stack of that item from the player,
+  worn ones too.
 
 ### Staff
 

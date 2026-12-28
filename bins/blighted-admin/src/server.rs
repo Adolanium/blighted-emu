@@ -65,7 +65,7 @@ const STAFF_PAGE: &str = "staff.html";
 const SETTINGS_PAGE: &str = "settings.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
-/// The gear page: every item of the game, given to a player online.
+/// The gear page: what a player wears and carries, and every item of the game to give.
 pub const GEAR_PAGE_ROUTE: &str = "/gear";
 /// The studio page.
 pub const STUDIO_PAGE_ROUTE: &str = "/studio";

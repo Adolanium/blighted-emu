@@ -740,7 +740,11 @@ impl Change {
                 item,
                 quantity,
             },
-            Self::Take { item } => AdminAction::TakeItem { entity, item },
+            Self::Take { item } => AdminAction::TakeItem {
+                entity,
+                item,
+                stack: None,
+            },
             Self::GearUp => AdminAction::GearUp { entity },
             Self::Wear {
                 item,
@@ -1493,6 +1497,10 @@ pub fn answer_lines(reply: AdminReply) -> Vec<String> {
         AdminReply::Events { running } => running.iter().map(event_line).collect(),
         AdminReply::Lines { lines } => lines,
         AdminReply::Place { at, layer } => vec![place_line(at, layer)],
+        AdminReply::Items { items } => items
+            .iter()
+            .map(|item| format!("{} x{}", item.item_id, item.quantity))
+            .collect(),
     }
 }
 

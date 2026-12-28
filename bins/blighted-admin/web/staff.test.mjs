@@ -71,6 +71,7 @@ test('an economy row shows its coins in whole coins and its item change', () => 
   assert.equal(coinsText(-12345), '-123.45');
   assert.equal(coinsText(5), '0.05');
   assert.equal(economyChange({ coins: -1000, item: 'OreT1', quantity: 5 }), '-10.00 coins, +5 OreT1');
+  assert.equal(economyChange({ coins: 0, item: 'OreT1', quantity: -2 }, 'Iron Ore'), '-2 Iron Ore');
   assert.equal(economyChange({ coins: 0, item: null, quantity: 0 }), 'nothing');
 });
 

@@ -1379,6 +1379,54 @@ impl Gear {
         true
     }
 
+    /// Takes `quantity` of `item_id` (any case) out of the stack at `place`, at time `time_ns`;
+    /// whether that place held that item and that many (it changes nothing when not). A worn
+    /// stack used up leaves its slot emptied in its place, and its weapon leaves the hand.
+    pub(super) fn take_at(
+        &mut self,
+        place: ItemPlace,
+        item_id: &str,
+        quantity: u32,
+        time_ns: u64,
+        why: ItemReason,
+    ) -> bool {
+        let slot_id = match place {
+            ItemPlace::Bag(bag_slot) => {
+                let bag_slot = u32::from(bag_slot);
+                return self
+                    .bag_item(bag_slot)
+                    .is_some_and(|(held, _)| held.eq_ignore_ascii_case(item_id))
+                    && self.take_from_slot(bag_slot, quantity, why);
+            }
+            ItemPlace::Worn(slot_id) => slot_id,
+        };
+        let Some(index) = self
+            .worn
+            .iter()
+            .position(|(worn, stack)| *worn == slot_id && stack.is_some())
+        else {
+            return false;
+        };
+        let Some(stack) = self.worn[index].1.as_mut().filter(|stack| {
+            stack.item_id.eq_ignore_ascii_case(item_id)
+                && quantity > 0
+                && stack.item.quantity >= quantity
+        }) else {
+            return false;
+        };
+        stack.item.quantity -= quantity;
+        let held_id = stack.item_id.clone();
+        if stack.item.quantity == 0
+            && let Some(sheathed) = self.empty_worn(index)
+        {
+            self.stamp(sheathed, time_ns);
+        }
+        self.changed = true;
+        self.unsaved = true;
+        self.note_items(why, &held_id, -i64::from(quantity));
+        true
+    }
+
     /// Removes every stack of `item_id`, worn or in the bag, at time `time_ns`; whether there
     /// was one. A worn one leaves its visible slot emptied in its place, and its weapon leaves
     /// the hand.
@@ -1993,6 +2041,24 @@ pub(crate) mod tests {
                 .any(|worn| worn.slot == slot::MOUNT_ATTACHMENT_1 && worn.item.is_some()),
             "retail lists slot 48 with the visible items"
         );
+    }
+
+    // client enum PaperdollSlotTypes, FUN_145d1af70 in both sweeps, build 25810808:
+    // HEART_GEM_SLOT is 45, 41 is the mandolin
+    #[test]
+    fn a_heart_rune_is_read_in_the_slot_the_client_equips_it_into() {
+        const RUNE: &str = "HeartgemRune";
+        const CLIENT_HEART_GEM_SLOT: u32 = 45;
+        let kits = kits_with(&[(RUNE, "HeartGem")]);
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit");
+        assert!(gear.add(kits.item(RUNE).expect("rune"), 1, ItemReason::GmGive));
+        let bag_slot = gear.bag_slot_of(RUNE).expect("in the bag");
+        let instance = gear.bag_item(bag_slot).expect("bag item").1.instance;
+        assert_eq!(
+            gear.equip(bag_slot, CLIENT_HEART_GEM_SLOT, 1, instance, none_disabled),
+            Ok(RUNE.to_owned())
+        );
+        assert_eq!(gear.worn_item(slot::HEART_GEM), Some(RUNE));
     }
 
     #[test]

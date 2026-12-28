@@ -339,13 +339,14 @@ impl LiveState {
             .map(|(sim, _)| sim.clone())
     }
 
-    /// Whether a sim's newest snapshot holds a player named `name` (any letter case: a world's
-    /// character names differ in more than case).
-    pub fn has_player_named(&self, name: &str) -> bool {
+    /// The entity of the player named `name` in a sim's newest snapshot (any letter case: a
+    /// world's character names differ in more than case).
+    pub fn player_named(&self, name: &str) -> Option<u64> {
         self.snapshots
             .values()
             .flat_map(|snapshots| &snapshots.players)
-            .any(|player| player.name.eq_ignore_ascii_case(name))
+            .find(|player| player.name.eq_ignore_ascii_case(name))
+            .map(|player| player.entity)
     }
 
     /// The sim whose newest snapshot holds the awake mob `entity`.
@@ -844,7 +845,7 @@ mod tests {
             Some("inst-3".to_owned()),
             "GM commands find the dead player's instance sim"
         );
-        assert!(state.has_player_named(&format!("Player{DEAD}")));
+        assert!(state.player_named(&format!("Player{DEAD}")).is_some());
     }
 
     fn sim_of_view<'a>(view: &'a LiveView, id: &str) -> &'a SimView {

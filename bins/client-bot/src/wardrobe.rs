@@ -52,8 +52,6 @@ const LOGGING_AXE_SLOT: u32 = 33;
 const SICKLE_SLOT: u32 = 34;
 const SKINNING_KNIFE_SLOT: u32 = 35;
 const PICK_AXE_SLOT: u32 = 36;
-/// The heart rune (`HEART_GEM_SLOT` of the client enum `PaperdollSlotTypes`, `FUN_145d1af70`).
-const HEART_RUNE_SLOT: u32 = 45;
 /// The charge at which the rune is ready, percent (Observed: retail used it at 100).
 const FULL_CHARGE: u8 = 100;
 const FISHING_POLE_SLOT: u32 = 37;
@@ -90,7 +88,7 @@ const fn paperdoll_slot(gear: GearSlot, level: u32) -> Option<u32> {
         GearSlot::Ring if level >= RING_LEVEL => Some(RING_SLOT),
         GearSlot::Earring if level >= EARRING_LEVEL => Some(EARRING_SLOT),
         GearSlot::Ring | GearSlot::Earring => None,
-        GearSlot::HeartRune => Some(HEART_RUNE_SLOT),
+        GearSlot::HeartRune => Some(slot::HEART_GEM),
         GearSlot::LoggingAxe => Some(LOGGING_AXE_SLOT),
         GearSlot::Sickle => Some(SICKLE_SLOT),
         GearSlot::SkinningKnife => Some(SKINNING_KNIFE_SLOT),
@@ -178,7 +176,7 @@ impl Wardrobe {
                 (ability != EMPTY_ABILITY).then(|| self.skill(ability))
             }),
             hurt: is_hurt(world),
-            rune: world.worn(HEART_RUNE_SLOT).is_some() && world.rune_charge() >= FULL_CHARGE,
+            rune: world.worn(slot::HEART_GEM).is_some() && world.rune_charge() >= FULL_CHARGE,
             ranged: mastery.is_some_and(|pool| self.shoots(pool)),
             second_weapon: WEAPON_SLOTS.iter().all(|slot| world.worn(*slot).is_some()),
             gun: mastery

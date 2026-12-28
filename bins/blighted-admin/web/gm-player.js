@@ -70,7 +70,8 @@ const MARKUP = `
     <input type="text" name="item" aria-label="item id" placeholder="item id" class="wide">
     <input type="text" name="quantity" inputmode="numeric" aria-label="quantity" placeholder="1">
     <button type="submit">Give</button>
-    <button type="button" data-action="take">Take</button>
+    <button type="button" class="danger" data-action="take" title="Takes every stack of this item, worn ones too">Take all</button>
+    <a data-link="gear" href="/gear">See and remove their items</a>
   </form>
   <form class="gm" data-form="quest">
     <input type="text" name="objective" aria-label="objective id" placeholder="objective id" class="wide">
@@ -180,6 +181,7 @@ export function mountPlayerControls(box, { entity, players = () => [], layers = 
 
   const list = (name) => box.querySelector(`[data-list="${name}"]`);
   const bringAll = box.querySelector('[data-action="bring-all"]');
+  const gearLink = box.querySelector('[data-link="gear"]');
 
   /** The players online other than the picked one, by name. */
   function others() {
@@ -192,6 +194,7 @@ export function mountPlayerControls(box, { entity, players = () => [], layers = 
   function refresh() {
     showLayers();
     const picked = entity();
+    gearLink.href = picked ? `/gear?player=${picked.entity}` : '/gear';
     const rows = others();
     bringAll.disabled = !picked || bringAllRequests(picked.entity, rows).length === 0;
     if (rows.length === 0) {
@@ -295,10 +298,19 @@ export function mountPlayerControls(box, { entity, players = () => [], layers = 
   }
   const itemFields = () => [field('item', 'item').value, field('item', 'quantity').value];
   onSubmit('item', () => sendBuilt('give-item', (player) => itemRequest(player, ...itemFields())));
-  box.querySelector('[data-action="take"]').addEventListener('click', () => sendBuilt('take-item', (player) => {
-    const { request, error } = itemRequest(player, ...itemFields());
-    return error ? { error } : { request: { entity: request.entity, item: request.item } };
-  }));
+  box.querySelector('[data-action="take"]').addEventListener('click', () => {
+    const player = entity();
+    if (!player) {
+      say('Pick a player first.');
+      return;
+    }
+    const { request, error } = itemRequest(player.entity, ...itemFields());
+    if (error) {
+      say(error);
+    } else if (window.confirm(`Take every ${request.item} from ${player.name}, worn ones too?`)) {
+      send('take-item', { entity: request.entity, item: request.item });
+    }
+  });
   onSubmit('quest', () => sendBuilt('start-quest', (player) => questRequest(player, field('quest', 'objective').value)));
   onSubmit('level', () => sendBuilt('set-level', (player) => levelRequest(player, field('level', 'level').value, tops.maxLevel)));
   box.querySelector('[data-action="give-xp"]').addEventListener('click', () =>

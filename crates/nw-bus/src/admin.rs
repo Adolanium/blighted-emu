@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::id::BusId;
 use crate::layer::LayerId;
-use crate::message::{Point, StaffHolds};
+use crate::message::{CarriedItem, ItemPlace, Point, StaffHolds};
 
 /// Before a number in [`AdminAction::WearItem`]'s item: the number is a client item index.
 pub const ITEM_INDEX_PREFIX: char = '#';
@@ -108,12 +108,20 @@ pub enum AdminAction {
         /// The player.
         entity: u64,
     },
-    /// Takes every stack of an item from the player.
+    /// Takes an item from the player: from one stack, or every stack of it.
     TakeItem {
         /// The player.
         entity: u64,
         /// The item id.
         item: String,
+        /// The one stack to take from; `None`: every stack of the item.
+        #[serde(default)]
+        stack: Option<StackTake>,
+    },
+    /// Lists what the player wears and carries in its bag ([`AdminReply::Items`]).
+    ListItems {
+        /// The player.
+        entity: u64,
     },
     /// Spawns `count` GM mobs of a mob type around a point.
     SpawnMobs {
@@ -308,6 +316,18 @@ pub struct ScriptLog {
     pub lines: Vec<ScriptLogLine>,
 }
 
+/// The answer for a [`StackTake`] that the items do not match any more.
+pub const STACK_CHANGED: &str = "the items changed: load them again";
+
+/// A part of one stack that a player holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackTake {
+    /// Where the stack is.
+    pub place: ItemPlace,
+    /// How many to take, 1 or more.
+    pub quantity: u32,
+}
+
 /// The sim's answer to an [`AdminCommand`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AdminReply {
@@ -330,6 +350,11 @@ pub enum AdminReply {
         /// The events.
         running: Vec<RunningEvent>,
     },
+    /// What the player of an [`AdminAction::ListItems`] wears and carries.
+    Items {
+        /// The stacks.
+        items: Vec<CarriedItem>,
+    },
     /// The answer lines of an [`AdminAction::ChatLine`].
     Lines {
         /// The lines.
@@ -347,7 +372,7 @@ pub enum AdminReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{decode, encode};
+    use crate::message::{ItemState, decode, encode};
 
     #[test]
     fn commands_and_replies_round_trip() {
@@ -417,6 +442,15 @@ mod tests {
             },
             AdminAction::StartMaintenance { countdown_s: 300 },
             AdminAction::CancelMaintenance,
+            AdminAction::ListItems { entity: 7 },
+            AdminAction::TakeItem {
+                entity: 7,
+                item: "OreT1".to_owned(),
+                stack: Some(StackTake {
+                    place: ItemPlace::Worn(24),
+                    quantity: 1,
+                }),
+            },
             AdminAction::MoveBlock {
                 layer: LayerId::FIRST,
                 block: 4,
@@ -448,6 +482,14 @@ mod tests {
             AdminReply::NotMine,
             AdminReply::Failed {
                 reason: "off the level".to_owned(),
+            },
+            AdminReply::Items {
+                items: vec![CarriedItem {
+                    item_id: "OreT1".to_owned(),
+                    quantity: 4,
+                    place: ItemPlace::Bag(2),
+                    state: ItemState::default(),
+                }],
             },
         ] {
             assert_eq!(
