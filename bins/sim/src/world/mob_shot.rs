@@ -41,6 +41,11 @@
 //! flies straight at the slice's speed (Observed: one retail bomb at 20 m/s down, with the
 //! gravity of 10 of the near end).
 //!
+//! **Level.** a shot stops at the first solid or terrain before its target, and lands there.
+//! Observed (169 retail recordings): 49 mob shots ended 2 m and more short of a player on their
+//! line, 6 of the 25 longest on a solid with no entity, as `SQ-Elysian-Wilds-1` 344.49 s, 27.5 m
+//! short. 171 that name the player end 0.36 m from its place (median)
+//!
 //! **Landing.** what a shot leaves ([`nw_ai::data::Landing`]) comes where it lands and hurts by
 //! itself. it stands on when its shooter dies; one that goes with its shot ends with the entity of
 //! that. Observed (retail): 6 of 6 pools stood on after their archer, up to 16 s
@@ -70,16 +75,17 @@ use nw_messages::{
     BundleMember, DelayedEventState, MemberState, PositionInTheWorldReplicatedState, Rotation,
     WorldPosition,
 };
-use nw_sim_core::{Damage, Position};
+use nw_sim_core::{Damage, Ground, Position};
 
 use super::Body;
 use super::Player;
 use super::SimWorld;
+use super::arc_shot::ArcFlight;
 use super::attack::{Life, MobHitStyle};
 use super::crafting::unowned;
 use super::hit_shape::{PLAYER_CAPSULE, SweptShape, turn};
 use super::mob_timeline::yaw_toward;
-use super::projectile::{AimLine, muzzle_of};
+use super::projectile::{AimLine, line_meets_level, muzzle_of};
 use super::shot_entity::{AFTER_END_MS, ProjectileSpawn, velocity};
 use super::slice_signals::Bringer;
 use super::spell_areas::{PERMISSION_RULE, yaw_rotation};
@@ -92,6 +98,11 @@ use crate::mobs::MobAttackIntent;
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The 2 of a throw's rise, `v² = 2 g h`.
 const TWICE: f32 = 2.0;
+/// How far over the feet of a mob its shot leaves, for what the level stops. Observed: the median of
+/// 10,829 retail shots of 168 creatures (1.32 to 2.17 for the middle half). Lower, and a parapet
+/// would stop a shot that goes over it
+const SHOT_HEIGHT_M: f32 = 1.63;
+
 /// A projectile a mob fired, on its way to where it aimed.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct MobShot {
@@ -102,6 +113,8 @@ pub(super) struct MobShot {
     style: MobHitStyle,
     /// Where it lands.
     aim: Position,
+    /// the level stopped it there, before its target
+    stopped: bool,
     /// What it meets on its way.
     way: SweptShape,
     /// When it lands.
@@ -371,15 +384,69 @@ impl ShotWay {
             let on = range_m / length(line).max(f32::EPSILON);
             (from, add(from, scale(line, on)))
         };
-        let pose = |translation| Rigid {
-            translation,
-            ..Rigid::IDENTITY
+        swept(from, to, radius_m)
+    }
+
+    /// what a projectile of `radius_m` meets that the level stops at `at`: the line to there; of a
+    /// lobbed throw the place itself
+    fn meets_until(&self, at: Position, radius_m: f32) -> SweptShape {
+        let from = if self.gravity_mps2.is_some() {
+            at
+        } else {
+            self.muzzle
         };
-        SweptShape {
-            shape: ShapeKind::Sphere { radius_m },
-            from: pose(from),
-            to: pose(to),
+        swept(point(from), point(at), radius_m)
+    }
+
+    /// where `ground` stops the shot of mob `mob` at `from` before it gets within `reach_m` of its
+    /// aim point `aim`, and after how long, s (module doc **Level**)
+    fn stop(
+        &self,
+        ground: &dyn Ground,
+        (mob, from): (u64, Position),
+        aim: Position,
+        reach_m: f32,
+    ) -> Option<(Position, f32)> {
+        let along_m = from.horizontal_distance(aim);
+        if along_m <= reach_m {
+            return None;
         }
+        let muzzle = Position {
+            z: from.z + SHOT_HEIGHT_M,
+            ..from
+        };
+        let stop = if let Some(fall_mps2) = self.gravity_mps2 {
+            let flight = ArcFlight {
+                muzzle,
+                velocity: self.velocity,
+                fall_mps2,
+                flying_ms: whole_ms(self.flight_s),
+            };
+            let hit = flight.hit(facet_entity(mob), ground)?;
+            (hit.at, hit.after_s)
+        } else {
+            let start = point(muzzle);
+            let way = sub(point(muzzle_of(aim)), start);
+            let at = line_meets_level(ground, muzzle, along_m, |gone_m| {
+                let [x, y, z] = add(start, scale(way, gone_m / along_m));
+                Position { x, y, z }
+            })?;
+            (at, self.flight_s * muzzle.horizontal_distance(at) / along_m)
+        };
+        (stop.0.horizontal_distance(aim) > reach_m).then_some(stop)
+    }
+}
+
+/// a sphere of `radius_m` that goes from `from` to `to`
+fn swept(from: Vec3, to: Vec3, radius_m: f32) -> SweptShape {
+    let pose = |translation| Rigid {
+        translation,
+        ..Rigid::IDENTITY
+    };
+    SweptShape {
+        shape: ShapeKind::Sphere { radius_m },
+        from: pose(from),
+        to: pose(to),
     }
 }
 
@@ -476,12 +543,16 @@ impl SimWorld {
             return;
         };
         let way = Self::shot_way(from, aim, flight, stream.as_ref(), flight_s);
-        let flight_ms = whole_ms(way.flight_s);
+        let reach_m = PLAYER_CAPSULE.radius_m + attack.radius_m;
+        let stop = way.stop(self.ground.as_ref(), (intent.mob, from), aim, reach_m);
+        let (lands_at, flight_s) = stop.unwrap_or((aim, way.flight_s));
+        let flight_ms = whole_ms(flight_s);
         tracing::debug!(
             mob = intent.mob,
             attack = clip.attack,
             distance = distance_m,
             flight_ms,
+            stopped = stop.is_some(),
             "mob shot"
         );
         // A hit scan flies no projectile.
@@ -500,8 +571,13 @@ impl SimWorld {
             target: intent.target,
             amount,
             style: style.fired(),
-            aim,
-            way: way.meets(aim, attack.radius_m, attack.range_m),
+            aim: lands_at,
+            stopped: stop.is_some(),
+            way: if stop.is_some() {
+                way.meets_until(lands_at, attack.radius_m)
+            } else {
+                way.meets(aim, attack.radius_m, attack.range_m)
+            },
             land_ms: now_ms.saturating_add(flight_ms),
             entity: spawned,
             impact: entity
@@ -662,10 +738,16 @@ impl SimWorld {
     }
 
     /// Where the target of `shot` stands when its body is on the shot's way; `None` when the
-    /// shot missed it.
+    /// shot missed it, or a solid of the level is between it and the shot's aim point.
     fn shot_meets(&mut self, shot: &MobShot) -> Option<Position> {
         let (body, _) = self.shot_target(shot.target)?;
-        if !shot.way.touches(body, PLAYER_CAPSULE) {
+        let is_behind = |shot: &MobShot| {
+            !shot.stopped
+                && self
+                    .level_stop(muzzle_of(shot.aim), muzzle_of(body))
+                    .is_some()
+        };
+        if !shot.way.touches(body, PLAYER_CAPSULE) || is_behind(shot) {
             tracing::debug!(
                 mob = shot.mob,
                 aside = body.horizontal_distance(shot.aim),
@@ -1174,6 +1256,77 @@ pub(super) mod tests {
         );
         assert!(world.mob_shots_due(NOW + 1_000).is_empty());
         assert_eq!(health_of(&mut world), full);
+    }
+
+    /// a rock across the line at `x`, up to `top_m`
+    struct Rock {
+        x: f32,
+        top_m: f32,
+    }
+
+    impl Ground for Rock {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(50.0)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let share = (self.x - from.x) / (to.x - from.x);
+            let at = Position {
+                x: self.x,
+                y: from.y + (to.y - from.y) * share,
+                z: from.z + (to.z - from.z) * share,
+            };
+            ((0.0..=1.0).contains(&share) && at.z <= self.top_m).then_some((at, None))
+        }
+    }
+
+    /// discord bug: a ranged mob hurts a player behind a rock
+    #[test]
+    fn a_rock_stops_a_mob_shot_before_the_player_behind_it() {
+        const HALF_WAY: f32 = MOB_X + SHOT_M / 2.0;
+        let hurts = |data: AiData, shot: MobAttackIntent, rock: Rock| {
+            let mut world = range_with(data);
+            let x = rock.x;
+            world.ground = Arc::new(rock);
+            let full = health_of(&mut world);
+            world.mob_hits(vec![(shot, None)], NOW);
+            let (aim, stopped) = (world.mob_shots[0].aim, world.mob_shots[0].stopped);
+            assert!(!stopped || (aim.x - x).abs() < 0.05, "{aim:?}");
+            let land_ms = world.mob_shots[0].land_ms;
+            world.mob_shots_due(land_ms);
+            (stopped, health_of(&mut world) < full)
+        };
+        let arrow = || shot_at(Some(TEST_RANGED_ITEM));
+        let rock = |top_m: f32| Rock { x: HALF_WAY, top_m };
+        assert_eq!(
+            hurts(data_with(anchor, None), arrow(), rock(53.0)),
+            (true, false)
+        );
+        // over a parapet of 1 m
+        assert_eq!(
+            hurts(data_with(anchor, None), arrow(), rock(51.0)),
+            (false, true)
+        );
+        // a bomb flies over the parapet, not over the rock
+        let bombs = || data_with(bomb, Some(GRENADIER_ARC));
+        assert_eq!(hurts(bombs(), bomb_throw(), rock(53.0)), (true, false));
+        assert_eq!(hurts(bombs(), bomb_throw(), rock(51.0)), (false, true));
+    }
+
+    #[test]
+    fn a_player_who_got_behind_a_rock_in_time_is_not_hit() {
+        for (rock_x, is_hurt) in [(MOB_X + SHOT_M + 0.4, false), (MOB_X + 40.0, true)] {
+            let mut world = range();
+            let full = health_of(&mut world);
+            world.ground = Arc::new(Rock {
+                x: rock_x,
+                top_m: 53.0,
+            });
+            world.mob_hits(vec![(shot_at(Some(TEST_RANGED_ITEM)), None)], NOW);
+            move_player(&mut world, MOB_X + SHOT_M + 0.9, 10.0);
+            world.mob_shots_due(NOW + 1_000);
+            assert_eq!(health_of(&mut world) < full, is_hurt, "{rock_x}");
+        }
     }
 
     #[test]
