@@ -51,6 +51,7 @@ use crate::player_scripts::{PlayerScripts, ScriptSource};
 
 mod cut_input;
 mod horse;
+mod movement_replay;
 mod side_by_side;
 mod sim_line;
 mod trial_floor;
