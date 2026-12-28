@@ -1707,17 +1707,19 @@ impl SimWorld {
                     }
                 }
             }
-            // The purchase screen gets the plot's house info at once: Observed, retail sent 3692
-            // 5 to 10 ms after accepting each of 4 purchase screens (`house_purchase`,
-            // `buy_house_in_corinth` twice, `Hive house plot`) and before the client's 3700.
-            kind::HOUSING_PURCHASE => {
+            // The purchase screen and the house enter screen get the plot's house info at once.
+            // Observed: retail sent 3692 5 to 10 ms after accepting each of 4 purchase screens
+            // (`house_purchase`, `buy_house_in_corinth` twice, `Hive house plot`) and before the
+            // client's 3700, and 4 to 7 ms after accepting each of 7 house enter screens
+            // (`HousingEnter`), also with no 3717 of the client (`Hive interracting in
+            // settlement` 1781620121737, `CAP-0121` 1793844414052). The enter screen fills its
+            // list and its enter button only when the plot's houses come (Observed: the client's
+            // `Hud.Housing.HousingEnterDataUpdate` is set only by the plot state change
+            // `FUN_143588ca0`; `housingenter.lua` `InitializeEnterHouseData`).
+            kind::HOUSING_PURCHASE | kind::HOUSING_ENTER => {
                 self.note_plot(entity, request.target);
                 self.send_travel(entity, &[accepted]);
                 self.plot_info(entity, number);
-            }
-            kind::HOUSING_ENTER => {
-                self.note_plot(entity, request.target);
-                self.send_travel(entity, &[accepted]);
             }
             kind::HOUSING_QUICK_ENTER => {
                 self.note_plot(entity, request.target);
@@ -3927,6 +3929,31 @@ mod tests {
     #[test]
     fn the_purchase_screen_gets_the_plot_s_house_info_at_once() {
         let (mut world, _) = at_purchase_screen(TIER_2_COST);
+        let answers = travel_answers(&mut world, NOW);
+        let plot_id = id_of_raw(&PLOT);
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [TravelServerMsg::HouseInfo { house_score: 0, plot, .. }]
+                    if plot.id == PLOT && plot.facet == plot_id
+            ),
+            "{answers:?}"
+        );
+    }
+
+    /// Owner live test 2026-12-28 (game VM, 20:21:05Z): the house enter screen of a plot the
+    /// player does not own got only the accept, so it never showed its enter button.
+    #[test]
+    fn the_house_enter_screen_gets_the_plot_s_house_info_at_once() {
+        let mut world = world();
+        let entity = entity(&mut world);
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::HOUSING_ENTER, 0),
+            b"@ui_housing",
+            NOW
+        ));
         let answers = travel_answers(&mut world, NOW);
         let plot_id = id_of_raw(&PLOT);
         assert!(
