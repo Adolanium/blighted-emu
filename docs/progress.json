@@ -4861,7 +4861,7 @@
               "proof": "tests"
             },
             {
-              "check": "An open world encounter shows its live objective (3857 on its root) as retail: one task and one container per objective of its user waves (the tree of 74 retail roots), the task's count from its first kill or spawn, the timed task starts, the instance in the completed list at the end; the mined frozen bodies are no longer sent (tests ran 2026-12-27, not played)",
+              "check": "An open world encounter shows its live objective (3857 on its root) as retail: one task and one container per objective of its user waves (the tree of 74 retail roots), the task's count from its first kill or spawn, the timed task starts on the server clock, the instance in the completed list at the end; the mined frozen bodies are no longer sent (tests ran 2026-12-27, not played). Fixed 2026-12-29 (tests not run yet): a timed task's start went out on the sim's own clock, so the holdout's timer stood at 00:00; the client counts it down from the start plus the task's limit, as retail.",
               "proof": "tests"
             },
             {
@@ -8539,6 +8539,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-28",
+  "updated": "2026-12-29",
   "lastCommit": "eeb5ac8c"
 }
