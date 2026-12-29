@@ -25,8 +25,8 @@ use nw_sim_core::weighted;
 use nw_world::dungeon_scripts::{AreaChoice, LevelScript};
 
 use super::{
-    EncounterRun, EncounterStatus, MS_PER_S, OpenWorldRules, ScriptView, mixed, position,
-    respawn_ms,
+    EncounterRun, EncounterStatus, MS_PER_S, OpenWorldRules, ScriptView, StageStatus, mixed,
+    position, respawn_ms,
 };
 
 /// The parts of a whole location share ([`AreaChoice::location_share`]) in a pick.
@@ -108,11 +108,19 @@ impl AreaGroup {
                 .as_ref()
                 .zip(member.empty_since_ms)
                 .is_some_and(|(choice, since)| over(since, choice.empty_s, now_ms));
-            let ended = runs[index]
+            let run = &runs[index];
+            let ended = run
                 .done_ms
-                .filter(|_| runs[index].status == EncounterStatus::Done)
+                .filter(|_| run.status == EncounterStatus::Done)
                 .is_some_and(|done| over(done, encounter.grace_period_s, now_ms));
-            if left || ended || !owns(index) {
+            // A failed top stage also ends this spawn, without granting success. Resetting it
+            // in place would let the same member restart on the next tick (LootGoblin cleanup).
+            let failed = encounter
+                .top_stages
+                .get(run.top)
+                .and_then(|&stage| run.stages.get(stage))
+                .is_some_and(|stage| stage.status == StageStatus::Failed);
+            if left || ended || failed || !owns(index) {
                 *member = Member {
                     ready_ms: now_ms.saturating_add(respawn_ms(encounter, rules, now_ms)),
                     ..Member::default()
