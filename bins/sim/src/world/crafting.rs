@@ -1282,8 +1282,9 @@ impl SimWorld {
 }
 
 /// The stacks of `gear`, of its bag and with `from_storage` of its storages, that `crafts` of
-/// `recipe` (of `recipes`) take: for each ingredient, the item of `picked` that fits it, else the
-/// first carried one that fits, else the first stored one; `None` when it lacks one.
+/// `recipe` take. Match each pick once, in request order. A food may fit multiple categories
+/// (e.g. corn fits both FoodIngredientT2 and FoodIngredient in Procedural_HealthRecoveryT2).
+/// The recipe determines the amount. Unspecified slots use the bag before storage.
 fn held_stacks(
     (gear, from_storage): (&Gear, bool),
     recipes: &Recipes,
@@ -1302,22 +1303,45 @@ fn held_stacks(
                 .flatten(),
         )
         .collect();
-    recipe
-        .ingredients
+    let by_crc: HashMap<_, _> = carried
         .iter()
-        .map(|ingredient| {
-            let needed = ingredient.quantity.saturating_mul(crafts);
-            let fits = |item: &&String| recipes.fits(ingredient, item);
-            let chosen = carried
+        .map(|item| (lowercase_crc32(item), item))
+        .collect();
+    let mut picks: Vec<_> = picked
+        .iter()
+        .filter_map(|pick| by_crc.get(&pick.item).copied())
+        .collect();
+    let specified = picked.len() == recipe.ingredients.len()
+        && picked
+            .iter()
+            .all(|pick| pick.kind == nw_messages::facet::INGREDIENT_ITEM);
+    let mut taken: Vec<Taken> = Vec::with_capacity(recipe.ingredients.len());
+    for ingredient in &recipe.ingredients {
+        let needed = ingredient.quantity.checked_mul(crafts)?;
+        let enough = |item: &str| {
+            let reserved: u32 = taken
                 .iter()
-                .filter(fits)
-                .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)))
-                .or_else(|| carried.iter().find(fits))?;
-            let category = matches!(ingredient.kind, IngredientKind::Category(_));
-            (gear.held_count(chosen, from_storage) >= needed)
-                .then(|| (chosen.clone(), needed, category))
-        })
-        .collect()
+                .filter(|(id, _, _)| id.eq_ignore_ascii_case(item))
+                .map(|(_, quantity, _)| quantity)
+                .sum();
+            gear.held_count(item, from_storage).saturating_sub(reserved) >= needed
+        };
+        let chosen =
+            if let Some(index) = picks.iter().position(|item| recipes.fits(ingredient, item)) {
+                let item = picks.remove(index);
+                enough(item).then_some(item)?
+            } else if specified {
+                // A missing explicit choice must not silently spend a different ingredient.
+                return None;
+            } else {
+                carried
+                    .iter()
+                    .find(|item| recipes.fits(ingredient, item) && enough(item))?
+            };
+        let category = matches!(ingredient.kind, IngredientKind::Category(_));
+        taken.push((chosen.clone(), needed, category));
+    }
+    Some(taken)
 }
 
 /// Queues the crafting state of `player` with its recipe cooldown counts when `sent` calls for
@@ -1610,6 +1634,91 @@ mod tests {
             .get::<Player>(entity)
             .and_then(|player| player.gear.as_ref())
             .map_or(0, |gear| gear.bag_count(item))
+    }
+
+    #[test]
+    fn two_travel_rations_take_both_picks_even_when_each_fits_both_slots() {
+        const FOODS: [&str; 2] = ["CornT1", "CarrotT1"];
+        const OUTPUT: &str = "FoodHealthRecoveryT2";
+        const RECIPE: &str = "Procedural_HealthRecoveryT2";
+        let recipe = Recipe {
+            id: RECIPE.to_owned(),
+            item: OUTPUT.to_owned(),
+            quantity: 5,
+            ingredients: ["FoodIngredientT2", "FoodIngredient"]
+                .map(|category| Ingredient {
+                    kind: IngredientKind::Category(category.to_owned()),
+                    quantity: 3,
+                })
+                .to_vec(),
+            stations: vec!["cooking2".to_owned()],
+        };
+        let (mut world, entity) = at_the_smelter(1, COINS);
+        world.content = Arc::new(PlayerContent {
+            kits: gear::tests::kits_with_resources(&[
+                (FOODS[0], "Resource"),
+                (FOODS[1], "Resource"),
+                (OUTPUT, "Consumable"),
+            ]),
+            recipes: Recipes::build(
+                [recipe],
+                FOODS.map(|item| {
+                    (
+                        item.to_owned(),
+                        "FoodIngredient,FoodIngredientT2".to_owned(),
+                    )
+                }),
+            ),
+            ..PlayerContent::default()
+        });
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.station = Some("cooking2".to_owned());
+            let gear = player.gear.as_mut().expect("gear");
+            for item in FOODS {
+                assert!(gear.add(
+                    world.content.kits.item(item).expect("food"),
+                    6,
+                    ItemReason::GmGive
+                ));
+            }
+        }
+        let mut picks = FOODS.map(|item| CraftIngredient {
+            kind: nw_messages::facet::INGREDIENT_ITEM,
+            quantity: 1,
+            item: lowercase_crc32(item),
+        });
+        picks.reverse();
+        let craft = |world: &mut SimWorld, picked: &[CraftIngredient]| {
+            world.craft(
+                entity,
+                NUMBER,
+                lowercase_crc32(RECIPE),
+                2,
+                0,
+                picked,
+                &CraftChoice::default(),
+                NOW,
+            );
+        };
+        craft(&mut world, &[picks[0]; 2]);
+        assert!(
+            world.crafts.is_empty(),
+            "six carrots cannot fill both slots"
+        );
+        let missing = CraftIngredient {
+            item: lowercase_crc32("BreadT1"),
+            ..picks[1]
+        };
+        craft(&mut world, &[picks[0], missing]);
+        assert!(world.crafts.is_empty(), "no substitution for missing bread");
+        craft(&mut world, &picks);
+        assert_eq!(world.crafts[0].taken[0].0, FOODS[1]);
+        world.crafts_due(NOW + CRAFT_MS);
+        assert_eq!(bag_count(&world, entity, OUTPUT), 10);
+        for item in FOODS {
+            assert_eq!(bag_count(&world, entity, item), 0);
+        }
     }
 
     #[test]
