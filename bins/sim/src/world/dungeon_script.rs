@@ -8440,6 +8440,96 @@ mod tests {
         assert!(living.is_empty(), "living swarmers {living:?}");
     }
 
+    /// The Remnant's tomb fight (`ai_ef_the_remnant_encounter`, spawned by its point spawner
+    /// capital): the boss and its seven `Inert_Remnant` guards each come at their own retail place,
+    /// none on the boss's place, and the boss's death takes the guards. Observed (recording 629,
+    /// unix ms 1790527705156): the eight cards at these places; the guards died 66 to 183 ms after
+    /// the boss (1790527899382).
+    #[test]
+    fn the_real_remnant_encounter_spawns_its_guards_apart_and_his_death_takes_them() {
+        use nw_content::layout::repo_layout;
+        use nw_world::dungeon_scripts::{DungeonScripts, OPEN_WORLD_LEVEL};
+        const NAME: &str = "PointSpawner_1wp_Stand_Named_Remnant";
+        const BOSS_PLACE: [f32; 2] = [8598.09, 4282.11];
+        const BOSS: &str = "Ancient_Amalgam_Remnant";
+        const GUARD: &str = "Inert_Remnant";
+        const GUARD_PLACES: [[f32; 2]; 7] = [
+            [8581.91, 4281.24],
+            [8602.80, 4270.24],
+            [8606.74, 4262.70],
+            [8602.04, 4295.27],
+            [8607.00, 4307.33],
+            [8596.53, 4263.13],
+            [8592.90, 4302.74],
+        ];
+        /// The nearest retail guard to the boss (12.8 m).
+        const GUARD_MIN_FROM_BOSS_M: f32 = 12.0;
+        const NEAR_M: f32 = 0.2;
+        const STEP_MS: u64 = 100;
+        const SETUP_MS: u64 = 5_000;
+        /// The latest retail guard death after the boss's (183 ms), to the next whole step.
+        const GUARDS_GONE_MS: u64 = 200;
+        let scripts = DungeonScripts::load(&repo_layout()).expect("dungeon scripts file");
+        let remnant_encounter = scripts
+            .game_mode(OPEN_WORLD_LEVEL)
+            .expect("open world")
+            .encounters
+            .iter()
+            .find(|encounter| encounter.name == NAME)
+            .expect("the Remnant's encounter")
+            .clone();
+        let at = remnant_encounter.position;
+        let mut run =
+            DungeonRun::of_open_world(script(vec![remnant_encounter]), open_rules(), &|_| false);
+        let mut host = Host::default();
+        let mut now = T0;
+        let mut run_for = |run: &mut DungeonRun, host: &mut Host, ms: u64| {
+            for _ in 0..ms / STEP_MS {
+                now += STEP_MS;
+                run.tick(host, &view(&[at]), &[], now);
+            }
+        };
+        // The host numbers its spawns from 1 in their order.
+        let spawned_of = |host: &Host, vitals: &str| -> Vec<(u64, [f32; 3])> {
+            (1..)
+                .zip(&host.spawned)
+                .filter(|(_, (id, _))| id == vitals)
+                .map(|(entity, (_, place))| (entity, *place))
+                .collect()
+        };
+        let near = |place: [f32; 3], [x, y]: [f32; 2]| (place[0] - x).hypot(place[1] - y);
+        run_for(&mut run, &mut host, SETUP_MS);
+        let boss = spawned_of(&host, BOSS);
+        assert_eq!(boss.len(), 1, "{:?}", host.spawned);
+        assert!(
+            near(boss[0].1, BOSS_PLACE) < NEAR_M,
+            "boss at {:?}",
+            boss[0].1
+        );
+        let guards = spawned_of(&host, GUARD);
+        assert_eq!(guards.len(), GUARD_PLACES.len(), "{:?}", host.spawned);
+        for retail in GUARD_PLACES {
+            assert!(
+                guards
+                    .iter()
+                    .any(|(_, place)| near(*place, retail) < NEAR_M),
+                "no guard at {retail:?}: {guards:?}"
+            );
+        }
+        assert!(
+            guards
+                .iter()
+                .all(|(_, place)| near(*place, BOSS_PLACE) > GUARD_MIN_FROM_BOSS_M),
+            "a guard on the boss's place: {guards:?}"
+        );
+
+        host.health.insert(boss[0].0, 0);
+        run_for(&mut run, &mut host, GUARDS_GONE_MS);
+        for (guard, _) in &guards {
+            assert!(host.removed.contains(guard), "guard {guard} stays");
+        }
+    }
+
     /// An encounter mob keeps its spawner slice's vitals category as its spawn category, which a
     /// kill task counts (the C10A_Q3 tyrant: category `CK_Spectral_Lost_Fire_Q3_WaveEvent`); a
     /// slice without one gives none.

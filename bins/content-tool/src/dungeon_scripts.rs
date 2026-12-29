@@ -491,20 +491,30 @@ const DARKNESS_EVENT_DIFFICULTY: u32 = 6;
 /// ending: its spawner spawns `enc_worldevent_overseerzane` (Observed: retail shows Zane at
 /// 8608.92, 5314.84).
 const OVERSEER_ZANE_GROUP: &str = "enc_worldevent_overseerzane_base_";
-/// The spawner of Imhotep's fight (lower case), the one slice of the game that spawns
-/// `enc_worldevent_imhotep`. Observed (658): its root, its four places and its trigger came at 4808,
-/// 9364, the place of this capital, and the fight came again 43 s after its end.
-const IMHOTEP_GROUP: &str = "pointspawner_1wp_stand_2089856656.";
 /// The file names of the open world's spawn group slices start with one of these (lower case).
-const SPAWN_GROUP_PREFIXES: [&str; 7] = [
+const SPAWN_GROUP_PREFIXES: [&str; 6] = [
     "worldevent_",
     "dynamicevent_spawngroup_",
     "worldboss_",
     BREACH_GROUP_PREFIX,
     DARKNESS_EVENT_PREFIX,
     OVERSEER_ZANE_GROUP,
-    IMHOTEP_GROUP,
 ];
+/// The file names of the generated point spawner slices start with this (lower case). Observed
+/// (build 25810808): of the open world's point spawner capitals, three have a spawner that spawns
+/// an encounter slice (one with a manager) itself, and retail runs each as an encounter:
+/// - `pointspawner_1wp_stand_2089856656` spawns `enc_worldevent_imhotep`: in recording 658 its
+///   root, its four places and its trigger came at 4808, 9364, the place of the capital, and the
+///   fight came again 43 s after its end.
+/// - `pointspawner_1wp_stand_named_remnant_1992009678` spawns `ai_ef_the_remnant_encounter`: in
+///   recording 629 (unix ms 1790527705156) the boss came at 8598.09, 4282.11 and its seven
+///   `Inert_Remnant` each at its own `InertSpawn` location, 12.8 to 26.7 m from the boss, and all
+///   seven died 66 to 183 ms after the boss (the same places in 11 more recordings). Without the
+///   encounter its eight mobs stood as plain mobs on the capital's place (game VM 2026-12-29
+///   19:23:15: one hit killed the seven).
+/// - `pointspawner_3wp_path_819425903` spawns `ai_ef_ezra_msq2_encounter`: recordings 383, 464,
+///   965, 973 and 1014 show its boss at 9514.96, 3989.51, the capital's place.
+const POINT_SPAWNER_PREFIX: &str = "pointspawner_";
 
 /// The wanted script path that capital slice name `slice_name` places, if any. A story
 /// instance's capital names its script without the slices folder
@@ -554,6 +564,64 @@ fn is_catacomb_tile(path: &str) -> bool {
 /// The file name of the pak path `path`.
 pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Whether the slice at `path` is a generated point spawner ([`POINT_SPAWNER_PREFIX`]).
+fn is_point_spawner(path: &str) -> bool {
+    file_name(path).starts_with(POINT_SPAWNER_PREFIX)
+}
+
+/// Whether a spawner of the slice at `path` spawns an encounter slice (one with a manager) itself.
+/// A slice that is not in `source` spawns none, and is not counted as missing: of the point
+/// spawner capitals most name no slice of the paks.
+///
+/// # Errors
+///
+/// Returns [`DungeonScriptsBuildError`] when a slice cannot be read.
+fn spawns_encounter(
+    source: &mut impl SliceSource,
+    path: &str,
+) -> Result<bool, DungeonScriptsBuildError> {
+    let Some(script) = source.script(path)? else {
+        return Ok(false);
+    };
+    for spawned in script
+        .entities
+        .iter()
+        .filter_map(|entity| entity.spawner.as_ref()?.slice.as_ref())
+    {
+        let spawned_path = source.asset_path(spawned)?;
+        if source
+            .script(&spawned_path)?
+            .is_some_and(|spawned_script| spawned_script.manager().is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The place of every group capital of the open world, as (slice path, placement): each spawn
+/// group ([`is_spawn_group`]) and each point spawner that spawns an encounter
+/// ([`POINT_SPAWNER_PREFIX`]).
+///
+/// # Errors
+///
+/// Returns [`DungeonScriptsBuildError`] when a capitals file or a slice cannot be read.
+pub(crate) fn open_world_groups(
+    index: &PakIndex,
+    source: &mut impl SliceSource,
+) -> Result<Vec<(String, Transform)>, DungeonScriptsBuildError> {
+    let mut groups = Vec::new();
+    let candidates = script_placements(index, OPEN_WORLD_LEVEL, |path| {
+        is_spawn_group(path) || is_point_spawner(path)
+    })?;
+    for (path, placement) in candidates {
+        if is_spawn_group(&path) || spawns_encounter(source, &path)? {
+            groups.push((path, placement));
+        }
+    }
+    Ok(groups)
 }
 
 /// The file names of the open world's named world event spawn groups start and end so (lower
@@ -1243,7 +1311,7 @@ pub fn build_dungeon_scripts(
         level: OPEN_WORLD_LEVEL.to_owned(),
         ..LevelScript::default()
     };
-    for (script, placement) in script_placements(index, OPEN_WORLD_LEVEL, is_spawn_group)? {
+    for (script, placement) in open_world_groups(index, &mut slices)? {
         let Some(mut group) =
             build_level(&mut slices, &script, placement, mobs, &points, &mut report)?
         else {
@@ -3524,6 +3592,7 @@ mod tests {
     const CREATURE: &str = "slices/characters/test_add.dynamicslice";
     const ALIAS: &str = "sharedassets/genericassets/aliasassets/dungeon/test.aliasasset";
     const CHEST: &str = "slices/interactobjects/dungeonlootcontainers/chest.dynamicslice";
+    const SPAWNED_CHEST: &str = "coatgen/1/pointspawner_test_chest_1.dynamicslice";
     const VITALS: &str = "Undead_Brute_DG_Test";
     const NAMED_ADD: &str = "Ghost_Named_Test";
     const LEVEL: u32 = 25;
@@ -4071,6 +4140,29 @@ mod tests {
             (ALIAS.to_owned(), alias),
             (CHEST.to_owned(), chest),
         ]))
+    }
+
+    /// A slice whose spawner spawns an encounter slice itself is a group (the point spawners of
+    /// Imhotep, the Remnant and Ezra); one whose spawners spawn only other slices, an encounter
+    /// slice itself and a slice that is not there are none.
+    #[test]
+    fn a_slice_that_spawns_an_encounter_itself_is_a_group() {
+        let mut source = level();
+        assert!(spawns_encounter(&mut source, SCRIPT).expect("read"));
+        assert!(!spawns_encounter(&mut source, CHEST).expect("read"));
+        assert!(!spawns_encounter(&mut source, ENCOUNTER).expect("read"));
+        assert!(!spawns_encounter(&mut source, "slices/not_there.dynamicslice").expect("read"));
+        let only_a_chest = slice(vec![entity(
+            50,
+            "LockedChest",
+            vec![transform(NO_PARENT, [0.0; 3]), spawner(CHEST)],
+        )]);
+        source.0.insert(SPAWNED_CHEST.to_owned(), only_a_chest);
+        assert!(!spawns_encounter(&mut source, SPAWNED_CHEST).expect("read"));
+        assert!(is_point_spawner(
+            "coatgen/ca8a9c5e/pointspawner_1wp_stand_named_remnant_1992009678.dynamicslice"
+        ));
+        assert!(!is_point_spawner(SCRIPT));
     }
 
     #[test]
@@ -6237,15 +6329,15 @@ mod tests {
         assert_eq!(
             placed_script(
                 r"CoatGen\\c9029d0e\PointSpawner_1wp_Stand_2089856656.dynamicslice",
-                is_spawn_group
+                is_point_spawner
             )
             .as_deref(),
             Some("coatgen/c9029d0e/pointspawner_1wp_stand_2089856656.dynamicslice"),
             "the spawner of Imhotep"
         );
         assert!(
-            !is_spawn_group("coatgen/c9029d0e/pointspawner_1wp_stand_20898566561.dynamicslice"),
-            "the spawner of a mob"
+            !is_spawn_group("coatgen/c9029d0e/pointspawner_1wp_stand_2089856656.dynamicslice"),
+            "a point spawner is a group by what it spawns, not by its name"
         );
         assert!(
             !is_spawn_group("coatgen/1/enc_worldevent_sporepuff.dynamicslice"),

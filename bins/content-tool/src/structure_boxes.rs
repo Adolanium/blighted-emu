@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `content-tool structure-boxes`: the structure hit box file ([`nw_world::structure_boxes`])
-//! from the game paks: every spawn group capital of the open world (the capitals that
-//! `dungeon-scripts` reads as spawn groups), each slice its spawners spawn (their slice asset and
-//! the entries of their alias asset), and in that slice each entity whose rigid body of filter
-//! `DamageableStructure` holds a box ([`nw_world::level_script::DamageBox`]): the box placed at
-//! each location of the spawner (the capital's placement after the location's place in the group
-//! slice, then the entity's place in the structure slice), with the structure's vitals row and
-//! its spawner's respawn time.
+//! from the game paks: every group capital of the open world (the capitals that
+//! `dungeon-scripts` reads as groups, `open_world_groups`), each slice its spawners spawn (their
+//! slice asset and the entries of their alias asset), and in that slice each entity whose rigid
+//! body of filter `DamageableStructure` holds a box ([`nw_world::level_script::DamageBox`]): the
+//! box placed at each location of the spawner (the capital's placement after the location's place
+//! in the group slice, then the entity's place in the structure slice), with the structure's
+//! vitals row and its spawner's respawn time.
 //!
 //! Observed (build 25810808): the Demon Storm veil of Monarch's Bluffs
 //! (`worldevent_destr_starterbeach_cave_veil_00`) is spawned by
@@ -17,13 +17,13 @@
 
 use std::path::PathBuf;
 
-use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, STRUCTURE_BOXES};
+use nw_content::layout::{ContentLayout, STRUCTURE_BOXES};
 use nw_world::level_script::{DamageBox, SliceScript, Transform};
 use nw_world::structure_boxes::{StructureBox, StructureBoxes};
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
-    PakSlices, SliceSource, is_spawn_group, position_of, read_alias, read_script, script_placements,
+    PakSlices, SliceSource, open_world_groups, position_of, read_alias, read_script,
 };
 use crate::error::ToolError;
 
@@ -36,7 +36,7 @@ const UPRIGHT_SLACK: f64 = 2e-4;
 pub struct StructureBoxesReport {
     /// The file.
     pub path: PathBuf,
-    /// The spawn group capitals read.
+    /// The group capitals read.
     pub groups: usize,
     /// The boxes written.
     pub boxes: usize,
@@ -133,7 +133,7 @@ pub fn build_structure_boxes(
     let mut slices = PakSlices::new(index);
     let mut report = StructureBoxesReport::default();
     let mut boxes = Vec::new();
-    for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, is_spawn_group)? {
+    for (path, capital) in open_world_groups(index, &mut slices)? {
         report.groups += 1;
         let Some(group) = read_script(&mut slices, &path, &mut report.missing_slices)? else {
             continue;
