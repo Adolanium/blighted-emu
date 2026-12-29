@@ -115,7 +115,7 @@ use super::encounter_roots::{EncounterObjects, RootStep};
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
 use super::tradeskill::ONE_FIRING;
-use super::{Body, Player, SimWorld, Vitals};
+use super::{Body, Player, SimWorld, Vitals, server_time_of};
 use crate::mob_ai::{ObjectivePlace, script_mob_ai};
 use crate::mobs::BroughtCreature;
 use crate::objectives::Event;
@@ -324,7 +324,8 @@ enum StageStatus {
 /// ([`DungeonRun::objective_phase`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct TaskRun {
-    /// When its stage started; `None` before it started.
+    /// When its stage started, server time (ms since the server epoch, see
+    /// [`super::server_time_of`]); `None` before it started.
     pub(super) started_ms: Option<u64>,
     /// The count it reached (deaths, spawns; [`objective_count`]); 0 for an objective that does
     /// not count.
@@ -1347,11 +1348,14 @@ impl DungeonRun {
 
     /// Where the objective of encounter `index` with task tree `tasks` stands: `None` while it
     /// is idle or waits, or runs before any task's stage started (Observed: the objective is
-    /// made when its first task's stage starts, encounter objectives note).
+    /// made when its first task's stage starts, encounter objectives note). `clock` is the sim
+    /// time and the server time of one moment ([`server_time_of`]): the stage starts go out on
+    /// the server clock, as the client sets a timed task's end against its server now.
     pub(super) fn objective_phase(
         &self,
         index: usize,
         tasks: &EncounterTasks,
+        clock: (u64, u64),
     ) -> Option<ObjectivePhase> {
         let encounter = self.script.encounters.get(index)?;
         let run = self.encounters.get(index)?;
@@ -1381,7 +1385,8 @@ impl DungeonRun {
                     _ => None,
                 });
                 TaskRun {
-                    started_ms: started_ms.map(|started| run.server_time(started)),
+                    started_ms: started_ms
+                        .map(|started| server_time_of(run.server_time(started), clock)),
                     count: count.unwrap_or_default().min(required.unwrap_or(u32::MAX)),
                     counts: required.is_some(),
                     timed: objective.is_some_and(|objective| objective.time_limit_s > 0),
@@ -4705,6 +4710,7 @@ impl SimWorld {
     /// statuses when this sim owns it (`owned`, by encounter), and the stages' entity events go
     /// out on it.
     fn show_encounters(&mut self, run: &mut DungeonRun, owned: &[bool], now_ms: u64) {
+        let clock = (self.server_ms_at, self.server_ms);
         for (index, owned) in owned.iter().enumerate() {
             if let Some((manager, stages)) = run.client_status(index) {
                 let shown = *owned && run.chosen(index) && run.stands(index);
@@ -4722,7 +4728,7 @@ impl SimWorld {
                     self.encounter_roots.set_difficulty(index, difficulty);
                 }
                 self.encounter_roots
-                    .set_objective(index, |tasks| run.objective_phase(index, tasks));
+                    .set_objective(index, |tasks| run.objective_phase(index, tasks, clock));
             }
         }
         for (index, entity, event) in run.take_entity_events() {
@@ -4937,6 +4943,8 @@ mod tests {
     const ADD_VITALS: &str = "Risen_DG_Windsward_00";
     const LEVEL: u32 = 25;
     const T0: u64 = 1_000;
+    /// A clock pair ([`server_time_of`]) on which the sim time is the server time.
+    const SIM_CLOCK_IS_SERVER_CLOCK: (u64, u64) = (0, 0);
 
     /// A test host: spawned mobs by entity with their health and phase.
     #[derive(Default)]
@@ -5841,7 +5849,11 @@ mod tests {
         let tasks = encounter.objective_tasks().expect("tasks");
         let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
         let mut host = Host::default();
-        assert_eq!(run.objective_phase(0, &tasks), None, "idle");
+        assert_eq!(
+            run.objective_phase(0, &tasks, SIM_CLOCK_IS_SERVER_CLOCK),
+            None,
+            "idle"
+        );
         run.tick(&mut host, &view(&[PLACE]), &[], T0);
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
         assert_eq!(host.spawned.len(), 3, "the three gatherables stand");
@@ -5855,7 +5867,7 @@ mod tests {
             }]))
         };
         assert_eq!(
-            run.objective_phase(0, &tasks),
+            run.objective_phase(0, &tasks, SIM_CLOCK_IS_SERVER_CLOCK),
             running(0, false),
             "spawns do not count"
         );
@@ -5866,7 +5878,10 @@ mod tests {
             host.health.remove(object);
             now_ms += 1;
             run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
-            assert_eq!(run.objective_phase(0, &tasks), running(count, false));
+            assert_eq!(
+                run.objective_phase(0, &tasks, SIM_CLOCK_IS_SERVER_CLOCK),
+                running(count, false)
+            );
             assert_eq!(stage_status(&run, 0), StageStatus::Running);
         }
         host.health.remove(&objects[2]);
@@ -5877,7 +5892,51 @@ mod tests {
             StageStatus::Done,
             "the third gather ends it"
         );
-        assert_eq!(run.objective_phase(0, &tasks), Some(ObjectivePhase::Ended));
+        assert_eq!(
+            run.objective_phase(0, &tasks, SIM_CLOCK_IS_SERVER_CLOCK),
+            Some(ObjectivePhase::Ended)
+        );
+    }
+
+    /// A timed task's start goes out on the server clock, not on the sim's own clock (which
+    /// starts at the sim's start). Retail (`99a_msq_01b_learnsoulwardens`, encounter objectives
+    /// note): the holdout's timed task 3 started at the ledger's wall clock plus 245.585 s, the
+    /// start of its `Wave_02 - Holdout`. The client draws the time left as that start plus the
+    /// task's `TimeLimit` less its server now, never below 0
+    /// (`lyshineui/objectives/hud/pinnedobjectivetask.lua`). Bug before: the sim time went out
+    /// as server time, a start long in the past, and the holdout's timer stood at 00:00 (game VM
+    /// 2026-12-29, Discord thread 1587462594745082068).
+    #[test]
+    fn a_timed_task_s_start_goes_out_on_the_server_clock() {
+        /// The holdout's limit (`WorldEvent_Holdout`, `Wave_02 - Holdout`), seconds.
+        const HOLDOUT_S: u32 = 60;
+        /// The server time at the sim time [`T0`]: a server that ran for days before this sim
+        /// started.
+        const SERVER_AT_T0_MS: u64 = 851_000_000_000;
+        let holdout = Stage {
+            name: "Wave_02 - Holdout".to_owned(),
+            user_wave: true,
+            objectives: vec![objective(ObjectiveSpec::InvasionWave, HOLDOUT_S, true)],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![0],
+            stages: vec![holdout],
+            ..Encounter::default()
+        };
+        let tasks = encounter.objective_tasks().expect("tasks");
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        let clock = (T0 + 1, SERVER_AT_T0_MS + 1);
+        let Some(ObjectivePhase::Running(runs)) = run.objective_phase(0, &tasks, clock) else {
+            panic!("the holdout runs");
+        };
+        assert!(runs[0].timed, "the holdout is a timed task");
+        assert_eq!(runs[0].started_ms, Some(SERVER_AT_T0_MS));
     }
 
     #[test]
