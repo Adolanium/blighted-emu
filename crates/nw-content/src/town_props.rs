@@ -69,6 +69,9 @@ pub struct TownPropsFile {
     /// what gathering a level object brings out
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gathered: Vec<GatheredSpawn>,
+    /// where each house plot puts a player that enters its house or leaves it
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plots: Vec<PlotDoors>,
 }
 
 /// a prop that stands from the gather of a level object until that object grows back: the lore
@@ -134,6 +137,30 @@ pub struct TownPropRow {
     pub marks: Vec<SliceMark>,
 }
 
+/// Where a house plot puts a player's body (`HousingPlotComponent`: `m_enterEntityId`,
+/// `m_exitEntityId`): the world places of its entities `In - EnterTransform` and
+/// `Out - ExitTransform`. Every plot of a level has one, also a plot that the client spawns
+/// itself (no spawn card: the Brimstone Sands plots, `m_persistPrefab` 0). Observed (`Hive house
+/// plot`, retail recording): each of the 6 entries put the own place at (6370.34, 8400.41,
+/// 162.13) and each of the 5 leaves at (6374.19, 8401.52, 161.81), the same to the centimetre
+/// every time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlotDoors {
+    /// The folder of its level.
+    pub level: String,
+    /// Where the plot's slice stands, metres: the place of the level's plot of the same slice
+    /// ([`TownProps::plot_doors`]).
+    pub at: [f32; 3],
+    /// Where a player that enters the house stands, metres.
+    pub enter: [f32; 3],
+    /// Where a player that leaves it stands, metres.
+    pub exit: [f32; 3],
+}
+
+/// How far a plot's place may be from the place of its doors' row and still be that plot,
+/// metres: both are its spawned slice's place, read from the same spawners (float noise only).
+pub const PLOT_DOORS_REACH_M: f32 = 0.05;
+
 /// The crafting station, at one tier, whose slice spawns a prop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PropStation {
@@ -179,6 +206,7 @@ pub struct TownProps {
     props: Vec<TownProp>,
     creatures: Vec<CreatureSignals>,
     gathered: Vec<GatheredSpawn>,
+    plots: Vec<PlotDoors>,
 }
 
 impl TownProps {
@@ -241,6 +269,7 @@ impl TownProps {
             props,
             creatures: file.creatures,
             gathered: file.gathered,
+            plots: file.plots,
         })
     }
 
@@ -259,7 +288,19 @@ impl TownProps {
     pub fn of_level(mut self, level: &str) -> Self {
         self.props
             .retain(|prop| prop.level.as_deref() == Some(level));
+        self.plots.retain(|plot| plot.level == level);
         self
+    }
+
+    /// The doors of the house plot whose slice stands at `at`: the row nearest it within
+    /// [`PLOT_DOORS_REACH_M`] across the ground.
+    pub fn plot_doors(&self, at: [f32; 3]) -> Option<&PlotDoors> {
+        self.plots
+            .iter()
+            .map(|plot| (plot, (plot.at[0] - at[0]).hypot(plot.at[1] - at[1])))
+            .filter(|(_, gap_m)| *gap_m <= PLOT_DOORS_REACH_M)
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(plot, _)| plot)
     }
 
     /// The props.
@@ -300,6 +341,34 @@ mod tests {
             prop.members,
             [hex::decode("010d010345e5aba94569fb6d19c803986b").expect("hex")]
         );
+    }
+
+    #[test]
+    fn a_house_plot_s_doors_are_found_by_its_place_on_its_level() {
+        let table = TownProps::parse(
+            r#"{"props": [], "plots": [
+                {"level": "newworld_vitaeeterna", "at": [9367.57, 2738.84, 87.59],
+                 "enter": [9361.29, 2741.3, 88.77], "exit": [9358.32, 2742.15, 87.6]},
+                {"level": "nw_dungeon_test", "at": [100.0, 100.0, 1.0],
+                 "enter": [101.0, 100.0, 1.0], "exit": [99.0, 100.0, 1.0]}
+            ]}"#,
+        )
+        .expect("table");
+        let doors = table
+            .plot_doors([9367.59, 2738.84, 87.6])
+            .expect("the plot's doors");
+        assert_eq!(doors.enter, [9361.29, 2741.3, 88.77]);
+        assert_eq!(doors.exit, [9358.32, 2742.15, 87.6]);
+        assert!(
+            table.plot_doors([9367.57, 2738.94, 87.59]).is_none(),
+            "0.1 m off"
+        );
+        let open_world = table.of_level("newworld_vitaeeterna");
+        assert!(
+            open_world.plot_doors([100.0, 100.0, 1.0]).is_none(),
+            "another level"
+        );
+        assert!(open_world.plot_doors([9367.57, 2738.84, 87.59]).is_some());
     }
 
     #[test]

@@ -17,6 +17,9 @@
 //!   prop under one of them stands only at that tier. An alias asset is not followed: it picks
 //!   what a random encounter spawns.
 //! - **Station buildings** are left to their stations ([`crate::station_buildings`]).
+//! - **Plot doors.** Every house plot that a capital spawns, through every slice between and
+//!   whoever spawns it (a plot that the client spawns itself has no prop row), gives where its
+//!   house puts a player that enters it and one that leaves it ([`PlotDoors`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -24,7 +27,7 @@ use std::path::PathBuf;
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, TOWN_PROPS, TOWN_STATIONS};
 use nw_content::service_table;
 use nw_content::territory_projects::progression_category;
-use nw_content::town_props::{PropStation, TownPropRow, TownPropsFile};
+use nw_content::town_props::{PlotDoors, PropStation, TownPropRow, TownPropsFile};
 use nw_content::town_stations::{SliceRow, SlotRow, TownStationsFile, TradingPostRow};
 use nw_formats::asset_catalog::{AssetKey, DYNAMIC_SLICE_EXTENSION, SLICES_FOLDER};
 use nw_formats::objectstream::{Element, lowercase_crc32};
@@ -32,12 +35,12 @@ use nw_messages::{
     BundleMember, MemberState, PositionInTheWorldReplicatedState, Rotation, Scale, WorldPosition,
 };
 use nw_world::camps::POSITION;
-use nw_world::level_script::{Transform, asset};
+use nw_world::level_script::{Transform, asset, slice_script};
 use nw_world::settlements::TRADING_POST_BUILDING;
 use nw_world::slice_components::replicated_components;
 use nw_world::stations::StationSlice;
 use nw_world::territory_areas::{LevelTerritoryAreas, TerritoryArea};
-use nw_world::travel_slices::descendants;
+use nw_world::travel_slices::{descendants, plot_door_entities};
 
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
@@ -51,9 +54,11 @@ use crate::slice_states::rest_members;
 pub const PROGRESSION_ENTRY: &str = "sharedassets/genericassets/settlementprogression.sprd";
 /// The folder of the settlement slices.
 const SETTLEMENT_FOLDER: &str = "slices/structures/settlements/v2_settlements/";
+/// The folder of the house plots.
+const PLOT_FOLDER: &str = "slices/housing/plots/";
 /// The folders of the props.
 const PROP_FOLDERS: [&str; 3] = [
-    "slices/housing/plots/",
+    PLOT_FOLDER,
     "slices/pois/assembly/crafting/props/lighting/",
     "slices/structures/crafting/armory/",
 ];
@@ -81,6 +86,8 @@ pub struct TownStationsReport {
     pub trading_posts: usize,
     /// The props of each level.
     pub props: BTreeMap<String, usize>,
+    /// The house plots with their doors.
+    pub plots: usize,
 }
 
 /// The slice of one craft at one level: its plain look and its other one.
@@ -160,8 +167,11 @@ pub fn build_town_stations(
         areas: &areas,
         stations: TownStationsFile::default(),
         props: BTreeMap::new(),
+        plot_slices: HashMap::new(),
+        plots: BTreeMap::new(),
     };
     for (level, path, place) in &capitals {
+        maker.plot_doors_of(level, path, place)?;
         match settlements.get(path).filter(|_| level == OPEN_WORLD_LEVEL) {
             Some(crafts) => maker.settlement(path, place, crafts, &progression)?,
             None => maker.props_of(level, path, place, false, None)?,
@@ -174,6 +184,12 @@ pub fn build_town_stations(
 /// The level, asset, station and members of a prop.
 type PropKey = (String, String, Option<(u16, u8, u8)>, Vec<String>);
 
+/// The level of a house plot and the place of its slice in millimetres.
+type PlotKey = (String, [i64; 3]);
+
+/// Millimetres in a metre.
+const MM_PER_M: f64 = 1_000.0;
+
 /// The tables under construction.
 struct Maker<'a> {
     index: &'a PakIndex,
@@ -184,6 +200,11 @@ struct Maker<'a> {
     stations: TownStationsFile,
     /// By key, so that a prop two capitals name stands once.
     props: BTreeMap<PropKey, TownPropRow>,
+    /// The enter and exit transforms of each house plot slice in its own frame, by pak path;
+    /// `None` for one without both.
+    plot_slices: HashMap<String, Option<[Transform; 2]>>,
+    /// The doors of each house plot, by key, so that a plot two capitals name stands once.
+    plots: BTreeMap<PlotKey, PlotDoors>,
 }
 
 impl Maker<'_> {
@@ -208,6 +229,62 @@ impl Maker<'_> {
         };
         self.parts.insert(path.to_owned(), parts.clone());
         Ok(Some(parts))
+    }
+
+    /// The enter and exit transforms of the house plot slice at `path` in its own frame, as it
+    /// stands spawned ([`nw_world::level_script::SliceScript::spawned_placement_of`]); `None`
+    /// for one without a plot component or without both entities.
+    fn plot_slice(&mut self, path: &str) -> Result<Option<[Transform; 2]>, ToolError> {
+        if let Some(known) = self.plot_slices.get(path) {
+            return Ok(*known);
+        }
+        let root = entry_root(self.index, path)?;
+        let script = slice_script(&root).map_err(|source| DungeonScriptsBuildError::Script {
+            path: path.to_owned(),
+            source,
+        })?;
+        let doors = plot_door_entities(&root)
+            .filter(|ids| ids.iter().all(|id| script.entity(*id).is_some()))
+            .map(|ids| ids.map(|id| script.spawned_placement_of(id)));
+        self.plot_slices.insert(path.to_owned(), doors);
+        Ok(doors)
+    }
+
+    /// Adds the doors of every house plot that the slice `path` at `place` of `level` spawns,
+    /// directly or through others, whoever spawns it.
+    fn plot_doors_of(
+        &mut self,
+        level: &str,
+        path: &str,
+        place: &Transform,
+    ) -> Result<(), ToolError> {
+        let mut found = Vec::new();
+        self.spawns
+            .walk_where(path, place, |_| true, &mut |spawner, at| {
+                if spawner.slice.starts_with(PLOT_FOLDER) {
+                    found.push((spawner.slice.clone(), *at));
+                }
+            });
+        for (slice, at) in found {
+            let Some([enter, exit]) = self.plot_slice(&slice)? else {
+                continue;
+            };
+            #[allow(clippy::cast_possible_truncation, reason = "world coordinates")]
+            let metres = |place: &Transform| place.translation.map(|value| value as f32);
+            #[allow(clippy::cast_possible_truncation, reason = "world coordinates in mm")]
+            let key = (
+                level.to_owned(),
+                at.translation
+                    .map(|value| (value * MM_PER_M).round() as i64),
+            );
+            self.plots.entry(key).or_insert_with(|| PlotDoors {
+                level: level.to_owned(),
+                at: metres(&at),
+                enter: metres(&at.then(&enter)),
+                exit: metres(&at.then(&exit)),
+            });
+        }
+        Ok(())
     }
 
     /// Adds the props that the slice `path` at `place` of `level` spawns, under the station tier
@@ -472,6 +549,7 @@ impl Maker<'_> {
             slots: self.stations.slots.len(),
             slices: self.stations.slices.len(),
             trading_posts: self.stations.trading_posts.len(),
+            plots: self.plots.len(),
             ..TownStationsReport::default()
         };
         for (level, ..) in self.props.keys() {
@@ -481,6 +559,7 @@ impl Maker<'_> {
         service_table::write(
             &TownPropsFile {
                 props: self.props.into_values().collect(),
+                plots: self.plots.into_values().collect(),
                 ..TownPropsFile::default()
             },
             &report.props_path,

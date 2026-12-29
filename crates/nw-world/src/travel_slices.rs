@@ -163,6 +163,8 @@ pub struct Teleporter {
 /// The names read, as their name CRCs.
 struct Names {
     house_type: u32,
+    enter: u32,
+    exit: u32,
     destination: u32,
     channel: u32,
     id: u32,
@@ -180,6 +182,8 @@ impl Names {
     fn new() -> Self {
         Self {
             house_type: lowercase_crc32("m_houseTypeString"),
+            enter: lowercase_crc32("m_enterEntityId"),
+            exit: lowercase_crc32("m_exitEntityId"),
             destination: lowercase_crc32("m_entityToTeleportTo"),
             channel: lowercase_crc32("m_channelDuration"),
             id: lowercase_crc32("Id"),
@@ -228,6 +232,21 @@ pub fn plot_house_type(root: &Element) -> Option<String> {
         .find(|element| element.type_id == HOUSING_PLOT)?;
     let house_type = find(plot, names.house_type)?.as_string().ok()?;
     (!house_type.is_empty()).then(|| house_type.to_owned())
+}
+
+/// The entities of a plot's dynamic slice where its house puts a player that enters it and one
+/// that leaves it (`m_enterEntityId`, `m_exitEntityId`: client tables `classes.jsonl`,
+/// `HousingPlotComponent`; `In - EnterTransform` and `Out - ExitTransform` in every plot of the
+/// build); `None` for a slice without a plot component or without both.
+pub fn plot_door_entities(root: &Element) -> Option<[u64; 2]> {
+    let names = Names::new();
+    let plot = descendants(root)
+        .into_iter()
+        .find(|element| element.type_id == HOUSING_PLOT)?;
+    Some([
+        entity_id(find(plot, names.enter), &names)?,
+        entity_id(find(plot, names.exit), &names)?,
+    ])
 }
 
 /// A 3x4 transform: three basis columns, then the translation.
@@ -570,6 +589,29 @@ mod tests {
         assert_eq!(plot_house_type(&root).as_deref(), Some("HouseTypeTier2"));
         assert_eq!(
             plot_house_type(&Element::with_children(0, Vec::new())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_plot_names_its_enter_and_exit_entities() {
+        const ENTER: u64 = 0x9bf0_87c8_83b6_b062;
+        const EXIT: u64 = 0x9bf0_87ca_83b6_b062;
+        let plot = |fields| Element::with_children(0, vec![typed(HOUSING_PLOT, fields)]);
+        assert_eq!(
+            plot_door_entities(&plot(vec![
+                id_element("m_enterEntityId", ENTER),
+                id_element("m_exitEntityId", EXIT),
+            ])),
+            Some([ENTER, EXIT])
+        );
+        assert_eq!(
+            plot_door_entities(&plot(vec![id_element("m_enterEntityId", ENTER)])),
+            None,
+            "no exit"
+        );
+        assert_eq!(
+            plot_door_entities(&Element::with_children(0, Vec::new())),
             None
         );
     }

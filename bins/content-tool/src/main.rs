@@ -938,7 +938,12 @@ fn run_step(
                 report.slices,
                 report.trading_posts
             );
-            println!("{}: {:?}", report.props_path.display(), report.props);
+            println!(
+                "{}: {:?}, {} house plots with doors",
+                report.props_path.display(),
+                report.props,
+                report.plots
+            );
             vec![FileRef::build(TOWN_STATIONS), FileRef::build(TOWN_PROPS)]
         }
         Step::StationBuildings => {
