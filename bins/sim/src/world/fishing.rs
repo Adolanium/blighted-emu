@@ -1759,6 +1759,8 @@ mod tests {
 
     #[test]
     fn repeated_cancel_waits_for_the_close_ack_and_keeps_the_bait() {
+        // client Lua fishing.lua ToggleBaitWindow: each press flips the window, a close sends
+        // RequestCloseBaitBox. waiting for the close ack is our own choice, not proven on retail
         let (mut fishing, n) = equipped();
         fishing.apply_bait(Some("BaitFreshFireflyT3".to_owned()));
         let toggle = FishingKeys {
