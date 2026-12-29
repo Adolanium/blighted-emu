@@ -2386,7 +2386,8 @@ impl EncounterObjects {
         }
     }
 
-    /// A player's gather of start object `number` ended at `now_ms`: an object of
+    /// A player's gather of start object `number` ended at `now_ms`: a gather script keeps
+    /// the depleted object until its final event. An object of
     /// [`GATHER_VANISHES`] is emptied, its delayed event starts and its interact state goes off
     /// when its row says so (it goes at the event's end or in the next tick, [`Self::tick`]);
     /// one with loot of its own for every player stays and counts no interactor; any other goes
@@ -2399,20 +2400,24 @@ impl EncounterObjects {
             object.interact_change(STOPPED_INTERACT);
             return;
         }
-        let Some(vanish) = object.vanish.filter(|_| !object.depleted) else {
+        if object.depleted {
+            return;
+        }
+        let script = ScriptRun::on_gather(&object.slice, now_ms);
+        if script.is_none() && object.vanish.is_none() {
             self.objects.remove(&number);
             return;
-        };
+        }
         object.begin_change();
         let StartObject {
             members, changed, ..
         } = object;
         for member in members.iter_mut() {
-            match &mut member.state {
-                MemberState::GatherableController(state) => {
+            match (&mut member.state, object.vanish) {
+                (MemberState::GatherableController(state), _) => {
                     state.gatherable_state = Some(DEPLETED_GATHERABLE_STATE);
                 }
-                MemberState::DelayedEvent(state) => {
+                (MemberState::DelayedEvent(state), Some(vanish)) => {
                     *state = DelayedEventState {
                         total_delay_s: Some(vanish.delay_s),
                         completed: None,
@@ -2422,18 +2427,26 @@ impl EncounterObjects {
             }
             changed.push(member.clone());
         }
-        if vanish.interact_off {
+        if let Some(mut run) = script {
+            let initial = run.due(now_ms);
+            merge_members(members, &initial);
+            changed.extend(initial);
+            object.script = Some(run);
             object.set_interact(GATHERED_INTERACT);
+        } else if let Some(vanish) = object.vanish {
+            if vanish.interact_off {
+                object.set_interact(GATHERED_INTERACT);
+            }
+            let stays_ms = if vanish.waits_for_delay {
+                seconds_ms(vanish.delay_s)
+            } else {
+                GONE_NEXT_TICK_MS
+            };
+            object.vanish_at_ms = Some(now_ms.saturating_add(stays_ms));
         }
         object.changed.sort_by_key(|member| member.component);
         object.depleted = true;
         object.version += 1;
-        let stays_ms = if vanish.waits_for_delay {
-            seconds_ms(vanish.delay_s)
-        } else {
-            GONE_NEXT_TICK_MS
-        };
-        object.vanish_at_ms = Some(now_ms.saturating_add(stays_ms));
     }
 
     /// The gathered start objects whose delayed event ended by `now_ms` go, and the broken
@@ -3538,6 +3551,72 @@ pub(in crate::world) mod tests {
             .iter()
             .map(|member| hex::encode(member.encode().expect("encodes")))
             .collect()
+    }
+
+    /// Component indices and delays from InteractObject_CaveIn, build 25810808.
+    #[test]
+    fn the_cave_in_starts_its_fuse_only_when_gathered_and_sends_each_trigger() {
+        let slice = object_scripts::CAVE_IN;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "f0841213e53e50dcba5fb51e41e85cfb",
+            "slice": "{slice}", "members": ["010d010300000000000000000c3107", "020c010104",
+            "04b22d010200000000", "0583310103000000", "0683310103000000", "0783310103000000",
+            "0883310103000000", "0983310103000000", "0a83310103000000", "0d83310103000000",
+            "0e83310103000000"]}}]}}"#
+        ))
+        .expect("table");
+        let mut objects = EncounterObjects::build(&table);
+        let number = objects.spawn(slice, AT, 0.0).expect("wall");
+        let mut sent = HashMap::new();
+        objects.group(number, slot(true), &mut sent).expect("card");
+        objects.gather_started(number);
+        objects.gather_stopped(number);
+        let start = 30_000;
+        objects.tick(start, 0);
+        assert!(objects.stands(number));
+        objects.gathered(number, start);
+        let first = objects.group(number, slot(false), &mut sent).expect("fuse");
+        let encoded = encoded_members(&first);
+        assert_eq!(&encoded[..2], ["020c010108", "04b22d01030000000000"]);
+        assert_eq!(first.members.len(), 8);
+        assert!(first.members[2..].iter().all(|m| matches!(
+            m.state, MemberState::DelayedEvent(DelayedEventState { total_delay_s: Some(s), completed: None }) if s > 0.0
+        )));
+        for (time, done, starts) in [
+            (100, &[8, 10][..], Some((14, 20.0))),
+            (5_000, &[5, 9], Some((13, 0.2))),
+            (5_100, &[6, 7], None),
+            (5_200, &[13], None),
+            (20_100, &[14], None),
+        ] {
+            objects.tick(start + time - 1, 0);
+            assert!(objects.group(number, slot(false), &mut sent).is_none());
+            objects.tick(start + time, 0);
+            let changes = objects
+                .group(number, slot(false), &mut sent)
+                .expect("trigger");
+            assert_eq!(
+                changes.members.len(),
+                done.len() + usize::from(starts.is_some())
+            );
+            for &component in done {
+                assert!(changes.members.contains(&BundleMember {
+                    component,
+                    state: MemberState::DelayedEvent(DELAY_DONE)
+                }));
+            }
+            if let Some((component, delay)) = starts {
+                assert!(changes.members.contains(&BundleMember {
+                    component,
+                    state: MemberState::DelayedEvent(DelayedEventState {
+                        total_delay_s: Some(delay),
+                        completed: None,
+                    })
+                }));
+            }
+        }
+        objects.tick(start + 20_101, 0);
+        assert!(!objects.stands(number));
     }
 
     /// Retail `99a_msq_01b_learnsoulwardens`: the holdout glyph's interact state (c4, not in its

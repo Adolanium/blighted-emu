@@ -1,6 +1,5 @@
-//! The start objects that play a script of their own from their card on: retail sends their
-//! timelines and delayed events at fixed times after the card, with no player or stage action
-//! between. The object then goes after its last change, or stays until its stage ends it.
+//! Start objects that play timelines and delayed events from their card or a gather.
+//! The object then goes after its last change, or stays until its stage ends it.
 //!
 //! Observed (own capture of the Windsward Demon Storm quests, 2026-11-30, the storm priest
 //! `Damned_Cultist_Named_03`): each of his swarmer portals is the part
@@ -173,7 +172,7 @@ impl ScriptChange {
     }
 }
 
-/// The changes a scripted object sends `at_ms` after its card.
+/// The changes a scripted object sends `at_ms` after its script starts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ScriptStep {
     at_ms: u64,
@@ -404,7 +403,90 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     },
 ];
 
-/// The script of the start objects of slice `slice`, when they have one.
+/// Scratchrock Mine (build 25810808, InteractObject_CaveIn). The transition to state 8
+/// triggers Visual_Depleted. Its six delays start together. Component 8 triggers DestroyTimer
+/// (14), and 5 activates Galleon_Explosion, starting its delay (13) on activation. The
+/// collider belongs to Visual_Healthy, which 6 deactivates. Times from the slice, ordering
+/// of simultaneous changes inferred. No retail packet capture for this object.
+pub(super) const CAVE_IN: &str = "slices/interactobjects/interactobject_cavein.dynamicslice";
+const CAVE_IN_SCRIPT: ObjectScript = {
+    use ScriptChange::{EventDone, EventStarts, SolidsGo};
+    ObjectScript {
+        slice: CAVE_IN,
+        goes_at_end: true,
+        steps: &[
+            ScriptStep {
+                at_ms: 0,
+                changes: &[
+                    EventStarts {
+                        component: 5,
+                        delay_s: 5.0,
+                    },
+                    EventStarts {
+                        component: 6,
+                        delay_s: 5.1,
+                    },
+                    EventStarts {
+                        component: 7,
+                        delay_s: 5.1,
+                    },
+                    EventStarts {
+                        component: 8,
+                        delay_s: 0.1,
+                    },
+                    EventStarts {
+                        component: 9,
+                        delay_s: 5.0,
+                    },
+                    EventStarts {
+                        component: 10,
+                        delay_s: 0.1,
+                    },
+                ],
+            },
+            ScriptStep {
+                at_ms: 100,
+                changes: &[
+                    EventDone { component: 8 },
+                    EventDone { component: 10 }, // Fuse on
+                    EventStarts {
+                        component: 14,
+                        delay_s: 20.0,
+                    },
+                ],
+            },
+            ScriptStep {
+                at_ms: 5_000,
+                changes: &[
+                    EventDone { component: 5 },
+                    EventDone { component: 9 }, // Fuse off
+                    EventStarts {
+                        component: 13,
+                        delay_s: 0.2,
+                    },
+                ],
+            },
+            ScriptStep {
+                at_ms: 5_100,
+                changes: &[
+                    EventDone { component: 6 },
+                    EventDone { component: 7 },
+                    SolidsGo,
+                ],
+            },
+            ScriptStep {
+                at_ms: 5_200,
+                changes: &[EventDone { component: 13 }],
+            },
+            ScriptStep {
+                at_ms: 20_100,
+                changes: &[EventDone { component: 14 }],
+            },
+        ],
+    }
+};
+
+/// The script that starts when the card of `slice` goes out, when it has one.
 pub(super) fn script_of(slice: &str) -> Option<&'static ObjectScript> {
     OBJECT_SCRIPTS.iter().find(|script| script.slice == slice)
 }
@@ -413,13 +495,18 @@ pub(super) fn script_of(slice: &str) -> Option<&'static ObjectScript> {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ScriptRun {
     script: &'static ObjectScript,
-    /// When its card went out (sim ms).
+    /// When the script started (sim ms).
     started_ms: u64,
     /// Its next step.
     next: usize,
 }
 
 impl ScriptRun {
+    /// A gather triggers these scripts only when the player finishes the interaction.
+    pub(super) fn on_gather(slice: &str, now_ms: u64) -> Option<Self> {
+        (slice == CAVE_IN_SCRIPT.slice).then(|| Self::new(&CAVE_IN_SCRIPT, now_ms))
+    }
+
     /// Script `script` of an object whose card goes out at `started_ms`.
     pub(super) fn new(script: &'static ObjectScript, started_ms: u64) -> Self {
         Self {
