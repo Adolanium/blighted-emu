@@ -4861,7 +4861,7 @@
               "proof": "tests"
             },
             {
-              "check": "An open world encounter shows its live objective (3857 on its root) as retail: one task and one container per objective of its user waves (the tree of 74 retail roots), the task's count from its first kill or spawn, the timed task starts on the server clock, the instance in the completed list at the end; the mined frozen bodies are no longer sent (tests ran 2026-12-27, not played). Fixed 2026-12-29 (tests not run yet): a timed task's start went out on the sim's own clock, so the holdout's timer stood at 00:00; the client counts it down from the start plus the task's limit, as retail.",
+              "check": "An open world encounter shows its live objective (3857 on its root) as retail: one task and one container per objective of its user waves (the tree of 74 retail roots), the task's count from its first kill or spawn, the timed task starts on the server clock, the instance in the completed list at the end; the mined frozen bodies are no longer sent (tests ran 2026-12-27, not played). Fixed 2026-12-29 (tests ran): a timed task's start went out on the sim's own clock, so the holdout's timer stood at 00:00; the client counts it down from the start plus the task's limit, as retail. A player saw the holdout timer count down live on 2026-12-29; the rest of this check is not played. Fixed 2026-12-29 (tests ran, not played): a point spawner that spawns an encounter slice itself now runs as an encounter, so the guards of the tomb boss stand at their own retail places, not on the boss.",
               "proof": "tests"
             },
             {
