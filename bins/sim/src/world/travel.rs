@@ -71,6 +71,7 @@ use nw_bus::{
 };
 use nw_content::camps::default_camp;
 use nw_content::progression::{AZOTH_PROGRESSION, CAMPING_PROGRESSION};
+use nw_content::town_props::PlotDoors;
 use nw_messages::facet::component as player_component;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::travel::{
@@ -734,9 +735,9 @@ impl SimWorld {
             TravelClientMsg::SetCampSkin { skin, .. } => self.set_camp_skin(entity, number, skin),
             TravelClientMsg::EnterPlot { facet, .. } => {
                 self.note_house_visit(entity, facet);
-                self.enter_plot(entity, number);
+                self.enter_plot(entity, number, now_ms);
             }
-            TravelClientMsg::ExitPlot { plot, .. } => self.exit_plot(entity, &plot),
+            TravelClientMsg::ExitPlot { plot, .. } => self.exit_plot(entity, &plot, now_ms),
             TravelClientMsg::BuyHome { .. } => self.buy_home(entity, number),
             TravelClientMsg::AbandonHome { .. } => self.abandon_home(entity, number),
             TravelClientMsg::ResetCooldown { plot, .. } => {
@@ -1724,7 +1725,7 @@ impl SimWorld {
             kind::HOUSING_QUICK_ENTER => {
                 self.note_plot(entity, request.target);
                 self.send_travel(entity, &[accepted]);
-                self.enter_plot(entity, number);
+                self.enter_plot(entity, number, now_ms);
             }
             kind::HOUSING_EXIT => {
                 let unnamed = gather_answer(number, request, EXITED, &[]);
@@ -1743,30 +1744,64 @@ impl SimWorld {
         }
     }
 
-    /// Player `number` enters the house of its last housing interaction: the loading screen
-    /// and the end of the channel (retail 3951 and 3696, 30 to 90 ms after the call).
-    fn enter_plot(&mut self, entity: Entity, number: u64) {
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+    /// Player `number` enters the house of its last housing interaction at `now_ms`: the
+    /// loading screen and the end of the channel (retail 3951 and 3696, 30 to 90 ms after the
+    /// call), then the body stands at the plot's enter place ([`PlotDoors::enter`]); a plot
+    /// without doors keeps the body where it is. Observed (`Hive house plot`, retail recording):
+    /// after the 544 at 130.69 s came the 3951 (130.73 s) and the 3696 (130.77 s), and the own
+    /// place moved 2.5 m to the enter place in the state at 130.83 s, with no other message.
+    fn enter_plot(&mut self, entity: Entity, number: u64, now_ms: u64) {
+        let plot = self.world.get_mut::<Player>(entity).and_then(|mut player| {
             player.travel.inside = player.travel.plot;
             player.travel.due.housing = true;
-        }
+            player.travel.plot
+        });
         self.send_loading_screen(entity, number);
+        let enter = plot.and_then(|plot| self.plot_door(entity, &plot, |doors| doors.enter));
+        if let Some(enter) = enter {
+            self.place_player(entity, enter, None, Placement::Stand, now_ms);
+        }
     }
 
-    /// The player leaves the house it is in; outside one nothing changes. The client may name no
-    /// plot. Observed: 5 of 11 retail leaves name none (`Hive house plot` 1782815139593,
-    /// `enter_into_a_disabled_house` 1783297553299), the state goes out 0.1 s later, and a
-    /// loading screen comes only with the next entry
-    fn exit_plot(&mut self, entity: Entity, plot: &PlotRef) {
+    /// Where the house of plot `raw` puts player `entity`, as `door` picks the enter or the
+    /// exit place of the plot's doors; `None` for a plot the level does not have or one
+    /// without doors.
+    fn plot_door(
+        &self,
+        entity: Entity,
+        raw: &[u8; RAW_ID_LEN],
+        door: fn(&PlotDoors) -> [f32; 3],
+    ) -> Option<Position> {
+        let near = self.world.get::<Body>(entity)?.motion.position();
+        let plot = self
+            .content
+            .travel
+            .plot(id_of_raw(raw), [near.x, near.y, near.z])?;
+        let [x, y, z] = door(self.content.town_props.plot_doors(plot.position)?);
+        Some(Position { x, y, z })
+    }
+
+    /// The player leaves the house it is in at `now_ms` and stands at the exit place of that
+    /// plot ([`PlotDoors::exit`]; a plot without doors keeps the body where it is); outside one
+    /// nothing changes. The client may name no plot. Observed: 5 of 11 retail leaves name none
+    /// (`Hive house plot` 1782815139593, `enter_into_a_disabled_house` 1783297553299), the state
+    /// goes out 0.1 s later, and a loading screen comes only with the next entry. Observed
+    /// (`Hive house plot`): after each of the 5 leaves (2149 at 63.34, 97.09, 123.39, 196.59 and
+    /// 221.19 s, the last one naming no plot) the own place moved to the exit place in the next
+    /// state, 70 to 90 ms later, with no other message.
+    fn exit_plot(&mut self, entity: Entity, plot: &PlotRef, now_ms: u64) {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        if player.travel.inside.is_none() {
+        let Some(inside) = player.travel.inside else {
             return;
-        }
+        };
         player.travel.named_home(plot);
         player.travel.inside = None;
         player.travel.due.housing = true;
+        if let Some(exit) = self.plot_door(entity, &inside, |doors| doors.exit) {
+            self.place_player(entity, exit, None, Placement::Stand, now_ms);
+        }
     }
 
     /// The client's loading screen and the end of the channel, ahead of a move: the client
@@ -4179,6 +4214,106 @@ mod tests {
         );
         let player = world.world.get::<Player>(entity).expect("player");
         assert!(player.travel.home(&PLOT).is_some(), "it can buy it after");
+    }
+
+    /// Where the test plot's house puts a player that enters it and one that leaves it (the
+    /// retail Hive house plot's places, moved to [`HERE`]: 1.7 m and 2.2 m off the slice).
+    const ENTER_AT: [f32; 3] = [START_X - 1.66, 10.41, 50.32];
+    const EXIT_AT: [f32; 3] = [START_X + 2.19, 11.52, 50.0];
+
+    /// The test world's plot with the doors [`ENTER_AT`] and [`EXIT_AT`].
+    fn with_plot_doors(world: &mut SimWorld) {
+        let [ex, ey, ez] = ENTER_AT;
+        let [ox, oy, oz] = EXIT_AT;
+        let [px, py, pz] = HERE;
+        Arc::make_mut(&mut world.content).town_props =
+            nw_content::town_props::TownProps::parse(&format!(
+                r#"{{"props": [], "plots": [{{"level": "test", "at": [{px}, {py}, {pz}],
+                    "enter": [{ex}, {ey}, {ez}], "exit": [{ox}, {oy}, {oz}]}}]}}"#
+            ))
+            .expect("plot doors");
+    }
+
+    /// The body place of `entity`.
+    fn body_place(world: &SimWorld, entity: Entity) -> [f32; 3] {
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        [at.x, at.y, at.z]
+    }
+
+    /// The client's enter puts the body at the plot's enter place after the loading screen,
+    /// and the leave, which names no plot, at its exit place with no loading screen (retail
+    /// `Hive house plot`: (6370.34, 8400.41) in, (6374.19, 8401.52) out, every time).
+    #[test]
+    fn a_house_puts_the_player_at_its_enter_place_and_its_exit_place() {
+        let (mut world, entity) = at_purchase_screen(TIER_2_COST);
+        with_plot_doors(&mut world);
+        travel_answers(&mut world, NOW);
+        let before = body_place(&world, entity);
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::EnterPlot {
+                header,
+                id: [0; RAW_ID_LEN],
+                facet: NO_PHASED_ENTITY,
+            },
+            NOW + 1,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 1)), TRANSITION);
+        assert_ne!(before, ENTER_AT);
+        assert_eq!(body_place(&world, entity), ENTER_AT, "in the house");
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::ExitPlot {
+                header,
+                plot: PlotRef {
+                    id: [0; RAW_ID_LEN],
+                    facet: NO_PHASED_ENTITY,
+                    extra: 0,
+                },
+            },
+            NOW + 2,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 2)), 0);
+        assert_eq!(body_place(&world, entity), EXIT_AT, "out of the house");
+    }
+
+    /// A plot without doors keeps the body where it stands on the way in and out; a leave
+    /// outside a house does not move it either.
+    #[test]
+    fn a_plot_without_doors_keeps_the_body_where_it_stands() {
+        let (mut world, entity) = at_purchase_screen(TIER_2_COST);
+        travel_answers(&mut world, NOW);
+        let outside_leave = |header| TravelClientMsg::ExitPlot {
+            header,
+            plot: plot_ref(),
+        };
+        let before = body_place(&world, entity);
+        housing_call(&mut world, outside_leave, NOW + 1);
+        assert_eq!(
+            body_place(&world, entity),
+            before,
+            "a leave outside a house"
+        );
+        housing_call(
+            &mut world,
+            |header| TravelClientMsg::EnterPlot {
+                header,
+                id: [0; RAW_ID_LEN],
+                facet: NO_PHASED_ENTITY,
+            },
+            NOW + 2,
+        );
+        assert_eq!(plot_transitions(&answers(&mut world, NOW + 2)), TRANSITION);
+        assert_eq!(body_place(&world, entity), before, "in");
+        housing_call(&mut world, outside_leave, NOW + 3);
+        assert_eq!(body_place(&world, entity), before, "out");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.travel.inside, None);
     }
 
     #[test]
