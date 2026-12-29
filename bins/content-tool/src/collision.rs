@@ -93,6 +93,7 @@ use nw_world::collision::{
 use nw_world::collision::{GapTeleport, SolidsTurn, StateTimeline, TimedSolids};
 use nw_world::collision_index::CollisionIndex;
 use nw_world::dungeon_scripts::{DungeonScripts, DungeonScriptsError};
+use nw_world::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline, prism_walls};
 use nw_world::level_script::{
     ClipAction, DETECTION_OFFSET_NAME, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME, LevelScriptError,
     TIMELINE_ASSET_NAME, TIMELINE_TYPE, TimelineLayer, asset, timeline_asset_layers,
@@ -595,7 +596,8 @@ enum ShapeSource {
     MeshPath(String),
     /// The rigid body's own query shape, placed in the entity's space.
     Own(Geometry, Affine),
-    /// An engine primitive collider's shape, in the entity's space at the entity's scale.
+    /// An engine shape component's shape, in the entity's space at the entity's scale: a
+    /// primitive collider's, or the polygon prism that a rigid body takes ([`BY_POLYGON_PRISM`]).
     Engine(Geometry),
 }
 
@@ -665,7 +667,8 @@ struct SliceSolids {
     /// Each slice its spawners place.
     spawns: Vec<Spawn>,
     /// Solid entities whose query shape is of a kind no slice of the build uses with a rigid
-    /// body (`QueryShapePoint`, `QueryShapePolygonPrismTEMP`).
+    /// body (`QueryShapePoint`, `QueryShapePolygonPrismTEMP`), and rigid bodies of
+    /// [`BY_POLYGON_PRISM`] whose entity has no polygon prism that reads.
     unread: usize,
     /// Entities with a rigid body, or an engine collider with static physics, that do not
     /// activate as the level loads.
@@ -768,6 +771,8 @@ struct SliceEntity {
     nav_mark: Option<NavMarkRead>,
     /// Its timeline components.
     timelines: Vec<TimelineRead>,
+    /// Its polygon prism shape component's outline.
+    prism: Option<PrismOutline>,
 }
 
 /// The engine collider components of an entity.
@@ -802,6 +807,17 @@ struct NavMarkRead {
 
 /// `m_collisionType` 0: a physics asset, the body's own or else its mesh's.
 const BY_ASSET: u64 = 0;
+/// `m_collisionType` 3: the walls of the polygon prism of the body's own entity
+/// ([`prism_walls`]), whatever physics asset the body names. Observed: the client's enum `CollisionType` (`{382C284B-70CB-4A5D-A5EC-
+/// BD753DBD1EAC}`, `data/client-tables/enums.jsonl`) names 0 `Asset`, 1 `Shape`, 2
+/// `ShapeProvider` and 3 `PolygonPrismCollision`. Observed (VM 2026-12-28, client trace): the
+/// client stood 0.41 m (its capsule radius) off an edge of the `Prism` entity of the house plots
+/// `cityb_house_address_003` and `_007` (filter `PlayerOnlyCollision`, `m_collisionType` 3,
+/// `m_rnrAsset` the shared `housingplotmaster.rnr`) and slid along it, where the server had no
+/// solid and walked onto the porch. Walls only, no cap or floor: Observed (the same trace), the
+/// client moved between the walls of `_007` and was never put out of them
+/// ([`nw_world::effect_areas::prism_walls`]).
+const BY_POLYGON_PRISM: u64 = 3;
 
 /// A `GameRigidBodyComponent`'s configuration.
 #[derive(Debug, Clone)]
@@ -1165,6 +1181,7 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 entity.engine.static_off = true;
             }
         }
+        POLYGON_PRISM_TYPE => entity.prism = prism_outline(component).ok().flatten(),
         types::MESH_COLLIDER => entity.engine.mesh_collider = true,
         types::PRIMITIVE_COLLIDER => entity.engine.primitive_collider = true,
         types::BOX_SHAPE | types::SPHERE_SHAPE | types::CYLINDER_SHAPE | types::CAPSULE_SHAPE => {
@@ -1475,7 +1492,17 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         if !solid_for.any() {
             continue;
         }
-        let source = if let Some(rnr) = body.rnr {
+        let source = if body.shape_by == BY_POLYGON_PRISM {
+            let prism = entity
+                .prism
+                .as_ref()
+                .and_then(|outline| prism_walls(&outline.corners, outline.height));
+            if prism.is_none() {
+                solids.unread += 1;
+                continue;
+            }
+            prism.map(ShapeSource::Engine)
+        } else if let Some(rnr) = body.rnr {
             Some(ShapeSource::Rnr(rnr))
         } else if let Some(shape) = &body.shape {
             let own = query_shape(shape, body.centre, names);
@@ -2305,7 +2332,7 @@ pub enum ShapeOrigin {
     VariantMesh,
     /// Its rigid body's own query shape.
     Own,
-    /// Its engine primitive collider's shape.
+    /// Its entity's engine shape: a primitive collider's, or a rigid body's polygon prism.
     Engine,
 }
 
@@ -5436,6 +5463,76 @@ mod tests {
         assert_eq!(slice.tagged[0].2, None);
     }
 
+    /// The `Prism` entity of a house plot: its rigid body names the shared plot asset, and its
+    /// kind takes the walls of the polygon prism of its own entity (`cityb_house_address_003`:
+    /// 14 corners, 11.16 m high; here a square).
+    #[test]
+    fn a_rigid_body_of_the_polygon_prism_kind_takes_its_entity_s_prism_walls() {
+        const HEIGHT_M: f32 = 11.16;
+        const CORNERS: [[f32; 2]; 4] = [[-6.6, -4.8], [4.7, -4.8], [4.7, 4.7], [-6.6, 4.7]];
+        let names = Names::new();
+        let filters = player_filters("PlayerOnlyCollision");
+        let body = component(
+            types::GAME_RIGID_BODY,
+            vec![list(
+                "m_configuration",
+                vec![
+                    string("m_strFilter", "PlayerOnlyCollision"),
+                    element(
+                        "m_collisionType",
+                        [0; 16],
+                        u32::try_from(BY_POLYGON_PRISM)
+                            .expect("a kind")
+                            .to_be_bytes()
+                            .to_vec(),
+                        Vec::new(),
+                    ),
+                    asset("m_rnrAsset", 5, 0),
+                ],
+            )],
+        );
+        let corners = CORNERS
+            .iter()
+            .map(|[x, y]| {
+                let bytes = [x.to_be_bytes(), y.to_be_bytes()].concat();
+                element(
+                    "element",
+                    nw_world::effect_areas::VECTOR2_TYPE,
+                    bytes,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let prism = component(
+            POLYGON_PRISM_TYPE,
+            vec![list(
+                "Configuration",
+                vec![list(
+                    "PolygonPrism",
+                    vec![list(
+                        "element",
+                        vec![
+                            float("Height", HEIGHT_M),
+                            list("VertexContainer", vec![list("Vertices", corners)]),
+                        ],
+                    )],
+                )],
+            )],
+        );
+        let with_prism = slice_solids(&one_entity(vec![body.clone(), prism]), &names, &filters);
+        assert_eq!(with_prism.bodies.len(), 1);
+        assert_eq!(
+            with_prism.bodies[0].source,
+            Some(ShapeSource::Engine(
+                prism_walls(&CORNERS, HEIGHT_M).expect("a prism")
+            )),
+            "the prism's walls, not the shared physics asset"
+        );
+        let without_prism = slice_solids(&one_entity(vec![body]), &names, &filters);
+        assert!(without_prism.bodies.is_empty());
+        assert_eq!(without_prism.unread, 1);
+    }
+
     /// the light bridge: its kind takes the mesh, and a box of 4,000 m still lies next to it
     #[test]
     fn a_slice_that_spawns_later_drops_a_leftover_box() {
@@ -5690,6 +5787,146 @@ mod tests {
         assert_eq!(flatten_shapes(&compound, &IDENTITY_AFFINE, &mut out), 1);
         assert_eq!(out.len(), 1);
         assert_eq!([out[0].0[0][3], out[0].0[2][3]], [4.0, 1.0]);
+    }
+
+    /// One stop of a live client at a wall of a house plot's prism.
+    #[cfg(feature = "local-data")]
+    struct PrismStop {
+        /// The plot's slice.
+        slice: &'static str,
+        /// Where the client's feet stood, from the client trace.
+        feet: [f32; 3],
+        /// The wall's normal there, away from the wall toward the feet.
+        away: [f32; 2],
+    }
+
+    /// The stops of the client trace (VM 2026-12-28): the client stood 0.41 to 0.43 m off a
+    /// wall of the `Prism` entities of two plots of South Windsward, from outside at
+    /// 20:21:56Z (`_003`), 20:24:08Z and 20:24:39Z (`_007`, lower prism) and from inside at
+    /// 20:25:00Z (`_007`, upper prism).
+    #[cfg(feature = "local-data")]
+    const PRISM_STOPS: [PrismStop; 4] = [
+        PrismStop {
+            slice: "slices/housing/plots/southwindsward/cityb_house_address_003.dynamicslice",
+            feet: [9359.12, 2742.16, 87.67],
+            away: [-0.9621, 0.2728],
+        },
+        PrismStop {
+            slice: "slices/housing/plots/southwindsward/cityb_house_address_007.dynamicslice",
+            feet: [9377.46, 2744.24, 88.18],
+            away: [-0.1067, 0.9943],
+        },
+        PrismStop {
+            slice: "slices/housing/plots/southwindsward/cityb_house_address_007.dynamicslice",
+            feet: [9377.94, 2744.28, 88.78],
+            away: [-0.1067, 0.9943],
+        },
+        PrismStop {
+            slice: "slices/housing/plots/southwindsward/cityb_house_address_007.dynamicslice",
+            feet: [9381.52, 2728.115, 94.34],
+            away: [0.9826, 0.1859],
+        },
+    ];
+
+    /// The installed prisms of the house plots, at the places their spawn cards give, stop a
+    /// player's capsule that walks into their walls where the live client stopped, from
+    /// outside and from inside, and put no player between their walls out of them.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_installed_plot_prisms_stop_a_player_where_its_client_stopped() {
+        use nw_messages::{BundleMember, MemberState};
+        use nw_sim_core::character::{CapsuleShape, FreeSteps, slide_along_solids};
+        use nw_sim_core::{Ground, LevelGround, NoGround, Position};
+        /// How far the walk starts off the stop and ends past it, m.
+        const WALK_M: f32 = 0.3;
+        /// How far the capsule may stop off the client's stop, m (the trace's spread).
+        const STOP_SLACK_M: f32 = 0.02;
+        let index = PakIndex::open(&nw_formats::local_data::game_dir()).expect("paks");
+        let filters = CollisionFilters::of(
+            &stream_of(
+                COLLISION_FILTERS_ENTRY,
+                &index.read(COLLISION_FILTERS_ENTRY).expect("filters"),
+            )
+            .expect("filters"),
+        );
+        let filters = SolidFilters {
+            player: filters.blocking(PLAYER_FILTER).expect("player filters"),
+            ai: HashSet::new(),
+        };
+        let props = nw_content::town_props::TownProps::load(
+            &nw_content::layout::repo_layout(),
+            nw_content::layout::TOWN_PROPS,
+        )
+        .expect("town props");
+        for stop in &PRISM_STOPS {
+            let prop = props
+                .iter()
+                .find(|prop| prop.slice.as_deref() == Some(stop.slice))
+                .expect("the plot's prop");
+            let place = prop
+                .members
+                .iter()
+                .find_map(|bytes| match BundleMember::read_from(bytes).ok()?.0.state {
+                    MemberState::Position(place) => Some(place),
+                    _ => None,
+                })
+                .expect("a place state");
+            let at = place.position.expect("a position");
+            let card = place_of(
+                place.rotation.expect("a turn").quaternion(),
+                1.0,
+                [at.x, at.y, at.z()],
+            );
+            let root = crate::town_stations::entry_root(&index, stop.slice).expect("slice");
+            let prisms: Vec<(Geometry, Affine)> = slice_solids(&root, &Names::new(), &filters)
+                .bodies
+                .into_iter()
+                .filter_map(|body| match body.source {
+                    Some(ShapeSource::Engine(geometry)) => {
+                        Some((geometry, compose(&card, &body.place)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!prisms.is_empty(), "{}: its prisms", stop.slice);
+            let (geometries, places): (Vec<_>, Vec<_>) = prisms.into_iter().unzip();
+            let ground = LevelGround::new(
+                NoGround,
+                std::sync::Arc::new(CollisionIndex::new(LevelCollision {
+                    geometries,
+                    bodies: (0u32..)
+                        .zip(places)
+                        .map(|(geometry, place)| Body { geometry, place })
+                        .collect(),
+                    ..LevelCollision::default()
+                })),
+            );
+            let [x, y, z] = stop.feet;
+            let [ax, ay] = stop.away;
+            let off = |metres: f32| Position {
+                x: x + ax * metres,
+                y: y + ay * metres,
+                z,
+            };
+            let from = off(WALK_M);
+            assert!(!ground.inside_solid(from), "{}: no push out", stop.slice);
+            let end = slide_along_solids(
+                &ground,
+                from,
+                off(-WALK_M),
+                CapsuleShape::Default,
+                FreeSteps::Low,
+                None,
+                None,
+            )
+            .end;
+            let gap_m = (end.x - x) * ax + (end.y - y) * ay;
+            assert!(
+                gap_m.abs() <= STOP_SLACK_M,
+                "{}: stopped {gap_m} m off the client at {end:?}",
+                stop.slice
+            );
+        }
     }
 
     /// The level of the origins test: the tutorial, a small level without distribution rows.

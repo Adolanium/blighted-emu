@@ -563,33 +563,58 @@ fn effect_list(
 }
 
 /// The closed mesh of a polygon prism with the corners `corners` (in its entity's plane) and
-/// the height `height` (up from the plane): the two rings of corners, a fan of triangles on each
-/// cap and two on each side. A fan of a simple polygon covers each inside point an odd number of
-/// times, so [`mesh_contains`] holds for a polygon that is not convex too.
+/// the height `height` (up from the plane): its walls ([`prism_walls`]) and a fan of triangles
+/// on each cap. A fan of a simple polygon covers each inside point an odd number of times, so
+/// [`mesh_contains`] holds for a polygon that is not convex too.
 pub fn prism_mesh(corners: &[[f32; 2]], height: f32) -> Option<Geometry> {
+    let (points, mut triangles) = prism_rings(corners, height)?;
+    let count = ring_size(corners)?;
+    for corner in 1..count - 1 {
+        triangles.push([0, corner + 1, corner]);
+        triangles.push([count, count + corner, count + corner + 1]);
+    }
+    Some(Geometry::Mesh { points, triangles })
+}
+
+/// The walls of a polygon prism with the corners `corners` and the height `height`, as in
+/// [`prism_mesh`], with no cap at the top or the bottom: an open mesh, so a body between its
+/// walls is not inside a solid. Observed (VM 2026-12-28, client trace, the house plot
+/// `cityb_house_address_007` and its two prisms of `m_collisionType` 3): the client moved
+/// 613 frames between the walls and was never put out of them; it went up the stairs through
+/// the top of the lower prism (z 92.99) and the bottom of the upper one (z 92.89) with no
+/// stop; and it stood 0.42 m (its capsule radius) off a wall of the upper prism from inside.
+pub fn prism_walls(corners: &[[f32; 2]], height: f32) -> Option<Geometry> {
+    let (points, triangles) = prism_rings(corners, height)?;
+    Some(Geometry::Mesh { points, triangles })
+}
+
+/// The number of corners of one ring of a prism; `None` when the rings of both ends do not take
+/// a `u16` index.
+fn ring_size(corners: &[[f32; 2]]) -> Option<u16> {
+    u16::try_from(corners.len())
+        .ok()
+        .filter(|count| count.checked_mul(2).is_some())
+}
+
+/// The two rings of corners of a prism (the plane's, then the top's) and the two triangles of
+/// each side between them; `None` for fewer than [`MIN_CORNERS`] corners or no height.
+fn prism_rings(corners: &[[f32; 2]], height: f32) -> Option<(Vec<Vec3>, Vec<[u16; 3]>)> {
     if corners.len() < MIN_CORNERS || height <= 0.0 {
         return None;
     }
-    // Both rings' corners take a `u16` index.
-    let count = u16::try_from(corners.len())
-        .ok()
-        .filter(|count| count.checked_mul(2).is_some())?;
+    let count = ring_size(corners)?;
     let points: Vec<Vec3> = corners
         .iter()
         .map(|[x, y]| [*x, *y, 0.0])
         .chain(corners.iter().map(|[x, y]| [*x, *y, height]))
         .collect();
     let mut triangles = Vec::new();
-    for corner in 1..count - 1 {
-        triangles.push([0, corner + 1, corner]);
-        triangles.push([count, count + corner, count + corner + 1]);
-    }
     for corner in 0..count {
         let next = (corner + 1) % count;
         triangles.push([corner, next, count + next]);
         triangles.push([corner, count + next, count + corner]);
     }
-    Some(Geometry::Mesh { points, triangles })
+    Some((points, triangles))
 }
 
 /// Whether `local` is inside the closed mesh of `points` and `triangles`: a ray from it straight
@@ -1056,6 +1081,61 @@ mod tests {
         });
         assert!(moved.bounds().holds([2.0, 8.0, LIFT_M + 1.0]));
         assert!(!moved.bounds().holds([2.0, 8.0, 1.0]));
+    }
+
+    /// The walls of a polygon prism are the sides of its closed mesh with no cap: a body
+    /// between them is in no solid, and a line from inside out meets a wall.
+    #[test]
+    fn a_prism_s_walls_hold_no_inside_and_stop_a_line_out() {
+        use crate::collision::{Body, LevelCollision};
+        use crate::collision_index::CollisionIndex;
+        const HEIGHT_M: f32 = 6.4;
+        const SIDE_M: f32 = 4.0;
+        const SIDES: usize = 4;
+        const TRIANGLES_PER_SIDE: usize = 2;
+        let corners = [[0.0, 0.0], [SIDE_M, 0.0], [SIDE_M, SIDE_M], [0.0, SIDE_M]];
+        let walls = prism_walls(&corners, HEIGHT_M).expect("walls");
+        let closed = prism_mesh(&corners, HEIGHT_M).expect("a prism");
+        let (
+            Geometry::Mesh {
+                points: wall_points,
+                triangles: wall_triangles,
+            },
+            Geometry::Mesh { points, triangles },
+        ) = (&walls, &closed)
+        else {
+            panic!("two meshes");
+        };
+        assert_eq!(wall_points, points, "the same rings");
+        assert_eq!(wall_triangles.len(), SIDES * TRIANGLES_PER_SIDE);
+        assert_eq!(
+            &triangles[..wall_triangles.len()],
+            wall_triangles.as_slice(),
+            "the closed mesh is the walls and its caps"
+        );
+        let level = |geometry: Geometry| {
+            CollisionIndex::new(LevelCollision {
+                geometries: vec![geometry],
+                bodies: vec![Body {
+                    geometry: 0,
+                    place: IDENTITY_AFFINE,
+                }],
+                ..LevelCollision::default()
+            })
+        };
+        let middle = [SIDE_M / 2.0, SIDE_M / 2.0, 1.0];
+        let open = level(walls);
+        assert!(!open.contains(middle), "between the walls");
+        assert!(level(closed).contains(middle), "inside the closed prism");
+        let hit = open
+            .raycast(middle, [SIDE_M * 2.0, SIDE_M / 2.0, 1.0])
+            .expect("a wall");
+        assert!((hit.point[0] - SIDE_M).abs() < 1e-4, "{hit:?}");
+        assert!(
+            prism_walls(&corners[..2], HEIGHT_M).is_none(),
+            "two corners"
+        );
+        assert!(prism_walls(&corners, 0.0).is_none(), "no height");
     }
 
     /// a boxed area of a slice that stands turned: the box around it where it stands
