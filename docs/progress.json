@@ -7964,6 +7964,18 @@
               "proof": "tests"
             },
             {
+              "check": "A house plot's walls stop a player at the porch rail, as on retail: a jump no longer gets a player into a house without the house menu (2026-12-28, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Entering a house puts the player at the plot's enter point, and leaving puts the player at its exit point, as on retail (2026-12-28, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Mobs and the walls of a house plot: today the walls stop mobs too; whether retail mobs can go into a plot is not proven (2026-12-28).",
+              "proof": "none"
+            },
+            {
               "check": "Live test with the game client: the purchase screen, the furniture placement view, a furniture move, trophies, travel home, a visit of another player's house.",
               "proof": "none"
             },
@@ -8510,5 +8522,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-28",
-  "lastCommit": "d45f0030"
+  "lastCommit": "64270c6f"
 }
