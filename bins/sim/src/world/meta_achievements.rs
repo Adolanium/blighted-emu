@@ -242,10 +242,13 @@ impl SimWorld {
                 for (_, pending) in &mut player.meta.completed {
                     *pending = false;
                 }
-                // Observed in 25810808 metaachievements.luac: OnClaimRewards (923)
-                // requests a summary and leaves pendingMetaAchievementData in place.
-                // OnReceiveRewardPendingMetaAchievements (836) clears it for an
-                // empty list. Unknown whether retail sends 3802 after every clear.
+                // Observed, retail: each of the 18 retail 3227 calls (17 ledgers) got an
+                // empty 3802 on the call's header 20 to 155 ms later, before the 1679 of
+                // the 3092 sent with it (claim_achievement_titles, 2026-06-13 19:53:23.724
+                // UTC: +39 ms; Playthrough_Part_05: two clears 60 s apart, both answered).
+                // The client needs it: OnClaimRewards (client Lua metaachievements.lua)
+                // keeps pendingMetaAchievementData; OnReceiveRewardPendingMetaAchievements
+                // empties it on a list without title rewards.
                 ServerMessage::PendingMetaAchievements(PendingMetaAchievementsMsg {
                     header,
                     achievements: Vec::new(),
@@ -648,6 +651,8 @@ mod tests {
                 achievements: vec![first],
             })
         );
+        // Retail answers every clear, a second one too, with an empty 3802 on the call's
+        // header (Playthrough_Part_05: two 3227 calls 60 s apart, each got `<header>00`).
         for _ in 0..2 {
             world.meta_achievement_call(
                 &connection(PLAYER),

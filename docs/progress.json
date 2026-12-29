@@ -5445,7 +5445,7 @@
               "proof": "bots"
             },
             {
-              "check": "A clear request sends an empty pending reward list on the same component, including a repeated clear. A later lookup and the saved state agree (2026-12-29, tests only).",
+              "check": "A clear request sends an empty pending reward list on the same component, including a repeated clear, as retail answered all 18 clears in the captures. A later lookup and the saved state agree (2026-12-29, tests only).",
               "proof": "tests"
             },
             {
