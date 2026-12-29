@@ -4777,7 +4777,7 @@
               "proof": "tests"
             },
             {
-              "check": "The journal keeps the full count of casts, hooks, reels and catches when a fishing task finishes. In Undreamed Shores all three repeated steps still show three on resume (2026-12-29, tests only).",
+              "check": "The journal keeps the full count of casts, hooks, reels and catches when a fishing task finishes. In Undreamed Shores all three repeated steps still show three on resume (2026-12-28, tests only).",
               "proof": "tests"
             },
             {
@@ -5453,7 +5453,7 @@
               "proof": "tests"
             },
             {
-              "check": "A title earned during play keeps the player's social component address when the account update finishes outside the world thread (2026-12-29, tests only).",
+              "check": "A title earned during play keeps the player's social component address when the account update finishes outside the world thread (2026-12-28, tests only).",
               "proof": "tests"
             },
             {
@@ -5465,7 +5465,7 @@
               "proof": "bots"
             },
             {
-              "check": "A clear request sends an empty pending reward list on the same component, including a repeated clear, as retail answered all 18 clears in the captures. A later lookup and the saved state agree (2026-12-29, tests only).",
+              "check": "A clear request sends an empty pending reward list on the same component, including a repeated clear, as retail answered all 18 clears in the captures. A later lookup and the saved state agree (2026-12-28, tests only).",
               "proof": "tests"
             },
             {
@@ -5860,7 +5860,7 @@
               "proof": "tests"
             },
             {
-              "check": "Closing the bait window keeps it closed when the bait choice and the close arrive in either order. A repeated cancel preserves the bait and a new press after acknowledgement opens the window again (2026-12-29, tests only).",
+              "check": "Closing the bait window keeps it closed when the bait choice and the close arrive in either order. A repeated cancel preserves the bait and a new press after acknowledgement opens the window again (2026-12-28, tests only).",
               "proof": "tests"
             },
             {
@@ -8087,6 +8087,7 @@
     }
   ],
   "nextSteps": [
+    "**Titles, rewards and fishing (2026-12-28):** a live check: earn a title in play and see its unlock note, claim a reward and open the achievements window again, finish the fishing quest steps and read the journal counts, choose a bait and see the window stay closed.",
     "**Start beach pick (2026-12-28):** a live check with two players: a new character must land on the beach of its friend, and the Windsward beach must have no \"You cannot access this area\" message. The Steam part needs a Steam web key for the social service. A capture of the client message that sends its Steam friends (6657, never recorded) would show whether retail gets the list from the client.",
     "**Capture list from the play of 2026-12-28 (no proof yet, no change made):** the client leaves the ice gauntlet Ice Storm aim, a sprint start with the ice gauntlet and a longsword attack end one or more records before the server; the client does not move itself in a flail Blast right after Defensive Strike or in the sword leap near a mob. A client trace that writes the values the script reads for each record is needed. The upper body flinch take-overs after mob hits are the client's own (`FUN_14486c3b0`).",
     "**Play check of the fix batch of 2026-12-27 (tests ran, not played).**\n\n- Mobs: lions hit only when they are close, damage taken at level 70, gorillas and lions land where they pounce.\n- Weapons: hammer Q and R damage numbers, ability cooldown timers, the splitting grenade.\n- Quests: the mount quest at level 20, the hunt reward, the event goal text, the glyph lock page.\n- Network: the network warning pop-up, rollbacks at the water's edge and after an admin teleport.",
@@ -8128,6 +8129,7 @@
     "**Target lock pick on retail:** our first lock takes the nearest mob inside a small circle around the crosshair, as the client code does (`FUN_142c8b350`). Check it on retail: stand near 2 mobs close together, aim at the farther one, lock."
   ],
   "done": [
+    "**Titles, rewards and fishing (2026-12-28):** a title earned in play now goes to the right player, a reward clear gets an empty reward list back as on retail, a done fishing step keeps its full count in the journal, and choosing a bait no longer opens the bait window again. Tests only.",
     "**Start beach pick (2026-12-28):** a new character now leaves the tutorial onto the beach with the most of its friends (Steam and in-game), else the one with fewer players, as the retail client code does; the level change names the Windsward area at Windsward. Tests only.",
     "**Fix batch and input time (2026-12-27):** fixes for damage of mobs at high level, lions and gorillas, hammer damage numbers, cooldown timers, the splitting grenade, the mount quest, the hunt reward, a glyph page and rollbacks; a player state now takes the time at which the input arrived. Tests only; not played live yet.",
     "**Boss and dungeon fights (2026-12-27):** raid and boss fights got their missing parts: helpers, breakable weak points, pools and mines, stages with rising water and lava, the relic of Lost Thorpe, fight marks and a fresh start after a lost fight. Tests only; not played live yet.",
@@ -8538,5 +8540,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-28",
-  "lastCommit": "64270c6f"
+  "lastCommit": "eeb5ac8c"
 }
