@@ -3,8 +3,8 @@
 //! counters its kills, gathers and deaths raise, the completed meta achievements in completion
 //! order, and the client's calls of the window: the summary (3092, answered by 1679), a tab's
 //! progress (3794, answered by 3800), the waiting rewards (843, answered by 3802) and their
-//! clearing (3227). A completion goes to the client as a 331 notice, and so does 75 % of a meta
-//! achievement whose `NotificationVerbosity` asks for it.
+//! clearing (3227, answered with an empty 3802). A completion goes to the client as a 331
+//! notice, and so does 75 % of a meta achievement whose `NotificationVerbosity` asks for it.
 //!
 //! What a meta achievement measures comes from `MetaAchievementData` ([`MetaKind`]): kills,
 //! gathers and deaths are counted here; the level, the categorical progression ranks, the
@@ -212,7 +212,7 @@ impl SimWorld {
         let answer = match *request {
             MetaAchievementRequest::Summary { header } => {
                 let summary = summary(&content, &self.achievement_rules, &player, header);
-                Some(ServerMessage::MetaAchievementSummary(summary))
+                ServerMessage::MetaAchievementSummary(summary)
             }
             MetaAchievementRequest::CategoryProgress { header, category } => {
                 let tab = content.meta_achievements.in_category(category);
@@ -233,24 +233,30 @@ impl SimWorld {
                     .filter(|rule| player.meta.is_completed(&rule.id))
                     .map(|rule| rule.crc)
                     .collect();
-                Some(ServerMessage::MetaAchievementProgress(
-                    MetaAchievementProgressMsg {
-                        header,
-                        progress,
-                        completed,
-                    },
-                ))
+                ServerMessage::MetaAchievementProgress(MetaAchievementProgressMsg {
+                    header,
+                    progress,
+                    completed,
+                })
             }
-            MetaAchievementRequest::ClearPending { .. } => {
+            MetaAchievementRequest::ClearPending { header, .. } => {
                 for (_, pending) in &mut player.meta.completed {
                     *pending = false;
                 }
-                None
+                // Observed, retail: each of the 18 retail 3227 calls (17 ledgers) got an
+                // empty 3802 on the call's header 20 to 155 ms later, before the 1679 of
+                // the 3092 sent with it (claim_achievement_titles, 2026-06-13 19:53:23.724
+                // UTC: +39 ms; Playthrough_Part_05: two clears 60 s apart, both answered).
+                // The client needs it: OnClaimRewards (client Lua metaachievements.lua)
+                // keeps pendingMetaAchievementData; OnReceiveRewardPendingMetaAchievements
+                // empties it on a list without title rewards.
+                ServerMessage::PendingMetaAchievements(PendingMetaAchievementsMsg {
+                    header,
+                    achievements: Vec::new(),
+                })
             }
         };
-        if let Some(answer) = answer {
-            send_now(&mut self.combat_messages, connection, &[answer]);
-        }
+        send_now(&mut self.combat_messages, connection, &[answer]);
     }
 
     /// The answer to 843: the completed meta achievements of player `entity` whose reward
@@ -671,13 +677,22 @@ mod tests {
                 achievements: vec![first],
             })
         );
-        world.meta_achievement_call(
-            &connection(PLAYER),
-            &MetaAchievementRequest::ClearPending {
-                header: HEADER,
-                flag: 0,
-            },
-        );
+        // Retail answers every clear, a second one too, with an empty 3802 on the call's
+        // header (Playthrough_Part_05: two 3227 calls 60 s apart, each got `<header>00`).
+        for _ in 0..2 {
+            world.meta_achievement_call(
+                &connection(PLAYER),
+                &MetaAchievementRequest::ClearPending {
+                    header: HEADER,
+                    flag: 0,
+                },
+            );
+            assert!(matches!(
+                &messages_to(&world.take_messages(), PLAYER)[..],
+                [ServerMessage::PendingMetaAchievements(none)]
+                    if none.header == HEADER && none.achievements.is_empty()
+            ));
+        }
         world.lookup(
             &connection(PLAYER),
             &LookupRequest::PendingMetaAchievements { header: HEADER },

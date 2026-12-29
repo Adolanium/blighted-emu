@@ -10,7 +10,10 @@
 //! |---|---|
 //! | 3092 `ServerRequestMetaAchievementsSummary` (header alone) | 1679 `ClientReceiveMetaAchievementsSummaryInformation` |
 //! | 3794 `ServerRequestMetaAchievementsProgressForCategory` (a tab) | 3800 `ClientReceiveMetaAchievementsProgress` |
-//! | 3227 `ServerRequestClearPendingMetaAchievements` (one byte) | none |
+//! | 3227 `ServerRequestClearPendingMetaAchievements` (one byte) | 3802 `ClientOnReceiveRewardPendingMetaAchievements`, empty |
+//!
+//! Observed, retail: all 18 retail 3227 calls (17 ledgers) got an empty 3802 on the call's header
+//! 20 to 155 ms later (claim_achievement_titles, 2026-06-13 19:53:23.724 UTC: +39 ms).
 //!
 //! The server also tells of a progress (331 `ClientOnChangedProgressStatus`) when a meta
 //! achievement completes (Observed, S8 ledger: 8 notices, each with the meta achievement's
@@ -347,6 +350,10 @@ mod tests {
     /// ledger with its last field zero (as five other characters sent it).
     const RETAIL_PROGRESS: &str = "0217d4ba960000000039a2230700000014013ecfe71e";
     const RETAIL_NOTICE: &str = "f4d196110000001400000000ffffffff0000000000000000";
+    /// Retail 3227 of claim_achievement_titles (2026-06-13 19:53:23.724 UTC) and the 3802 that
+    /// answered it 39 ms later: the same header, then a flag 0 and an empty list.
+    const RETAIL_CLEAR: &str = "f21c420b314bdcdfc3cf6424ec03f33200";
+    const RETAIL_CLEARED: &str = "f21c420b314bdcdfc3cf6424ec03f33200";
     /// 214 completed (`9603`, menus-linux 2026-09-12).
     const MANY: usize = 214;
     const MANY_PREFIX: [u8; 2] = [0x96, 0x03];
@@ -423,6 +430,18 @@ mod tests {
             of.header.target.wrapping_sub(of.header.entity),
             META_ACHIEVEMENT_COMPONENT
         );
+    }
+
+    #[test]
+    fn a_clear_is_answered_by_the_retail_empty_pending_list() {
+        let clear = MetaAchievementRequest::decode(CLEAR_PENDING_TYPE_INDEX, &hex(RETAIL_CLEAR))
+            .expect("a call")
+            .expect("reads");
+        let answer = crate::lookups::PendingMetaAchievementsMsg {
+            header: clear.header(),
+            achievements: Vec::new(),
+        };
+        assert_eq!(answer.encode().expect("encode"), hex(RETAIL_CLEARED));
     }
 
     #[test]
