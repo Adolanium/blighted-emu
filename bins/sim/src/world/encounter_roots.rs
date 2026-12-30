@@ -634,7 +634,7 @@ fn yaw_turn(half_yaw: f32) -> [f32; 4] {
 }
 
 /// The position state of component `component` at `at`, with the quaternion `turn`.
-fn turned_member(component: u64, at: [f32; 3], turn: [f32; 4]) -> BundleMember {
+pub(super) fn turned_member(component: u64, at: [f32; 3], turn: [f32; 4]) -> BundleMember {
     let [x, y, z] = at;
     BundleMember {
         component,

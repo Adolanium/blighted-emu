@@ -4797,6 +4797,14 @@
               "proof": "tests"
             },
             {
+              "check": "The Sirius jewel and the two rotating stones work in the game client (2026-12-30, live). A player placed the jewel, turned an aligned stone again and saw the glyphs light up when both stones aligned.",
+              "proof": "live"
+            },
+            {
+              "check": "The Mirador quest test keeps all three stones active at the map marker and requires their turns to finish the puzzle (2026-12-30, tests).",
+              "proof": "tests"
+            },
+            {
               "check": "Have-and-return items of quests drop as retail (2026-11-09, side quest captures): into the kill's loot bag, from containers at the task's chance, from quest objects, and go back at the turn-in.",
               "proof": "tests"
             },

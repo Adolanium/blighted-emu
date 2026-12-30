@@ -8,7 +8,8 @@
 //! Both have one slot. The loot tracker's child 0 is its `m_lootDataMap` in the replicated list
 //! form ([`FullList`]; reader `FUN_143728b00`, element `FUN_143728d60`), and its child 5 its
 //! `m_lootLimitDataMap` in the same form (reader `FUN_14377a810`: the list's version and count,
-//! then per entry a u32 key and the element `FUN_145ce8230`: u64, u64, u16, u8). Its other
+//! then per entry a u32 key and the element `FUN_145ce8230`: u64, u64, u16, u8). Child 3,
+//! `m_slayerScriptDataMap`, has the keyed map form (see the layout of 982). Its other
 //! children (`m_lootCollectibles`, ...) are not encoded here.
 //!
 //! The global storage has four children (constructor `FUN_142cf4be0`; proof
@@ -51,6 +52,8 @@ const WEIGHT_CHILD: u8 = 2;
 const SLOT_COUNT_CHILD: u8 = 3;
 /// The loot tracker's `m_lootDataMap`.
 const LOOT_DATA_CHILD: u8 = 0;
+/// Per-player Slayer states of level objects.
+const SLAYER_SCRIPT_CHILD: u8 = 3;
 /// The loot tracker's `m_lootLimitDataMap`.
 const LOOT_LIMIT_CHILD: u8 = 5;
 const LOOT_TRACKER_FIELD: &str = "loot tracker";
@@ -162,22 +165,56 @@ impl LootLimitEntry {
     }
 }
 
-/// The loot tracker: `m_lootDataMap` and `m_lootLimitDataMap`, each when sent.
+/// One value of `m_slayerScriptDataMap`. The client looks up both halves of
+/// the object's GdeRef to get its state (25810808, 0x1437599f0) and uses the
+/// adjacent time for the remaining duration (0x1437598b0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptData {
+    /// Script-defined state, e.g. the current position of a rotating stone.
+    pub state: u8,
+    /// Reset time in Unix nanoseconds.
+    pub reset_ns: u64,
+}
+
+impl ScriptData {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        Ok(Self {
+            state: reader.u8()?,
+            reset_ns: reader.u64()?,
+        })
+    }
+
+    fn write(writer: &mut Writer, data: &Self) -> Result<(), MessageError> {
+        writer.u8(data.state).u64(data.reset_ns);
+        Ok(())
+    }
+}
+
+/// The loot tracker's maps, each when sent.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LootTrackerState {
     /// The player's bags.
     pub loot: Option<FullList<TrackedLoot>>,
+    /// The player's Slayer script states by object.
+    pub scripts: Option<KeyedList<[u8; RAW_ID_LEN], ScriptData>>,
     /// The counts of the player's loot limits.
     pub limits: Option<FullList<LootLimitEntry>>,
 }
 
 impl LootTrackerState {
+    /// Keep the other maps when two changes share a player update.
+    pub fn merge(&mut self, later: Self) {
+        self.loot = later.loot.or(self.loot.take());
+        self.scripts = later.scripts.or(self.scripts.take());
+        self.limits = later.limits.or(self.limits.take());
+    }
+
     /// Reads the state from the bundle path.
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError`] when the body ends early, sets a child other than 0 and 5, or
-    /// a map is a delta.
+    /// Returns [`MessageError`] for an incomplete body, an unsupported child,
+    /// or a delta of the loot or limit map.
     pub fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut state = Self::default();
         read_slot_0(
@@ -188,6 +225,9 @@ impl LootTrackerState {
                 match child {
                     LOOT_DATA_CHILD => {
                         state.loot = Some(FullList::read(reader, TrackedLoot::read)?);
+                    }
+                    SLAYER_SCRIPT_CHILD => {
+                        state.scripts = Some(KeyedList::read(reader, ScriptData::read)?);
                     }
                     LOOT_LIMIT_CHILD => {
                         state.limits = Some(FullList::read(reader, LootLimitEntry::read)?);
@@ -213,6 +253,7 @@ impl LootTrackerState {
     pub fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         let mut present = [false; LOOT_TRACKER_CHILDREN as usize];
         present[usize::from(LOOT_DATA_CHILD)] = self.loot.is_some();
+        present[usize::from(SLAYER_SCRIPT_CHILD)] = self.scripts.is_some();
         present[usize::from(LOOT_LIMIT_CHILD)] = self.limits.is_some();
         let children = children_mask(&present);
         if children == 0 {
@@ -224,12 +265,15 @@ impl LootTrackerState {
             writer,
             children,
             LOOT_TRACKER_CHILDREN,
-            |writer, child| match (child, &self.loot, &self.limits) {
-                (LOOT_DATA_CHILD, Some(loot), _) => loot.write(writer, |writer, loot| {
+            |writer, child| match (child, &self.loot, &self.scripts, &self.limits) {
+                (LOOT_DATA_CHILD, Some(loot), _, _) => loot.write(writer, |writer, loot| {
                     loot.write(writer);
                     Ok(())
                 }),
-                (LOOT_LIMIT_CHILD, _, Some(limits)) => limits.write(writer, |writer, limit| {
+                (SLAYER_SCRIPT_CHILD, _, Some(scripts), _) => {
+                    scripts.write(writer, ScriptData::write)
+                }
+                (LOOT_LIMIT_CHILD, _, _, Some(limits)) => limits.write(writer, |writer, limit| {
                     limit.write(writer);
                     Ok(())
                 }),
@@ -406,6 +450,7 @@ mod tests {
                     rarity: 1,
                 }],
             }),
+            scripts: None,
             limits: None,
         }
     }
@@ -414,6 +459,35 @@ mod tests {
         let mut writer = Writer::new();
         state.write(&mut writer).expect("write");
         writer.finish()
+    }
+
+    #[test]
+    fn slayer_states_use_the_object_key_and_share_the_tracker_with_loot() {
+        let value = ScriptData {
+            state: 2,
+            reset_ns: 0x0102_0304_0506_0708,
+        };
+        let mut state = LootTrackerState {
+            scripts: Some(KeyedList::full(34_259, vec![(bag(), value)])),
+            ..LootTrackerState::default()
+        };
+        let body = bytes("01080001d32e0401b88319b3219d456295f52fb304838f5c020102030405060708");
+        assert_eq!(written(&state), body);
+        assert_eq!(
+            LootTrackerState::read(&mut Reader::new(&body)),
+            Ok(state.clone())
+        );
+        state.scripts = Some(KeyedList::Changes(vec![MapChange {
+            key: bag(),
+            version: Some(34_260),
+            value: Some(value),
+        }]));
+        state.merge(tracked(LOOT_TAKEN, 34_260, 0));
+        assert!(state.loot.is_some() && state.scripts.is_some());
+        let body = written(&state);
+        let mut reader = Reader::new(&body);
+        assert_eq!(LootTrackerState::read(&mut reader), Ok(state));
+        assert!(reader.is_empty());
     }
 
     #[test]

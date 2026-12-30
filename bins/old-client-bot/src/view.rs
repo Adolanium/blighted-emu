@@ -386,6 +386,8 @@ pub struct CombatView {
     interactions: Vec<InteractionAnswer>,
     /// The id of the newest card seen of each slice asset.
     cards: BTreeMap<[u8; ASSET_ID_LEN], [u8; RAW_ID_LEN]>,
+    /// Active gatherable cards by entity. Two puzzle stones share a slice asset.
+    gatherables: BTreeMap<u64, (WorldPosition, [u8; RAW_ID_LEN])>,
     /// The cards seen since the last [`CombatView::take_new_cards`]: each slice asset and the
     /// members (component, class) of its group.
     new_cards: Vec<NewCard>,
@@ -464,6 +466,7 @@ impl CombatView {
                 }
                 for gone in self.slots.resolve(&mut bundle) {
                     self.mobs.remove(&gone);
+                    self.gatherables.remove(&gone);
                     self.mob_vitals.remove(&gone);
                     self.invulnerable.remove(&gone);
                     // The corpse went: no skin is left.
@@ -494,6 +497,15 @@ impl CombatView {
                     let Some(entity) = update.entity else {
                         continue;
                     };
+                    if let (Some(target), Some(at)) =
+                        (update.card.and_then(|c| c.gde_ref), update.position)
+                        && update.members.iter().any(|m| {
+                            matches!(&m.state, MemberState::GatherableController(state)
+                            if state.gatherable_state == Some(nw_messages::HEALTHY_GATHERABLE))
+                        })
+                    {
+                        self.gatherables.insert(entity, (at, target));
+                    }
                     match vitals_invulnerability(update) {
                         Some(0) => {
                             self.invulnerable.remove(&entity);
@@ -563,6 +575,7 @@ impl CombatView {
                 }
                 self.slots = EntitySlots::default();
                 self.cards.clear();
+                self.gatherables.clear();
                 self.mob_vitals.clear();
                 self.invulnerable.clear();
                 self.corpses.clear();
@@ -587,6 +600,15 @@ impl CombatView {
         assets
             .iter()
             .find_map(|asset| self.cards.get(asset).copied())
+    }
+
+    /// A turning stone replaces its gatherable after every turn. Match the
+    /// level point in the same quantized coordinates as the card.
+    pub fn gatherable_at(&self, [x, y, z]: [f32; 3]) -> Option<[u8; RAW_ID_LEN]> {
+        let at = WorldPosition::from_metres(x, y, z)?;
+        self.gatherables
+            .values()
+            .find_map(|(place, target)| (*place == at).then_some(*target))
     }
 
     /// The cards seen since the last call, oldest first: each slice asset and the members
@@ -1770,6 +1792,41 @@ mod tests {
             "its card again keeps its place"
         );
         assert_eq!(view.mob_cards(), 2);
+    }
+
+    #[test]
+    fn a_turn_uses_the_current_card_at_the_stone_not_its_neighbour() {
+        let mut view = combat_view();
+        let stone = |slot, id, x| {
+            let mut group = entity_group(slot, id, Some(STATIC_ASSET), Some(at(x)));
+            group.members.push(BundleMember {
+                component: 3,
+                state: MemberState::GatherableController(nw_messages::GatherableControllerState {
+                    gatherable_state: Some(nw_messages::HEALTHY_GATHERABLE),
+                }),
+            });
+            group
+        };
+        view.read(&mob_bundle(
+            0,
+            vec![],
+            vec![stone(ROCK_SLOT, ROCK, 1.5), stone(OTHER_SLOT, OTHER, 3.5)],
+        ))
+        .expect("faces");
+        let first = view.gatherable_at([1.5; 3]).expect("first");
+        let second = view.gatherable_at([3.5; 3]).expect("second");
+        assert_ne!(first, second);
+        view.read(&mob_bundle(1, vec![ROCK_SLOT], vec![]))
+            .expect("turn");
+        assert!(view.gatherable_at([1.5; 3]).is_none());
+        view.read(&mob_bundle(
+            2,
+            vec![],
+            vec![stone(ROCK_SLOT, ROCK + 1, 1.5)],
+        ))
+        .expect("next face");
+        assert_ne!(first, view.gatherable_at([1.5; 3]).expect("next"));
+        assert_eq!(Some(second), view.gatherable_at([3.5; 3]));
     }
 
     #[test]

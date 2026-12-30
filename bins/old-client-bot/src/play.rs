@@ -3032,7 +3032,14 @@ impl Player {
                     )));
                     return self.next_quest(client, own, since);
                 };
-                let steps = gather_steps(&gatherable, self.nodes[index], index);
+                let node = self.nodes[index];
+                let steps = if let Some(target) = self.combat.gatherable_at(node.at) {
+                    let [x, y, z] = node.at;
+                    self.teleport(client, own, Position { x, y, z })?;
+                    start_object_steps(target, crc)
+                } else {
+                    gather_steps(&gatherable, node, index)
+                };
                 self.gather = Some((
                     format!("{task}: turned {gatherable} node {index} ({count} to go)"),
                     RunningSteps::of(steps),
