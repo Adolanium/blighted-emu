@@ -82,7 +82,7 @@ mod object_solids;
 mod waiting_scenes;
 
 use object_hits::OBJECT_BODY;
-use object_scripts::ScriptRun;
+use object_scripts::{ScriptRun, ScriptStart};
 
 /// The entity numbers of the encounter roots start here.
 pub(super) const ENCOUNTER_ROOT_ENTITY_BASE: u64 = 1 << 43;
@@ -1966,7 +1966,7 @@ impl EncounterObjects {
             .filter_map(|row| {
                 let slice = row.slice.clone()?;
                 let mut members = row_members(&row.members)?;
-                if let Some(script) = object_scripts::script_of(&slice) {
+                if let Some(script) = object_scripts::script_of(&slice, ScriptStart::Card) {
                     script.at_card(&mut members);
                 }
                 if let Some(kind) = DefendedKind::of(&slice) {
@@ -2205,7 +2205,7 @@ impl EncounterObjects {
                     completed: 0,
                 }),
                 changed: Vec::new(),
-                script: object_scripts::script_of(slice)
+                script: object_scripts::script_of(slice, ScriptStart::Card)
                     .map(|script| ScriptRun::new(script, self.now_ms)),
                 hangs: None,
             },
@@ -2386,12 +2386,12 @@ impl EncounterObjects {
         }
     }
 
-    /// A player's gather of start object `number` ended at `now_ms`: a gather script keeps
-    /// the depleted object until its final event. An object of
+    /// A player's gather of start object `number` ended at `now_ms`: one with a gather script
+    /// ([`ScriptStart::Gather`]) starts it and stays until its last event. An object of
     /// [`GATHER_VANISHES`] is emptied, its delayed event starts and its interact state goes off
     /// when its row says so (it goes at the event's end or in the next tick, [`Self::tick`]);
     /// one with loot of its own for every player stays and counts no interactor; any other goes
-    /// now.
+    /// now, as does an emptied one gathered again (unless its gather script runs).
     pub(super) fn gathered(&mut self, number: u64, now_ms: u64) {
         let Some(object) = self.objects.get_mut(&number) else {
             return;
@@ -2400,11 +2400,18 @@ impl EncounterObjects {
             object.interact_change(STOPPED_INTERACT);
             return;
         }
-        if object.depleted {
+        // A script its gather started runs on; any other emptied object goes now.
+        if object.depleted
+            && object
+                .script
+                .as_ref()
+                .is_some_and(ScriptRun::started_by_gather)
+        {
             return;
         }
-        let script = ScriptRun::on_gather(&object.slice, now_ms);
-        if script.is_none() && object.vanish.is_none() {
+        let script = object_scripts::script_of(&object.slice, ScriptStart::Gather)
+            .map(|script| ScriptRun::new(script, now_ms));
+        if object.depleted || (script.is_none() && object.vanish.is_none()) {
             self.objects.remove(&number);
             return;
         }
@@ -3615,7 +3622,7 @@ pub(in crate::world) mod tests {
                 }));
             }
         }
-        objects.tick(start + 20_101, 0);
+        objects.tick(start + object_scripts::CAVE_IN_GOES_MS + 1, 0);
         assert!(!objects.stands(number));
     }
 
@@ -3666,6 +3673,35 @@ pub(in crate::world) mod tests {
             objects.group(number, slot(false), &mut sent).is_none(),
             "gathered once"
         );
+    }
+
+    /// Our code since before the cave-in script (dev 5a8f6fc1), no retail capture: a second
+    /// gather end of an emptied holdout glyph ([`GATHER_VANISHES`], 3 s delay) takes it at
+    /// once, and a cave-in whose gather script runs stays for its script.
+    #[test]
+    fn an_emptied_object_gathered_again_goes_unless_its_gather_script_runs() {
+        let glyph = GATHER_VANISHES[0].slice;
+        let slice = object_scripts::CAVE_IN;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "7b34ec22115254cc843a326be210eac6",
+            "slice": "{glyph}", "members": ["020d0103460597454585b419228a032986", "030c010104"]}},
+            {{"asset": "f0841213e53e50dcba5fb51e41e85cfb", "slice": "{slice}",
+            "members": ["020c010104", "04b22d010200000000", "0583310103000000"]}}]}}"#
+        ))
+        .expect("table");
+        let mut objects = EncounterObjects::build(&table);
+        let first = objects.spawn(glyph, AT, 0.0).expect("glyph");
+        let wall = objects.spawn(slice, AT, 0.0).expect("wall");
+        for number in [first, wall] {
+            objects.gathered(number, 0);
+            assert!(objects.stands(number), "the first gather end empties it");
+            objects.gathered(number, 0);
+        }
+        assert!(
+            !objects.stands(first),
+            "the glyph goes at its second gather end"
+        );
+        assert!(objects.stands(wall), "the wall's gather script runs on");
     }
 
     /// The cursed doubloon chests' slices, assets and card members, and their retail changes
