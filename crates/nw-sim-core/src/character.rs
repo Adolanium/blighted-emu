@@ -1202,12 +1202,12 @@ const LEAST_PART_M: f32 = 1e-6;
 /// how many contacts one part of a step may meet
 const TOUCHES_PER_PART: usize = 6;
 /// the least cosine between the normals of two contacts that are the same plane
-const SAME_PLANE_COS: f32 = 0.999;
+pub(crate) const SAME_PLANE_COS: f32 = 0.999;
 
 /// a contact plane: its unit normal and the least a step goes along it, m
 type ContactPush = ([f32; 3], f32);
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 

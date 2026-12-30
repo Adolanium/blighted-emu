@@ -13,7 +13,7 @@ use nw_world::collision_index::MAX_WALKABLE_SLOPE_DEG;
 
 use crate::character::{
     CapsuleShape, FACE_SIDE_M, LEAST_DEPTH_M, PLAYER_RADIUS_M, POINT_BOTTOM_M, PUSH_OUT_PER_S,
-    capsule_line,
+    SAME_PLANE_COS, capsule_line, dot,
 };
 use crate::movement::{CapsuleContact, Ground, Position};
 
@@ -83,6 +83,29 @@ pub(crate) fn rides_over(
         })
 }
 
+/// Whether `contact` lies in the plane of a walkable face that the body is in, as another of
+/// `contacts` meets that face: the edge between two triangles of one flat floor, such as a ramp,
+/// and no rim of a solid. That floor lifts the body by itself. Observed (patched client trace
+/// 2026-12-29, records 25427 to 25457, a town stair ramp of 38.7 degrees at 6487, 8426): the
+/// client's horse went on up the ramp, 0.18 m a record; ours took such an edge for a low solid,
+/// rose 0.09 m a record, sank 0.3 m into the ramp and stood there for 28 records.
+fn on_face_in_body(contact: &CapsuleContact, contacts: &[CapsuleContact]) -> bool {
+    let walkable_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
+    contacts.iter().any(|face| {
+        !face.of_character()
+            && face.gap_m <= -LEAST_DEPTH_M
+            && face.face[2] >= walkable_up
+            && dot(face.normal, face.face) >= SAME_PLANE_COS
+            && dot(face.face, contact.face) >= SAME_PLANE_COS
+            && dot(
+                [0, 1, 2].map(|axis| contact.point[axis] - face.point[axis]),
+                face.face,
+            )
+            .abs()
+                <= FACE_SIDE_M
+    })
+}
+
 /// The height of a mount's feet after a record of `dt_s` seconds from `from` to `to` in or over a
 /// solid that lifts it; `None` where none does, or where the floor rises no steeper than a slope
 /// it walks up.
@@ -112,6 +135,7 @@ pub(crate) fn climbed_height(
         .iter()
         .filter(|contact| !contact.of_character())
         .filter(|contact| contact.gap_m <= -LEAST_DEPTH_M && contact.normal[2] < slope.cos())
+        .filter(|contact| !on_face_in_body(contact, &contacts))
         .filter_map(|contact| {
             let top = top_of(ground, feet, contact)?;
             let [x, y, up] = contact.normal;

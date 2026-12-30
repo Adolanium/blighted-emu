@@ -73,6 +73,26 @@ const LET_GO: [[f32; 3]; 14] = [
     [7881.73, 3690.398, 175.832],
 ];
 
+/// Records 25427 to 25432 of the patched client trace of 2026-12-29: the client's horse on the
+/// stair ramp of a town, 38.7 degrees steep.
+const RAMP: [[f32; 3]; 6] = [
+    [6487.563, 8425.966, 165.226],
+    [6487.339, 8425.922, 165.410],
+    [6487.119, 8425.861, 165.593],
+    [6486.910, 8425.789, 165.782],
+    [6486.689, 8425.699, 165.951],
+    [6486.480, 8425.599, 166.131],
+];
+/// The horse's own steps of records 25428 to 25432 on the ground plane, m: its script's speed in
+/// the server log of the same play over the record's 1/30 s.
+const RAMP_STEPS: [[f32; 2]; 5] = [
+    [-0.2872, -0.0571],
+    [-0.2826, -0.0774],
+    [-0.2769, -0.0953],
+    [-0.2711, -0.1112],
+    [-0.2647, -0.1253],
+];
+
 /// The rise of the client's horse in the first two records that its jump lifts it, m: the means of
 /// records 4719, 4720, 4774 and 4775 (client trace of 2026-12-23).
 const LIFT_M: [f32; 2] = [0.216, 0.2175];
@@ -113,9 +133,9 @@ fn a_horse_jumps_as_high_as_the_client_s() {
     assert_eq!(heights.last(), Some(&0.0), "on the floor again");
 }
 
-/// How far the client's horse and ours, moved over the ground as the client's went, are apart in
-/// height at each record of `trace`.
-fn height_gaps(trace: &[[f32; 3]]) -> Vec<f32> {
+/// The places of a horse that starts at `start` and takes the steps `moves` (m on the ground
+/// plane), one a record.
+fn ridden(start: [f32; 3], moves: impl IntoIterator<Item = [f32; 2]>) -> Vec<Position> {
     let (_, level, _) = retail_config_and_world("horse-edges");
     let mounts = &installed().content.mounts;
     let kind = mounts
@@ -123,15 +143,13 @@ fn height_gaps(trace: &[[f32; 3]]) -> Vec<f32> {
         .and_then(|horse| mounts.mount_type(horse))
         .expect("the horse's type");
     let paces = MountPaces::of(mounts.movement(kind, 0).expect("its movement"));
-    let place = |[x, y, z]: [f32; 3]| Position { x, y, z };
-    let mut horse = Character::new(place(trace[0]));
+    let mut horse = Character::new(place(start));
     horse.mount(paces);
-    trace
-        .windows(2)
-        .map(|pair| {
-            let [from, to] = [pair[0], pair[1]].map(place);
+    moves
+        .into_iter()
+        .map(|move_m| {
             let step = ScriptedStep {
-                move_m: [to.x - from.x, to.y - from.y],
+                move_m,
                 yaw: 0.0,
                 lift_m: 0.0,
                 gravity: 1.0,
@@ -142,8 +160,26 @@ fn height_gaps(trace: &[[f32; 3]]) -> Vec<f32> {
                 dt_s: FRAME_S,
             };
             horse.step_scripted(input, step, &level.ground, f32::NEG_INFINITY);
-            horse.position().z - to.z
+            horse.position()
         })
+        .collect()
+}
+
+/// The place of a client trace's `[x, y, z]`.
+fn place([x, y, z]: [f32; 3]) -> Position {
+    Position { x, y, z }
+}
+
+/// How far the client's horse and ours, moved over the ground as the client's went, are apart in
+/// height at each record of `trace`.
+fn height_gaps(trace: &[[f32; 3]]) -> Vec<f32> {
+    let moves = trace
+        .windows(2)
+        .map(|pair| [pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]]);
+    ridden(trace[0], moves)
+        .iter()
+        .zip(&trace[1..])
+        .map(|(ours, client)| ours.z - client[2])
         .collect()
 }
 
@@ -163,6 +199,21 @@ fn a_horse_rises_on_an_edge_as_the_client_s() {
             gaps.iter().all(|gap| gap.abs() < near_m),
             "{name}: {gaps:.3?}"
         );
+    }
+}
+
+/// The horse goes up a stair ramp as the client's did (owner's play of 2026-12-29: a rubber band
+/// at the top of a town's stairs). Ours took an edge between two triangles of the ramp for a low
+/// solid, rose 0.09 m a record where the client rose 0.18 m, sank 0.3 m into the ramp and stood
+/// there for 28 records, the client's horse 0.3 to 1 m ahead.
+#[test]
+fn a_horse_rides_up_a_stair_ramp_as_the_client_s() {
+    // the fixed body went within 0.016 m of the client's in a probe; the old one 0.18 m and more
+    const NEAR_M: f32 = 0.03;
+    let places = ridden(RAMP[0], RAMP_STEPS);
+    for (record, (ours, client)) in places.iter().zip(&RAMP[1..]).enumerate() {
+        let gap_m = ours.distance(place(*client));
+        assert!(gap_m < NEAR_M, "record {record}: {gap_m} m off, {ours:?}");
     }
 }
 
