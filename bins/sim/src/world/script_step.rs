@@ -42,7 +42,7 @@ use super::accuracy::{AccuracyFacts, accuracy_after};
 use super::attack::Vitals;
 use super::camps::CampBuild;
 use super::crafting::crafting_tag;
-use super::gathering::script_gather;
+use super::gathering::{ScriptGather, script_gather};
 use super::gear::{Gear, HandMove, ItemReason};
 use super::ice_pylons::PYLON_INSTANCE_TYPE;
 use super::music::ScriptPerformance;
@@ -371,6 +371,10 @@ pub(super) struct PlayerScript {
     pub(super) conditions: BTreeSet<u32>,
     /// The errors its code stopped with, each written to the log in full once.
     faults: BTreeSet<String>,
+    /// The gather its input asked for now and the server refused
+    /// (`SimWorld::refuse_gather`): the records of that input read it, as the
+    /// client's script does until the refusal comes; the input's end drops it.
+    pub(super) asked_gather: Option<ScriptGather>,
 }
 
 /// How far under the gateway's least measure the client's round trip may lie. The client's number
@@ -1161,7 +1165,7 @@ fn note_fault(player: &mut Player, record: &InputRecord, counter: u16, error: &s
 /// unstuck's kneel did: the owner chose it on 2026-11-08. A rider gets the game's own fact,
 /// which takes it off its mount first.
 fn kneels_for_travel(player: &Player) -> bool {
-    player.travel.fast_travel_channels() && !player.mount.rides()
+    player.travel.channel_holds_player() && !player.mount.rides()
 }
 
 /// Picks the weapon accuracy of `player` by the layers its script played in the record of
@@ -1432,7 +1436,8 @@ impl SimWorld {
             .arena_matches
             .game_mode_of(number)
             .or_else(|| self.duels.dueling(number).then_some(duel::DUEL_GAME_MODE));
-        let gather = script_gather(&self.open_gathers, &self.content.gatherables, number);
+        let gather = script_gather(&self.open_gathers, &self.content.gatherables, number)
+            .or(player.script.asked_gather);
         let gear = player.gear.as_ref();
         let interaction = if gear.and_then(super::gear::Gear::open_storage_id).is_some() {
             Interaction::Storage

@@ -502,6 +502,17 @@ impl TravelState {
         self.channel.is_some()
     }
 
+    /// A fast travel channels that the player waits through in the game's travel action (the
+    /// kneel on foot, `FastTravel` mounted): any but a teleporter's, which gets no unstuck accept
+    /// and no dismount ([`SimWorld::start_channel_after`]). Observed (patched client trace
+    /// 2026-12-29 01:26:41.55 to 01:26:42.47, a tunnel teleporter): the client stayed in its
+    /// idle and went back to it in each record after the server's kneel took it over, 15 times.
+    pub(super) fn channel_holds_player(&self) -> bool {
+        self.channel
+            .as_ref()
+            .is_some_and(|channel| channel.purpose != Purpose::Teleporter)
+    }
+
     /// An accepted unstuck waits to move the player.
     pub(super) const fn unstuck_due(&self) -> bool {
         self.unstuck_due_ms.is_some()
@@ -3594,6 +3605,25 @@ mod tests {
         assert!(
             !sequences.contains(&FAST_TRAVEL_SEQUENCE_BYTES.to_vec()),
             "not the retail fast travel sequence: {sequences:?}"
+        );
+    }
+
+    /// A teleporter's channel holds no kneel: its client gets no unstuck accept and stays in its
+    /// idle (patched client trace 2026-12-29 01:26:41, a tunnel teleporter: the server's kneel
+    /// took the client over 15 times in 1 s, and the client went back to its idle each time).
+    #[test]
+    fn a_teleporter_channel_plays_no_kneel() {
+        let sequences = own_sequences_while(|travel, at, due_ms| {
+            travel.channel = Some(Channel {
+                to: at,
+                facing: None,
+                due_ms,
+                purpose: Purpose::Teleporter,
+            });
+        });
+        assert!(
+            !sequences.contains(&KNEEL_SEQUENCE_BYTES.to_vec()),
+            "no kneel: {sequences:?}"
         );
     }
 

@@ -287,7 +287,7 @@ pub(super) fn script_state(
         settings: player.slayer.settings(),
         in_combat: player.combat.in_combat(),
         // On foot it is the unstuck's kneel (`script_step::kneels_for_travel`).
-        fast_travel: player.travel.fast_travel_channels() && player.mount.rides(),
+        fast_travel: player.travel.channel_holds_player() && player.mount.rides(),
         performance_stage: around.performance.stage as u8,
         performance_grade: around.performance.grade,
         performance_instrument: around.performance.instrument,
