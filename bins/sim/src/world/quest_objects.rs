@@ -70,6 +70,13 @@ const QUEST_OBJECT_BODY: Capsule = Capsule {
 /// First slot key of a quest object: its index in the level's objects is added. Keys are never
 /// sent; they stay above every other entity range.
 pub(super) const QUEST_OBJECT_ENTITY_BASE: u64 = 1 << 42;
+/// The quest objects whose counted game event is a gather, not a weapon hit: the Sirius jewel
+/// (`06A_MSQ_18_ReturnSiriusJewel`, a tester placed it by its interaction live). Every quest
+/// object with no hit slice and no damageable quest tags was 1,931 of the 2,143 of the open
+/// world (pressure plates, glyph locks, powder kegs, the corruption clots and blossoms of the
+/// main story, ...); which of those retail breaks with a hit is not checked, so they stay
+/// weapon targets.
+const INTERACTION_QUEST_OBJECTS: [&str; 1] = ["06A_MSQ_18_siriusJewel"];
 /// The quest object's `DamageReceiverComponent` (Observed: component 1 of the retail nodule
 /// groups, not blocking, block weapon slot alias 0x20, the values of a player's).
 const OBJECT_DAMAGE_RECEIVER_COMPONENT: u64 = 1;
@@ -500,15 +507,15 @@ impl SimWorld {
     }
 
     /// Whether a quest of player `number` wants quest object `object` broken: one counts its
-    /// game event on a damageable object, an active task names one of its quest tags
-    /// ([`crate::player_content::QuestObject::quest_tags`]), or a waiting item task drops from
-    /// its gatherable.
+    /// game event (not for an object of [`INTERACTION_QUEST_OBJECTS`]), an active task names
+    /// one of its quest tags ([`crate::player_content::QuestObject::quest_tags`]), or a waiting
+    /// item task drops from its gatherable.
     fn wants_broken(&self, number: u64, object: &QuestObject) -> bool {
-        // A TaskGameEvent can also be a normal gather (the Sirius jewel) or a proximity
-        // trigger. Only a damage receiver or a damageable variant makes it a weapon target.
-        let damageable = object.takes_hits || !object.quest_tags.is_empty();
+        let interaction = INTERACTION_QUEST_OBJECTS
+            .iter()
+            .any(|gatherable| gatherable.eq_ignore_ascii_case(&object.gatherable));
         self.quests_of_player(number).iter().any(|quest| {
-            (damageable && quest.run.counts_game_event(&object.event))
+            (!interaction && quest.run.counts_game_event(&object.event))
                 || object
                     .quest_tags
                     .iter()
@@ -1663,10 +1670,15 @@ mod tests {
     /// A world whose player is on the growth quest, the growth `north_m` north of it; the
     /// player's entity, its place and the growth's GDE id.
     fn growth_world(north_m: f32) -> (SimWorld, Entity, Position, u64) {
-        object_world(north_m, GROWTH_SLICE)
+        object_world(north_m, GROWTH_SLICE, GROWTH)
     }
 
-    fn object_world(north_m: f32, slice: &str) -> (SimWorld, Entity, Position, u64) {
+    /// [`growth_world`] with the capital of slice `slice` and the gatherable `gatherable`.
+    fn object_world(
+        north_m: f32,
+        slice: &str,
+        gatherable: &str,
+    ) -> (SimWorld, Entity, Position, u64) {
         use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
         use nw_world::records::{Capital, GatherablePoint};
 
@@ -1688,7 +1700,7 @@ mod tests {
             },
         ];
         let gatherables = Gatherables::build([Gatherable {
-            id: GROWTH.to_owned(),
+            id: gatherable.to_owned(),
             gather_ms: 0,
             respawn_ms: (GROWTH_RESPAWN_MS, GROWTH_RESPAWN_MS),
             loot_table: None,
@@ -1713,7 +1725,7 @@ mod tests {
         let growth_at = [at.x, at.y + north_m, at.z];
         let quest_objects = QuestObjects::build(
             &[GatherablePoint {
-                gatherable_id: lowercase_crc32(GROWTH),
+                gatherable_id: lowercase_crc32(gatherable),
                 position: growth_at,
                 ..GatherablePoint::default()
             }],
@@ -1925,7 +1937,11 @@ mod tests {
 
     #[test]
     fn a_shot_cannot_complete_an_instanced_interaction_or_lock_its_object() {
-        let (mut world, entity, from, id) = object_world(SHOT_RANGE_M, "Master_Quest_Instanced");
+        let (mut world, entity, from, id) = object_world(
+            SHOT_RANGE_M,
+            "Master_Quest_Instanced",
+            INTERACTION_QUEST_OBJECTS[0],
+        );
         assert!(world.quest_object_places(entity).is_empty());
         assert!(!shoot_north(&mut world, entity, from).contains(&true));
         assert_eq!(

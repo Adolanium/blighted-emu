@@ -973,6 +973,15 @@ pub struct TaskBook {
 
 /// The lowercase `Type` of a task that starts and tracks another objective (`TaskObjective`).
 const OBJECTIVE_TASK_KIND: &str = "taskobjective";
+/// The map pins of the stone puzzles that a walk to the pin must not solve: Mirador and Sirius
+/// (a tester played Sirius live). The same shape (a `_impossible_task` trigger area beside the
+/// stones of a partial container) is in four more quests of the game data
+/// (`1624_0303_d_03_02`, `99D_MSQ_07_PortalFight`, `09A_S7_Puzzle`,
+/// `99C_MSQ_03_AncientBridge`); not checked, so their pins work as before.
+const PUZZLE_PIN_TASKS: [&str; 2] = [
+    "06A_MSQ_13_ReturnMiradorJewel_impossible_task",
+    "06A_MSQ_18_ReturnSiriusJewel_impossible_task",
+];
 
 impl TaskBook {
     /// Whether a `TaskObjective` row names objective `objective` (any case): such a task
@@ -1696,8 +1705,9 @@ impl ObjectiveTree {
             self.puzzle_controls.push(index);
         }
         // A partial container accepts either branch. Mirador and Sirius put the interact
-        // tag for all stones on a parallel TaskTriggerArea with no trigger. Its optional
-        // OverrideLocation is the map pin: walking to it must not solve the puzzle.
+        // tag for all stones on a parallel TaskTriggerArea with no trigger
+        // ([`PUZZLE_PIN_TASKS`]). Its optional OverrideLocation is the map pin: walking to it
+        // must not solve the puzzle.
         if matches!(self.tasks[index].kind, TaskKind::Partial)
             && self.tasks[index + 1..]
                 .iter()
@@ -1713,6 +1723,9 @@ impl ObjectiveTree {
                         ..
                     }
                 ) && task.interact_tag.is_some()
+                    && PUZZLE_PIN_TASKS
+                        .iter()
+                        .any(|pin| pin.eq_ignore_ascii_case(&task.id))
                     && find(&task.id.to_lowercase())
                         .is_some_and(|row| row.target_tag.as_deref().is_none_or(str::is_empty))
                 {
@@ -4371,12 +4384,13 @@ pub(crate) mod tests {
 
     #[test]
     fn walking_to_a_puzzle_pin_does_not_solve_the_stones() {
+        let pin = PUZZLE_PIN_TASKS[0];
         let rows = vec![
-            container("Puzzle", "PartialTaskContainer", &["Pin", "Turn"]),
+            container("Puzzle", "PartialTaskContainer", &[pin, "Turn"]),
             TaskRow {
                 override_location: Some("8559.10 2197.47 132.0".into()),
                 interact_tag: Some("TurnStone".into()),
-                ..row("Pin", "TaskTriggerArea")
+                ..row(pin, "TaskTriggerArea")
             },
             TaskRow {
                 item_drop_probability: Some(0),
@@ -4395,7 +4409,7 @@ pub(crate) mod tests {
         );
         assert!(!run.finished());
         assert!(run.enables_interact("TurnStone"));
-        assert_eq!(status_of(&run, "Pin"), Some((0, TaskStatus::Running)));
+        assert_eq!(status_of(&run, pin), Some((0, TaskStatus::Running)));
         assert_eq!(status_of(&run, "Turn"), Some((0, TaskStatus::Running)));
         run.event(
             Event::CyclicGathered {
