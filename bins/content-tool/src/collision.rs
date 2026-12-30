@@ -216,6 +216,13 @@ const VARIANT_ID_COLUMN: &str = "VariantID";
 const CHANGE_MESH: &str = "Change Mesh";
 const CHANGE_SPAWN: &str = "Change Prefab Spawner Slice";
 const CHANGE_SPAWN_VARIANT: &str = "Change Prefab Spawner Variant";
+/// The variants that a spawner passes to its slice (its `m_sliceVariant` or a
+/// [`CHANGE_SPAWN_VARIANT`] binding) and whose spawner bindings ([`CHANGE_SPAWN`]) the
+/// collision follows: only the settlement well is proven (a tester's live check, 2026-12-29).
+/// Followed for every variant, the bindings changed the bodies of 20 of the 34 levels (open
+/// world: 5,894 more bodies, 1,659 fewer deferred slices; `collision` of dev 5a8f6fc1 and of
+/// the first build of this change, 2026-12-29), none of it checked in the game.
+const PROVEN_SPAWN_VARIANTS: [&str; 1] = ["Settlement_Water"];
 const SET_COLLISION_ASSET: &str = "Set Collision Asset Override";
 const SET_STATIC_COLLISION: &str = "Set Should Have Static Collision";
 /// `Change Transform Scale Multiplier X` and the translation actions, by axis letter.
@@ -615,7 +622,9 @@ struct Spawn {
 }
 
 impl SliceSolids {
-    /// Apply the row to the spawner it names before computing the spawned entity's id.
+    /// The spawns of variant row `row` when it is one of [`PROVEN_SPAWN_VARIANTS`]: the row
+    /// applied to the spawner it names before the spawned entity's id is computed, each spawn
+    /// with its variant; `None` for any other row, whose slice spawns stay as read.
     /// Observed in 25810808: Master_LootContainer binds both Visual_Chest
     /// and Visual_Loot to Settlement_Water.dynamicslice for Settlement_Water.
     /// The two initial placements coincide. Keep one copy of the solid.
@@ -623,10 +632,12 @@ impl SliceSolids {
         &self,
         row: Option<&HashMap<String, String>>,
         slices: &HashMap<String, AssetKey>,
-    ) -> Cow<'_, [Spawn]> {
-        let (Some(variation), Some(row)) = (&self.variation, row) else {
-            return Cow::Borrowed(&self.spawns);
-        };
+    ) -> Option<Vec<Spawn>> {
+        let variation = self.variation.as_ref()?;
+        let row = row.filter(|row| {
+            row.get(VARIANT_ID_COLUMN)
+                .is_some_and(|id| PROVEN_SPAWN_VARIANTS.contains(&id.as_str()))
+        })?;
         let mut resolved: Vec<Spawn> = Vec::with_capacity(self.spawns.len());
         for mut spawn in self.spawns.iter().cloned() {
             for binding in &variation.bindings {
@@ -658,7 +669,7 @@ impl SliceSolids {
             }
             resolved.push(spawn);
         }
-        Cow::Owned(resolved)
+        Some(resolved)
     }
 }
 
@@ -3122,7 +3133,8 @@ fn collide(
             if pending.depth >= MAX_SPAWN_DEPTH {
                 continue;
             }
-            for spawn in solids.spawns_for(row.flatten(), &slice_assets).iter() {
+            let resolved = solids.spawns_for(row.flatten(), &slice_assets);
+            for spawn in resolved.as_deref().unwrap_or(&solids.spawns) {
                 let place = compose(&pending.place, &spawn.place);
                 let slice = spawn.slice;
                 let deferred = if spawn.on_initialize {
@@ -3137,7 +3149,10 @@ fn collide(
                     place,
                     depth: pending.depth + 1,
                     deferred,
-                    variant: spawn.variant.clone(),
+                    variant: spawn
+                        .variant
+                        .clone()
+                        .filter(|variant| PROVEN_SPAWN_VARIANTS.contains(&&**variant)),
                     meta: None,
                     entity,
                     kind: PlacementKind::Spawned { by: placement },
@@ -4693,22 +4708,48 @@ mod tests {
         });
         let well = ([3; GUID_LEN], 2);
         let slices = HashMap::from([("slices/pois/settlement_water.dynamicslice".into(), well)]);
-        let row = HashMap::from([(
-            "Visual_Chest".into(),
-            r"slices\POIs\Settlement_Water.dynamicslice".into(),
-        )]);
-        let shown = solids.spawns_for(Some(&row), &slices);
+        let mut row = HashMap::from([
+            (VARIANT_ID_COLUMN.into(), PROVEN_SPAWN_VARIANTS[0].into()),
+            (
+                "Visual_Chest".into(),
+                r"slices\POIs\Settlement_Water.dynamicslice".into(),
+            ),
+        ]);
+        let shown = solids
+            .spawns_for(Some(&row), &slices)
+            .expect("a proven variant");
         assert_eq!(shown[0].slice, well);
         assert_eq!(shown[1], solids.spawns[1]);
-        assert_eq!(solids.spawns_for(None, &slices).len(), 2);
+        assert!(solids.spawns_for(None, &slices).is_none());
         assert_eq!(
-            solids.spawns_for(Some(&row), &HashMap::new())[0].slice,
+            solids
+                .spawns_for(Some(&row), &HashMap::new())
+                .expect("a proven variant")[0]
+                .slice,
             solids.spawns[0].slice
         );
+        let mut other_variant = row.clone();
+        other_variant.insert(VARIANT_ID_COLUMN.into(), "Chest_Small".into());
+        assert!(
+            solids.spawns_for(Some(&other_variant), &slices).is_none(),
+            "only a proven variant follows its spawner bindings"
+        );
         solids.spawns[1].slice = well;
-        assert_eq!(solids.spawns_for(Some(&row), &slices).len(), 1);
+        assert_eq!(
+            solids
+                .spawns_for(Some(&row), &slices)
+                .expect("a proven variant")
+                .len(),
+            1
+        );
         solids.spawns[1].on_initialize = false;
-        assert_eq!(solids.spawns_for(Some(&row), &slices).len(), 2);
+        assert_eq!(
+            solids
+                .spawns_for(Some(&row), &slices)
+                .expect("a proven variant")
+                .len(),
+            2
+        );
 
         // Distinct variants of the same slice may have different collision.
         solids.spawns[1].on_initialize = true;
@@ -4719,9 +4760,10 @@ mod tests {
             action: CHANGE_SPAWN_VARIANT.into(),
             column: "ChildVariant".into(),
         });
-        let mut row = row;
         row.insert("ChildVariant".into(), "well".into());
-        let shown = solids.spawns_for(Some(&row), &slices);
+        let shown = solids
+            .spawns_for(Some(&row), &slices)
+            .expect("a proven variant");
         assert_eq!(shown.len(), 2);
         assert_eq!(shown[0].variant.as_deref(), Some("well"));
         assert_eq!(shown[1].variant.as_deref(), Some("default"));
