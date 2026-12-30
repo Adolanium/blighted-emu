@@ -3,8 +3,8 @@
 //! fixed perks and perk buckets, its durability and repair data, and the perk roll of a new
 //! crafted or dropped item.
 //!
-//! **Perk roll (best guess, retail evidence: 18 crafted T4 items of gear score 420 to 430 had
-//! 0 perks twice, 2 three times and 3 thirteen times; rolling each slot on its own
+//! **Perk roll of a craft (best guess, retail evidence: 18 crafted T4 items of gear score 420
+//! to 430 had 0 perks twice, 2 three times and 3 thirteen times; rolling each slot on its own
 //! `PerkChance` would give 0/1/2/3 at 3/22/42/33 %).** The target count is [`perk_count`] of the
 //! item's tier and gear score (raised to the floor of its `ForceRarity`). The fixed perks
 //! (`Perk1..5`) come first, then the forced ones (perk items of a craft), then free slots are
@@ -12,6 +12,15 @@
 //! one qualifying perk of its bucket ([`PerkTable::pick`]); a slot whose bucket has no
 //! qualifying perk stays empty, which leaves the item below its target. An item without
 //! `CanHavePerks` keeps its fixed perks only.
+//!
+//! **Perk roll of a drop (retail evidence: 162 dropped weapons, armor and jewelry of 1265
+//! shared retail captures, each at or under its `MaxGearScore`, no `ForceRarity`, with a free
+//! slot whose `PerkChance` is under 1).** Each free slot first rolls its own `PerkChance`; only
+//! the slots that hit fill, up to the same target. The craft roll would give every one of the 6
+//! tier 5 drops at 600 to 625 5 perks; retail gave 2, 3, 4, 4, 5 and 5 (and 4, 4, 4, 4, 5, 5, 2
+//! and 4 for the elite tier 5 items of maximum 600 that dropped at 610 to 622). Over the 162
+//! records, the log-likelihood of the slot chance roll is -228 and of the craft roll -1437.
+//! The slots that missed fill only up to the `ForceRarity` floor.
 
 use std::collections::HashMap;
 
@@ -24,6 +33,16 @@ use crate::perks::{PERK_SLOTS, PerkTable, RarityScales, chance_hit, parts, perk_
 const PERKS_OF_FORCED_RARITY: [u32; 5] = [0, 1, 3, 4, 5];
 /// The `SocketType` of a gem.
 pub const SOCKET_GEM: &str = "Gem";
+
+/// How the free perk slots of a new item fill (module notes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerkRoll {
+    /// A craft (and every new item that is not a drop): the slots are drawn with their
+    /// `PerkChance` as the weight until the target count.
+    Craft,
+    /// A drop: each slot rolls its own `PerkChance` first.
+    Drop,
+}
 
 /// One item's roll data (`MasterItemDefinitions`, and `ResourceItemDefinitions` for perk
 /// items, gems and charms).
@@ -297,15 +316,16 @@ impl ItemRolls {
     }
 
     /// The perks of a new `item_id` at `gear_score` with the `forced` perks (perk items of a
-    /// craft), in slot order (module notes), its gear score's perk count settled by `scales`
-    /// ([`RarityScales::settle`]; a `ForceRarity` floor stays). `below(n)` is a random number
-    /// below `n`.
+    /// craft), in slot order, its free slots filled as `roll` says (module notes), its gear
+    /// score's perk count settled by `scales` ([`RarityScales::settle`]; a `ForceRarity` floor
+    /// stays). `below(n)` is a random number below `n`.
     pub fn roll_perks(
         &self,
         item_id: &str,
         gear_score: u32,
         forced: &[String],
         scales: &RarityScales,
+        roll: PerkRoll,
         below: &mut impl FnMut(u32) -> u32,
     ) -> Vec<String> {
         let Some(row) = self.item(item_id) else {
@@ -320,12 +340,15 @@ impl ItemRolls {
             .and_then(|rarity| PERKS_OF_FORCED_RARITY.get(usize::try_from(rarity).ok()?))
             .copied()
             .unwrap_or_default();
+        let floor = usize::try_from(forced_floor)
+            .unwrap_or(PERK_SLOTS)
+            .min(PERK_SLOTS);
         let by_gear_score = usize::try_from(perk_count(row.tier, gear_score))
             .unwrap_or(PERK_SLOTS)
             .min(PERK_SLOTS);
         let target = scales
             .settle(by_gear_score, below)
-            .max(usize::try_from(forced_floor).unwrap_or(PERK_SLOTS))
+            .max(floor)
             .min(PERK_SLOTS);
         for perk_id in forced {
             let perk_id = self.perks.swapped(&row.item_id, &row.classes, perk_id);
@@ -337,7 +360,7 @@ impl ItemRolls {
                 perks.push(perk_id);
             }
         }
-        let mut free: Vec<(&str, f64)> = row
+        let free: Vec<(&str, f64)> = row
             .buckets
             .iter()
             .enumerate()
@@ -345,7 +368,28 @@ impl ItemRolls {
             .filter_map(|(_, bucket)| Some((bucket.as_str(), self.perks.bucket(bucket)?.chance)))
             .filter(|(_, chance)| *chance > 0.0)
             .collect();
-        while perks.len() < target && !free.is_empty() {
+        let (rolled, missed): (Vec<_>, Vec<_>) = match roll {
+            PerkRoll::Craft => (free, Vec::new()),
+            PerkRoll::Drop => free
+                .into_iter()
+                .partition(|(_, chance)| chance_hit(*chance, below)),
+        };
+        self.fill_slots(row, &mut perks, rolled, target, below);
+        self.fill_slots(row, &mut perks, missed, floor, below);
+        PerkTable::ordered(perks)
+    }
+
+    /// Fills the `free` slots (bucket, `PerkChance`) of `row` into `perks` until `goal` perks:
+    /// each draw takes one slot without replacement with its chance as the weight.
+    fn fill_slots(
+        &self,
+        row: &ItemRollRow,
+        perks: &mut Vec<String>,
+        mut free: Vec<(&str, f64)>,
+        goal: usize,
+        below: &mut impl FnMut(u32) -> u32,
+    ) {
+        while perks.len() < goal && !free.is_empty() {
             let total: f64 = free.iter().map(|(_, chance)| chance).sum();
             let mut drawn = free.len() - 1;
             let mut left = total;
@@ -357,18 +401,17 @@ impl ItemRolls {
                 left -= chance;
             }
             let (bucket, _) = free.remove(drawn);
-            if let Some(perk_id) =
-                self.perks
-                    .pick(bucket, &row.item_id, &row.classes, &perks, below)
+            if let Some(perk_id) = self
+                .perks
+                .pick(bucket, &row.item_id, &row.classes, perks, below)
             {
                 perks.push(perk_id);
             }
         }
-        PerkTable::ordered(perks)
     }
 
     /// A new `item_id` at the gear score `wanted` (held to its range) with the `forced` perks,
-    /// its rarity settled by `scales` ([`Self::roll_perks`]).
+    /// its rarity settled by `scales` ([`Self::roll_perks`], [`PerkRoll::Craft`]).
     pub fn roll(
         &self,
         item_id: &str,
@@ -382,12 +425,13 @@ impl ItemRolls {
             self.clamp_gear_score(item_id, wanted),
             forced,
             scales,
+            PerkRoll::Craft,
             below,
         )
     }
 
     /// A dropped `item_id` that rolled the gear score `wanted` ([`Self::drop_gear_score`]),
-    /// its perks as [`Self::roll`] gives them.
+    /// its perks rolled as a drop ([`PerkRoll::Drop`]).
     pub fn roll_drop(
         &self,
         item_id: &str,
@@ -401,6 +445,7 @@ impl ItemRolls {
             self.drop_gear_score(item_id, wanted),
             forced,
             scales,
+            PerkRoll::Drop,
             below,
         )
     }
@@ -412,11 +457,12 @@ impl ItemRolls {
         gear_score: u32,
         forced: &[String],
         scales: &RarityScales,
+        roll: PerkRoll,
         below: &mut impl FnMut(u32) -> u32,
     ) -> RolledItem {
         RolledItem {
             gear_score,
-            perks: self.roll_perks(item_id, gear_score, forced, scales, below),
+            perks: self.roll_perks(item_id, gear_score, forced, scales, roll, below),
         }
     }
 }
@@ -431,6 +477,13 @@ fn sorted_classes(classes: &[String]) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tier 5 two-handed sword with one sure slot and two half-chance slots.
+    const ELITE_SWORD: &str = "2hSwordEliteTestT5";
+    /// A bucket of the elite spear's chance slots.
+    const HALF_BUCKET: &str = "HalfBucket";
+    /// The `PerkChance` of [`HALF_BUCKET`].
+    const HALF_CHANCE: f64 = 0.5;
 
     #[test]
     fn the_first_item_of_a_class_is_its_lowest_tier() {
@@ -509,30 +562,107 @@ mod tests {
                     entries: vec!["PerkID_C".to_owned()],
                     ..PerkBucketRow::default()
                 },
+                PerkBucketRow {
+                    id: HALF_BUCKET.to_owned(),
+                    chance: Some(HALF_CHANCE),
+                    entries: ["PerkID_A", "PerkID_B", "PerkID_C"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    ..PerkBucketRow::default()
+                },
             ],
             ..PerkSource::default()
         });
         let bucket = |id: &str| id.to_owned();
+        let elite = ItemRollRow {
+            item_id: ELITE_SWORD.to_owned(),
+            // The test perks fit the `Sword` class only.
+            classes: parts(Some("EquippableTwoHand+Sword")),
+            tier: 5,
+            min_gear_score: 500,
+            max_gear_score: 600,
+            buckets: [
+                bucket("Bucket"),
+                bucket(HALF_BUCKET),
+                bucket(HALF_BUCKET),
+                String::new(),
+                String::new(),
+            ],
+            can_have_perks,
+            ..ItemRollRow::default()
+        };
         ItemRolls::build(
-            [ItemRollRow {
-                item_id: SWORD.to_owned(),
-                classes: parts(Some("EquippableMainHand+Sword")),
-                tier: 4,
-                min_gear_score: 400,
-                max_gear_score: 500,
-                fixed: vec!["PerkID_Fixed".to_owned()],
-                buckets: [
-                    String::new(),
-                    bucket("Bucket"),
-                    bucket("Bucket"),
-                    bucket("Never"),
-                    bucket("Bucket"),
-                ],
-                can_have_perks,
-                ..ItemRollRow::default()
-            }],
+            [
+                elite,
+                ItemRollRow {
+                    item_id: SWORD.to_owned(),
+                    classes: parts(Some("EquippableMainHand+Sword")),
+                    tier: 4,
+                    min_gear_score: 400,
+                    max_gear_score: 500,
+                    fixed: vec!["PerkID_Fixed".to_owned()],
+                    buckets: [
+                        String::new(),
+                        bucket("Bucket"),
+                        bucket("Bucket"),
+                        bucket("Never"),
+                        bucket("Bucket"),
+                    ],
+                    can_have_perks,
+                    ..ItemRollRow::default()
+                },
+            ],
             table,
         )
+    }
+
+    /// A drop rolls each free slot's own `PerkChance` (retail: tier 5 drops at 600 to 625 held 2
+    /// to 5 perks, module notes); a craft at the same gear score fills its target.
+    #[test]
+    fn a_drop_fills_only_the_slots_whose_own_chance_hit() {
+        const DROP_GEAR_SCORE: u32 = 610;
+        let drops = rolls(true);
+        let mut hit = |_: u32| 0_u32;
+        let mut miss = |below: u32| below - 1;
+        assert_eq!(perk_count(5, DROP_GEAR_SCORE), 5, "the target is 5");
+        let all_hit = drops.roll_drop(
+            ELITE_SWORD,
+            DROP_GEAR_SCORE,
+            &[],
+            &RarityScales::GAME_DATA,
+            &mut hit,
+        );
+        assert_eq!(all_hit.perks.len(), 3, "every slot hit");
+        let all_missed = drops.roll_drop(
+            ELITE_SWORD,
+            DROP_GEAR_SCORE,
+            &[],
+            &RarityScales::GAME_DATA,
+            &mut miss,
+        );
+        assert_eq!(all_missed.perks.len(), 1, "only the sure slot");
+        let crafted = drops.roll(
+            ELITE_SWORD,
+            DROP_GEAR_SCORE,
+            &[],
+            &RarityScales::GAME_DATA,
+            &mut miss,
+        );
+        assert_eq!(crafted.perks.len(), 3, "a craft fills its target");
+        let mut forced_floor = rolls(true);
+        forced_floor
+            .items
+            .get_mut(&ELITE_SWORD.to_lowercase())
+            .expect("elite row")
+            .force_rarity = Some(2);
+        let held = forced_floor.roll_drop(
+            ELITE_SWORD,
+            DROP_GEAR_SCORE,
+            &[],
+            &RarityScales::GAME_DATA,
+            &mut miss,
+        );
+        assert_eq!(held.perks.len(), 3, "the missed slots fill the rare floor");
     }
 
     #[test]
