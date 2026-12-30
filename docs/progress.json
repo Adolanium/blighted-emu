@@ -5806,6 +5806,10 @@
               "proof": "tests"
             },
             {
+              "check": "Each ingredient pick fills its own recipe slot (2026-12-29, tests): every retail craft request in the captures sends one pick per slot, in the recipe's order. A food that fits two slots is no longer counted twice, so two travel rations from six corn and six carrots work; a pick the player does not hold is refused, not replaced.",
+              "proof": "tests"
+            },
+            {
               "check": "Not counted: town buffs of territory upgrades and the tradeskill mastery perks. No retail craft with a known bonus was measured.",
               "proof": "none"
             },
