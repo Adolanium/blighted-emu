@@ -35,8 +35,31 @@ pub(super) const FACE_BASE: u64 = 1 << 41;
 const STONE_BASE: u64 = FACE_BASE + (1 << 40);
 const SCRIPT_COMPONENT: u64 = 2;
 const CYCLIC_TABLE: &str = "Gatherable_Cyclic";
+/// The level capital of a rotating stone.
+const CYCLIC_CAPITAL_SLICE: &str = "Master_Cyclic_Gatherable_Instanced";
+/// The face prefab that the stone's `Gatherable0..4` spawners name.
+const AUTHORED_FACE_SLICE: &str = "slices/gatherables/master_quest_instanced.dynamicslice";
+/// The spawner names of the faces: this prefix and the face's index (`Gatherable0`).
+const FACE_SPAWNER_PREFIX: &str = "Gatherable";
+/// A stone has two to five faces (`NumCyclicStates`; the row has `Gatherable0` to `Gatherable4`).
+const MIN_CYCLIC_STATES: usize = 2;
+const MAX_CYCLIC_STATES: usize = 5;
+/// The replica components of the parent (`Master_Cyclic_Gatherable_Instanced`): its variation.
+const PARENT_VARIATION_COMPONENT: u64 = 1;
+/// The replica components of a face (`master_quest.dynamicslice`): variation, position,
+/// gatherable controller and the interact state of `Healthy`.
+const FACE_VARIATION_COMPONENT: u64 = 1;
+const FACE_POSITION_COMPONENT: u64 = 2;
+const FACE_CONTROLLER_COMPONENT: u64 = 3;
+const FACE_INTERACT_COMPONENT: u64 = 4;
+/// Our own design: a stone's turn state has no reset time in the player's script map (the
+/// retail value is Unknown: no retail capture shows a stone's entry).
+const NO_RESET_NS: u64 = 0;
+/// Our own design, not retail: the namespace of the dynamic ids the server makes for the
+/// faces ([`dynamic_ref`]). No retail capture shows the ids of a spawned face.
 const FACE_NAMESPACE: u64 = u64::from_be_bytes(*b"cyc_face");
-/// Master_Quest.dynamicslice, build 25810808. The authored spawner names
+/// Our own design, not retail: the faces go out as Master_Quest.dynamicslice, build 25810808,
+/// where retail spawns Master_Quest_Instanced. The authored spawner names
 /// Master_Quest_Instanced, but that prefab points m_instancedLootEntityRef at
 /// itself. The client skips replicated gatherable state for such controllers
 /// (0x1433725e0, +0x200), and IsStateControlledBySlayerScript on the stone
@@ -131,10 +154,10 @@ impl Stones {
             .filter_map(|row| Some((row.variant_id.as_deref()?.to_lowercase(), row)))
             .collect();
         let mut result = Self::default();
-        for capital in capitals.iter().filter(|c| {
-            c.slice_name
-                .eq_ignore_ascii_case("Master_Cyclic_Gatherable_Instanced")
-        }) {
+        for capital in capitals
+            .iter()
+            .filter(|c| c.slice_name.eq_ignore_ascii_case(CYCLIC_CAPITAL_SLICE))
+        {
             let Some(cyclic) = capital.variant_name.as_ref().map(|s| s.to_lowercase()) else {
                 continue;
             };
@@ -152,7 +175,7 @@ impl Stones {
             let Some(count) = row
                 .num_cyclic_states
                 .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| (2..=5).contains(n))
+                .filter(|n| (MIN_CYCLIC_STATES..=MAX_CYCLIC_STATES).contains(n))
             else {
                 continue;
             };
@@ -170,9 +193,7 @@ impl Stones {
                 .enumerate()
                 .map(|(i, (slice, variant, delay))| {
                     let path = slice.as_deref()?.replace('\\', "/");
-                    if !path.eq_ignore_ascii_case(
-                        "slices/gatherables/master_quest_instanced.dynamicslice",
-                    ) {
+                    if !path.eq_ignore_ascii_case(AUTHORED_FACE_SLICE) {
                         return None;
                     }
                     Some(Face {
@@ -245,7 +266,7 @@ impl Stones {
             .enumerate()
             .map(|(i, face)| {
                 (
-                    lowercase_crc32(&format!("Gatherable{i}")),
+                    lowercase_crc32(&format!("{FACE_SPAWNER_PREFIX}{i}")),
                     nw_messages::facet_of_raw_id(&face.id),
                 )
             })
@@ -262,7 +283,7 @@ impl Stones {
                     }),
                 },
                 BundleMember {
-                    component: 1,
+                    component: PARENT_VARIATION_COMPONENT,
                     state: MemberState::Recorded {
                         class: VARIATION_TYPE_INDEX,
                         body: variation_body(stone.variant),
@@ -313,7 +334,7 @@ impl Stones {
                 }
                 let value = ScriptData {
                     state: u8::try_from(*turns as usize % stone.count).ok()?,
-                    reset_ns: 0,
+                    reset_ns: NO_RESET_NS,
                 };
                 Some((phased_gde_ref(stone.capital, phase), value))
             })
@@ -366,25 +387,27 @@ impl Stones {
         if player.stone_faces.insert(index, enabled) == Some(enabled) && !slot.new {
             return None;
         }
-        // Replica indices from master_quest.dynamicslice: Variation (1),
-        // Position (2), GatherableController (3), Healthy's Interact (4).
         let mut members = Vec::new();
         if slot.new {
             members.extend([
                 card(FACE_ASSET, face.id),
                 BundleMember {
-                    component: 1,
+                    component: FACE_VARIATION_COMPONENT,
                     state: MemberState::Recorded {
                         class: VARIATION_TYPE_INDEX,
                         body: variation_body(face.row),
                     },
                 },
-                turned_member(2, [stone.at.x, stone.at.y, stone.at.z], stone.rotation),
+                turned_member(
+                    FACE_POSITION_COMPONENT,
+                    [stone.at.x, stone.at.y, stone.at.z],
+                    stone.rotation,
+                ),
             ]);
         }
         members.extend([
             BundleMember {
-                component: 3,
+                component: FACE_CONTROLLER_COMPONENT,
                 state: MemberState::GatherableController(GatherableControllerState {
                     gatherable_state: Some(if enabled {
                         HEALTHY_GATHERABLE
@@ -394,7 +417,7 @@ impl Stones {
                 }),
             },
             BundleMember {
-                component: 4,
+                component: FACE_INTERACT_COMPONENT,
                 state: MemberState::Interact(InteractState {
                     enabled: Some(enabled),
                     has_interactors: Some(0),

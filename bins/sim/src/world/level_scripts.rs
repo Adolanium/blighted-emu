@@ -125,13 +125,16 @@ const NO_STATE: u32 = 0;
 const STATE_SLOT: u8 = 1;
 const STATE_CHILD: u8 = 1;
 const SPAWNED_CHILD: u8 = 0x04;
+/// The version of a spawned list (Observed: 3 with the door in it on the locked plots, both
+/// worlds).
+const SPAWNED_VERSION: u64 = 3;
 
 /// The server-spawned children of a placed Slayer script. Retail locked
 /// plots use a full map at version 3, keyed by the spawner's name CRC.
 /// Values are facet entities, the low halves of the dynamic GDE references.
 pub(super) fn spawned_member(component: u64, children: Vec<(u32, u64)>) -> Option<BundleMember> {
     let spawned = FullList {
-        version: Some(3),
+        version: Some(SPAWNED_VERSION),
         elements: children,
     };
     let mut writer = Writer::new();
