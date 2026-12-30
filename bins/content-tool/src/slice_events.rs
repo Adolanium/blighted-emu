@@ -8,7 +8,8 @@
 //! sends its own event later. A timeline that plays activates the entities its activate clips
 //! name, turns off those of its deactivate clips, and triggers those of its trigger clips ([`nw_world::level_script::TRIGGER_CLIP_TYPE`]). A triggered event list
 //! (`{EA210BD0-1072-C3D6-25F0-82BBBECB0BFB}`, `m_events`) sends its events. An event for the local player's client alone
-//! (`m_localPlayerOnly`) does nothing on the server. `FUN_145c5ed50` and `FUN_145c62f30`: only a timeline the server controls sends its
+//! (`m_localPlayerOnly`) does nothing on the server, except for the player that caused it
+//! ([`EventSlice::happens_for_player`]). `FUN_145c5ed50` and `FUN_145c62f30`: only a timeline the server controls sends its
 //! state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -240,6 +241,8 @@ struct Causes {
     lap_s: Option<f32>,
     /// a clip of a timeline is among them
     by_clip: bool,
+    /// a player caused the first event, so the events for the local player go on too
+    by_player: bool,
 }
 
 /// A slice, and the layers of its timelines' assets by pak path.
@@ -326,6 +329,24 @@ impl<'a> EventSlice<'a> {
         self.causes(event, 0.0, &Causes::default())
     }
 
+    /// Everything `event` does when a player's act caused it: the events for that local player
+    /// alone go on as well.
+    ///
+    /// Observed (retail `unseal_ancient_glyph`, 1781651955514 to 1781651955782 ms): the end of
+    /// the gather of the glyph lock `lore_glyphtablet_ancientruins_13_04` sent the new entity of
+    /// its `lore_spawner`'s page (asset `1ed6ee37afb550d0a990e91fbb5f1f60`) to the gatherer
+    /// 268 ms later, while every event from its `Depleted` state to that spawner is
+    /// `m_localPlayerOnly`. Observed (retail `20261203-131304-193`, 1796300968587 ms): a player
+    /// that gathered no glyph got the page `lore_tales_of_brimstone_sands_13_21` all the same, so
+    /// what the events bring is one entity every player near it sees.
+    pub(crate) fn happens_for_player(&self, event: Event) -> Vec<Timed> {
+        let causes = Causes {
+            by_player: true,
+            ..Causes::default()
+        };
+        self.causes(event, 0.0, &causes)
+    }
+
     /// the named triggers of the slice, each with everything it does
     pub(crate) fn named_triggers(&self) -> Vec<(String, Vec<Timed>)> {
         let parts = self.entities.values().flat_map(|entity| &entity.parts);
@@ -357,16 +378,27 @@ impl<'a> EventSlice<'a> {
     /// When the first of `events`, all sent at one time, removes the slice: the first trigger of a
     /// [`DESTROY_GDE_TYPE`] entity; `None` when none does.
     pub(crate) fn removal_s(&self, events: &[Event]) -> Option<f32> {
+        self.first_removal_s(events.iter().flat_map(|event| self.happens(*event)))
+    }
+
+    /// When the slice removes itself after it loads ([`Self::loads`]), as [`Self::removal_s`].
+    pub(crate) fn load_removal_s(&self) -> Option<f32> {
+        self.first_removal_s(self.loads())
+    }
+
+    /// The first time in `happens` that a [`DESTROY_GDE_TYPE`] entity is triggered.
+    fn first_removal_s(&self, happens: impl IntoIterator<Item = Timed>) -> Option<f32> {
         let removes = |id: u64| {
             let mut parts = self.entities.get(&id).into_iter().flat_map(|e| &e.parts);
             parts.any(|part| part.class == DESTROY_GDE_TYPE)
         };
-        let all = events.iter().flat_map(|event| self.happens(*event));
-        all.filter(|(what, _)| {
-            matches!(what, Happening::Reached { entity, kind: TRIGGER } if removes(*entity))
-        })
-        .map(|(_, at_s)| at_s)
-        .min_by(f32::total_cmp)
+        happens
+            .into_iter()
+            .filter(|(what, _)| {
+                matches!(what, Happening::Reached { entity, kind: TRIGGER } if removes(*entity))
+            })
+            .map(|(_, at_s)| at_s)
+            .min_by(f32::total_cmp)
     }
 
     /// What the delayed event `part` does once it starts to count, `at_s` after the first event.
@@ -387,7 +419,7 @@ impl<'a> EventSlice<'a> {
     /// What `event` does, `at_s` after its first cause.
     fn causes(&self, event: Event, at_s: f32, causes: &Causes) -> Vec<Timed> {
         let mut all = Vec::new();
-        let sent = !event.local_player_only;
+        let sent = !event.local_player_only || causes.by_player;
         let Some(entity) = self.entities.get(&event.entity).filter(|_| sent) else {
             return all;
         };
@@ -829,6 +861,34 @@ pub(crate) mod tests {
             [
                 (reached(FIRST, ACTIVATE), 0.0),
                 (reached(SECOND, ACTIVATE), 0.0),
+            ]
+        );
+    }
+
+    /// `lore_glyphtablet_ancientruins_13_04` (retail `unseal_ancient_glyph`, 1781651955782 ms):
+    /// the `Depleted` state's events, all for the local player, bring the page to the gatherer
+    #[test]
+    fn an_event_for_the_local_player_goes_on_only_for_the_player_that_caused_it() {
+        let root = slice_of(vec![
+            (FIRST, true, Vec::new()),
+            (SECOND, true, vec![delay(4, "m_startDelayOnTrigger", None)]),
+        ]);
+        let script = slice_script(&root).expect("script");
+        let layers = HashMap::new();
+        let slice = EventSlice::new(&root, &script, &layers);
+        let for_the_gatherer = Event {
+            entity: SECOND,
+            kind: TRIGGER,
+            recursive: false,
+            local_player_only: true,
+        };
+        assert!(slice.happens(for_the_gatherer).is_empty(), "not on its own");
+        assert_eq!(
+            slice.happens_for_player(for_the_gatherer),
+            [
+                (reached(SECOND, TRIGGER), 0.0),
+                (starts(4), 0.0),
+                (ends(4), DELAY_S),
             ]
         );
     }

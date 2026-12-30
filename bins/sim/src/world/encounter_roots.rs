@@ -1956,6 +1956,8 @@ pub(super) struct EncounterObjects {
     cocoons: Vec<cocoons::CocoonRun>,
     /// The scenes of the content that a player woke, by index ([`waiting_scenes`]).
     awake_scenes: HashSet<usize>,
+    /// The lore reads of the objects' notes: (object number, player number, interaction id).
+    reads: Vec<(u64, u64, u64)>,
 }
 
 impl EncounterObjects {
@@ -2132,19 +2134,25 @@ impl EncounterObjects {
     }
 
     /// the level object `gde_ref` was harvested: what that brings out stands until `until_ms`,
-    /// when the object grows back
+    /// when the object grows back, or until its own slice removes it
+    /// ([`GatheredSpawn::gone_s`], Observed: a Brimstone Sands glyph page 10 s after its spawn)
     pub(super) fn bring_gathered(
         &mut self,
         gde_ref: &[u8; nw_messages::RAW_ID_LEN],
         until_ms: u64,
     ) {
         let capital = capital_of_facet(nw_messages::facet_of_raw_id(gde_ref));
+        let now_ms = self.now_ms;
         for brought in self.gathered.get(&capital).cloned().unwrap_or_default() {
             if let Some(object) = self
                 .spawn_turned(&brought.slice, brought.at, brought.turn)
                 .and_then(|number| self.objects.get_mut(&number))
             {
-                object.vanish_at_ms = Some(until_ms);
+                let gone_ms = brought
+                    .gone_s
+                    .map(|gone_s| now_ms.saturating_add(seconds_ms(gone_s)));
+                object.vanish_at_ms =
+                    Some(gone_ms.map_or(until_ms, |gone_ms| gone_ms.min(until_ms)));
             }
         }
     }
@@ -2707,17 +2715,35 @@ impl EncounterObjects {
             })
     }
 
-    /// Whether the lore note of title `title` stands within `reach_m` of `position`.
-    pub(super) fn has_lore(&self, title: &str, position: Position, reach_m: f32) -> bool {
+    /// The object whose lore note of title `title` stands within `reach_m` of `position`.
+    pub(super) fn lore_object(&self, title: &str, position: Position, reach_m: f32) -> Option<u64> {
         let names = |held: &str| lore_title_key(held) == lore_title_key(title);
-        self.objects.values().any(|object| {
-            object.position.horizontal_distance(position) <= reach_m
-                && self
-                    .kinds
-                    .get(&object.slice)
-                    .and_then(|kind| kind.lore_title.as_deref())
-                    .is_some_and(names)
+        self.objects.iter().find_map(|(number, object)| {
+            let held = self
+                .kinds
+                .get(&object.slice)
+                .and_then(|kind| kind.lore_title.as_deref());
+            (object.position.horizontal_distance(position) <= reach_m && held.is_some_and(names))
+                .then_some(*number)
         })
+    }
+
+    /// Player `player` reads the note of object `number` in its interaction `interaction`.
+    pub(super) fn read(&mut self, number: u64, player: u64, interaction: u64) {
+        self.reads.push((number, player, interaction));
+    }
+
+    /// The reads whose object went: (player number, interaction id) of each; they are kept no
+    /// more.
+    pub(super) fn reads_of_gone(&mut self) -> Vec<(u64, u64)> {
+        let objects = &self.objects;
+        let (gone, kept) = std::mem::take(&mut self.reads)
+            .into_iter()
+            .partition(|(number, _, _)| !objects.contains_key(number));
+        self.reads = kept;
+        gone.into_iter()
+            .map(|(_, player, interaction)| (player, interaction))
+            .collect()
     }
 
     /// Whether start object `number` stands.
@@ -3325,9 +3351,60 @@ pub(in crate::world) mod tests {
         let mut objects = EncounterObjects::build(&table);
         objects.bring_gathered(&LOCK, GROWS_BACK_MS);
         objects.tick(GROWS_BACK_MS - 1, 0);
-        assert!(objects.has_lore(TITLE, at, 3.0));
+        assert!(objects.lore_object(TITLE, at, 3.0).is_some());
         objects.tick(GROWS_BACK_MS, 0);
-        assert!(!objects.has_lore(TITLE, at, 3.0), "the lock grew back");
+        assert!(
+            objects.lore_object(TITLE, at, 3.0).is_none(),
+            "the lock grew back"
+        );
+    }
+
+    /// The title of the Brimstone Sands glyph page of [`glyph_page_objects`].
+    pub(in crate::world) const GLYPH_PAGE_TITLE: &str = "@Tales_of_Brimstone_Sands_Title_13_19";
+    /// The glyph lock `c28bf2b0-cf9b-9168-ed8f-4a482005f421` as its gather request names it.
+    pub(in crate::world) const GLYPH_LOCK: [u8; nw_messages::RAW_ID_LEN] =
+        [75, 101, 158, 239, 248, 184, 4, 47, 0, 0, 0, 0, 0, 0, 0, 0];
+    /// The lock's respawn (`16BS_AncientGlyphLock`, `MinRespawnRate` and `MaxRespawnRate` 25 s).
+    pub(in crate::world) const GLYPH_GROWS_BACK_MS: u64 = 25_000;
+    /// The page's own life: the 10 s delayed event of its slice.
+    pub(in crate::world) const GLYPH_PAGE_GONE_MS: u64 = 10_000;
+
+    /// The table of the glyph lock of [`GLYPH_LOCK`], whose page stands at `at` once gathered.
+    pub(in crate::world) fn glyph_page_objects(at: [f32; 3]) -> EncounterObjects {
+        const SLICE: &str = "slices/pois/lore/lore_tales_of_brimstone_sands_13_19.dynamicslice";
+        const GONE_S: f32 = 10.0;
+        let capital = capital_of_facet(nw_messages::facet_of_raw_id(&GLYPH_LOCK));
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "aa7f22546b5959a6bb0665a71c3a42af", "slice": "{SLICE}",
+            "members": ["010d010300000000000000000c3107", "02b22d010200000000"],
+            "lore_title": "{GLYPH_PAGE_TITLE}"}}],
+            "gathered": [{{"capital": {capital}, "slice": "{SLICE}",
+            "at": [{}, {}, {}], "turn": [0.0, 0.0, 0.0, 1.0], "gone_s": {GONE_S}}}]}}"#,
+            at[0], at[1], at[2]
+        ))
+        .expect("table");
+        EncounterObjects::build(&table)
+    }
+
+    /// Retail `unseal_ancient_glyph`: the page of the glyph lock `..._13_04` went 9.779 s after
+    /// its card (1781651955782 to 1781651965561 ms), at its slice's 10 s delayed event, long
+    /// before the lock's 25 s respawn.
+    #[test]
+    fn a_gathered_page_goes_when_its_own_slice_removes_it() {
+        let at = Position {
+            x: AT[0],
+            y: AT[1],
+            z: AT[2],
+        };
+        let mut objects = glyph_page_objects(AT);
+        objects.bring_gathered(&GLYPH_LOCK, GLYPH_GROWS_BACK_MS);
+        objects.tick(GLYPH_PAGE_GONE_MS - 1, 0);
+        assert!(objects.lore_object(GLYPH_PAGE_TITLE, at, 3.0).is_some());
+        objects.tick(GLYPH_PAGE_GONE_MS, 0);
+        assert!(
+            objects.lore_object(GLYPH_PAGE_TITLE, at, 3.0).is_none(),
+            "its delayed event removed it"
+        );
     }
 
     /// Card 10 of the tarot pages lies on no level: an encounter leaves its note
@@ -3352,11 +3429,22 @@ pub(in crate::world) mod tests {
             ..near
         };
         let mut objects = EncounterObjects::build(&table);
-        assert!(!objects.has_lore(TITLE, near, 3.0), "it is not there yet");
+        assert!(
+            objects.lore_object(TITLE, near, 3.0).is_none(),
+            "it is not there yet"
+        );
         objects.spawn(SLICE, AT, 0.0).expect("spawned");
-        assert!(objects.has_lore(TITLE.trim_start_matches('@'), near, 3.0));
-        assert!(!objects.has_lore(TITLE, far, 3.0));
-        assert!(!objects.has_lore("@Topic_17_Nighthaven_Title_03_11", near, 3.0));
+        assert!(
+            objects
+                .lore_object(TITLE.trim_start_matches('@'), near, 3.0)
+                .is_some()
+        );
+        assert!(objects.lore_object(TITLE, far, 3.0).is_none());
+        assert!(
+            objects
+                .lore_object("@Topic_17_Nighthaven_Title_03_11", near, 3.0)
+                .is_none()
+        );
     }
 
     /// The storm priest's swarmer portal (own capture of the Windsward Demon Storm quests,

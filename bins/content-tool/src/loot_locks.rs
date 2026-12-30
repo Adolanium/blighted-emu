@@ -355,17 +355,24 @@ fn read_lock(
 }
 
 /// the slices that come out of `slice` as its gatherable depletes, each with the seconds after
-/// the harvest and its place in `slice`
+/// the harvest and its place in `slice`; with `for_gatherer`, also those that the events for
+/// the gatherer alone bring ([`EventSlice::happens_for_player`])
 pub(crate) fn brought_when_depleted(
     slice: &Slice,
     timelines: &SliceTimelines<'_>,
     slices: &mut impl SliceSource,
+    for_gatherer: bool,
 ) -> Result<Vec<(String, f32, Transform)>, ToolError> {
     let events = EventSlice::new(&slice.root, &slice.script, &timelines.layers);
     let states = gatherable_states(&events, |_| true);
     let mut brought = Vec::new();
     for event in way_events(&states, HEALTHY_GATHERABLE, DEPLETED_GATHERABLE) {
-        for (what, after_s) in events.happens(event) {
+        let happens = if for_gatherer {
+            events.happens_for_player(event)
+        } else {
+            events.happens(event)
+        };
+        for (what, after_s) in happens {
             let Happening::Reached { entity, kind } = what else {
                 continue;
             };
@@ -383,7 +390,8 @@ pub(crate) fn brought_when_depleted(
 }
 
 /// the guards of the lock slice `slice`: the opening starts a spawner, the slice it spawns is an
-/// encounter, and the stages of that bring the slices whose spawners name the guards.
+/// encounter, and the stages of that bring the slices whose spawners name the guards. The events
+/// for the opener alone are left out: no capture shows a guard that only such an event brings.
 ///
 /// Observed (build 25810808): `worldevent_io_legionstonetomb_16bs03b` starts its spawner 1.5 s after
 /// it opened, that spawns `enc_worldevent_legionstonetomb_a_16bs03b`, and its first stage spawns one
@@ -395,7 +403,7 @@ fn read_guards(
     unread: &mut Vec<String>,
 ) -> Result<Vec<ReadGuard>, ToolError> {
     let mut guards = Vec::new();
-    for (path, after_s, place) in brought_when_depleted(slice, timelines, slices)? {
+    for (path, after_s, place) in brought_when_depleted(slice, timelines, slices, false)? {
         let Some(script) = read_script(slices, &path, unread)? else {
             continue;
         };

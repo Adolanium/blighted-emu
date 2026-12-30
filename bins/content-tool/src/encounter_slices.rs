@@ -71,7 +71,7 @@ use crate::dungeon_scripts::{DungeonScriptsBuildError, PakSlices, vitals_levels}
 use crate::error::ToolError;
 use crate::loot_locks::brought_when_depleted;
 use crate::roads::without_azcs;
-use crate::slice_events::SliceTimelines;
+use crate::slice_events::{EventSlice, SliceTimelines};
 use crate::slice_spawns::SliceSpawns;
 use crate::slice_states::{
     ENCOUNTER_MANAGER, ENCOUNTER_STAGE, READING_INTERACTION, member, rest_state, variation,
@@ -362,7 +362,12 @@ pub fn build_encounter_slices(
 /// the lore pages that gathering a level object of `world` brings out, with their places
 ///
 /// Observed (build 25810808, `Mount-quest` 130.9 s): the harvest of the beast glyph lock of
-/// `lore_tales_of_elysian_wilds_01_01` brought the page `..._01_01_alt` to the lock's place
+/// `lore_tales_of_elysian_wilds_01_01` brought the page `..._01_01_alt` to the lock's place.
+/// Observed (`unseal_ancient_glyph` 1781651955782 ms): the unseal of a Brimstone Sands glyph
+/// lock brought its page through events for the gatherer alone, so those count here. Observed
+/// (the same capture): the page `lore_tales_of_brimstone_sands_13_04` went 9.779 s after its
+/// card, as its slice's delayed event (10 s, `m_startDelayOnInit`) triggers its `Destroy`
+/// entity; the read that was still open ended with it (3746 14 ms before the delay's end).
 fn gathered_pages(index: &PakIndex, world: &WorldFile) -> Result<Vec<GatheredSpawn>, ToolError> {
     let assets = world
         .capitals
@@ -390,17 +395,28 @@ fn gathered_pages(index: &PakIndex, world: &WorldFile) -> Result<Vec<GatheredSpa
     });
     let mut timelines = SliceTimelines::new(PakSlices::new(index));
     let mut slices = PakSlices::new(index);
-    // the pages of each gathered slice, with their places in it
-    let mut pages: HashMap<String, Vec<(String, Transform)>> = HashMap::new();
+    // the pages of each gathered slice, with their places in it and when each removes itself
+    let mut pages: HashMap<String, Vec<(String, Transform, Option<f32>)>> = HashMap::new();
     for (path, read) in gatherables {
         let Some(slice) = read?? else {
             continue;
         };
         timelines.read(&slice.script)?;
-        for (page, _, place) in brought_when_depleted(&slice, &timelines, &mut slices)? {
-            if index.has(&page) && lore_title(&Slice::entry(index, &page)?).is_some() {
-                pages.entry(path.clone()).or_default().push((page, place));
+        for (page, _, place) in brought_when_depleted(&slice, &timelines, &mut slices, true)? {
+            if !index.has(&page) {
+                continue;
             }
+            let read_page = Slice::entry(index, &page)?;
+            if lore_title(&read_page).is_none() {
+                continue;
+            }
+            timelines.read(&read_page.script)?;
+            let gone_s = EventSlice::new(&read_page.root, &read_page.script, &timelines.layers)
+                .load_removal_s();
+            pages
+                .entry(path.clone())
+                .or_default()
+                .push((page, place, gone_s));
         }
     }
     let mut gathered = Vec::new();
@@ -415,7 +431,7 @@ fn gathered_pages(index: &PakIndex, world: &WorldFile) -> Result<Vec<GatheredSpa
             capital.rotation,
             capital.scale.unwrap_or(UNSCALED),
         );
-        for (page, place) in own {
+        for (page, place, gone_s) in own {
             let at = stands.then(place);
             let Some(turn) = at.quaternion() else {
                 continue;
@@ -426,6 +442,7 @@ fn gathered_pages(index: &PakIndex, world: &WorldFile) -> Result<Vec<GatheredSpa
                 slice: page.clone(),
                 at: at.translation.map(|value| value as f32),
                 turn: turn.map(|value| value as f32),
+                gone_s: *gone_s,
             });
         }
     }

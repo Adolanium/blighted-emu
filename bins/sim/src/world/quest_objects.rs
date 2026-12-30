@@ -22,8 +22,8 @@ use nw_messages::facet::component;
 use nw_messages::spreadshot::SpreadshotRequestMsg;
 use nw_messages::{
     BundleGroup, BundleMember, DamageDealtMsg, DamageReceiverState, FacetHeader,
-    GatheringInterruptedMsg, GdeMetadataReplicatedState, InteractionRequest, MemberState,
-    ServerMessage, StartWhisperMsg,
+    GatheringInterruptedMsg, GdeMetadataReplicatedState, InteractionEndedMsg, InteractionRequest,
+    MemberState, ServerMessage, StartWhisperMsg,
 };
 use nw_sim_core::Position;
 
@@ -341,7 +341,8 @@ impl SimWorld {
     /// fires the achievement's game event. A title that is no
     /// `LoreData` title, or whose note is not within reach of the player, on the level or on an
     /// encounter's object, is refused (status 2, Inferred as for a busy gather): a client cannot
-    /// read lore from anywhere.
+    /// read lore from anywhere. A read of an object's note ends when the object goes
+    /// ([`Self::end_reads_of_gone_notes`]).
     pub(super) fn read_lore(
         &mut self,
         entity: Entity,
@@ -355,17 +356,20 @@ impl SimWorld {
             .world
             .get::<Body>(entity)
             .map(|body| body.motion.position());
-        let note = self.content.lore_notes.titled(&title).filter(|note| {
-            at.is_some_and(|at| {
-                !self
-                    .content
-                    .lore_points
-                    .within(note.id, at, LORE_REACH_M)
-                    .is_empty()
-                    || self
-                        .encounter_objects
-                        .has_lore(&note.title, at, LORE_REACH_M)
-            })
+        let note = self.content.lore_notes.titled(&title);
+        let page = note.zip(at).and_then(|(note, at)| {
+            self.encounter_objects
+                .lore_object(&note.title, at, LORE_REACH_M)
+        });
+        let note = note.filter(|note| {
+            page.is_some()
+                || at.is_some_and(|at| {
+                    !self
+                        .content
+                        .lore_points
+                        .within(note.id, at, LORE_REACH_M)
+                        .is_empty()
+                })
         });
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
@@ -378,6 +382,10 @@ impl SimWorld {
         };
         let answer = gather_answer(number, request, LORE_ACCEPTED, name);
         send_now(&mut self.combat_messages, &player.connection, &[answer]);
+        if let Some(page) = page {
+            self.encounter_objects
+                .read(page, number, request.interaction);
+        }
         let achievement = note.achievement.clone();
         let first_read = !player
             .flow
@@ -397,6 +405,38 @@ impl SimWorld {
                 .map(str::to_owned)
         {
             self.fire_game_event(number, &event, now_ms);
+        }
+    }
+
+    /// Each lore read of a note whose encounter object went ends (3746 to the reader).
+    ///
+    /// Observed (retail `unseal_ancient_glyph`): the read of the glyph page (3743 at
+    /// 1781651958626 ms) ended by the server at 1781651965515 ms (3746), as the page's delayed
+    /// event removed it; the client's cancel (2473) came 14 ms after.
+    pub(super) fn end_reads_of_gone_notes(&mut self) {
+        for (number, interaction) in self.encounter_objects.reads_of_gone() {
+            let Some(entity) = self.player_by_number(number) else {
+                continue;
+            };
+            let Some(player) = self.world.get::<Player>(entity) else {
+                continue;
+            };
+            let reading = player
+                .last_interaction
+                .as_ref()
+                .is_some_and(|last| last.asked.1 == interaction && !last.cancelled);
+            if !reading {
+                continue;
+            }
+            let ended = ServerMessage::InteractionEnded(InteractionEndedMsg {
+                header: FacetHeader::of(component::INTERACTOR, number),
+            });
+            tracing::debug!(
+                player = number,
+                interaction,
+                "lore read of a gone note ended"
+            );
+            send_now(&mut self.combat_messages, &player.connection, &[ended]);
         }
     }
 
@@ -465,10 +505,11 @@ impl SimWorld {
     }
 
     /// The quest objects that player `entity` can hit, as targets of its attacks: each object
-    /// within the view radius that one of its quests wants broken
-    /// ([`Self::wants_broken`]), that it broke and that stays broken for it, or that a running
-    /// strike puzzle of it names; by its slot key, at its point, with [`QUEST_OBJECT_BODY`]. A
-    /// swing, a shot and a spell area meet one as they meet a mob ([`SimWorld::attack_places`]).
+    /// within the view radius that a weapon hit can break ([`Self::breaks_by_hits`]) and that one
+    /// of its quests wants broken ([`Self::wants_broken`]), that it broke and that stays broken
+    /// for it, or that a running strike puzzle of it names; by its slot key, at its point, with
+    /// [`QUEST_OBJECT_BODY`]. A swing, a shot and a spell area meet one as they meet a mob
+    /// ([`SimWorld::attack_places`]).
     pub(super) fn quest_object_places(&self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
         let Some(at) = self
             .world
@@ -484,6 +525,7 @@ impl SimWorld {
         let puzzles = self.open_strike_objects(player.number);
         objects
             .within(at, self.settings.interest_radius_m)
+            .filter(|(_, object)| self.breaks_by_hits(object))
             .filter(|(index, object)| {
                 puzzle_of(&puzzles, object).is_some()
                     || player.strikes.broken(*index, self.last_now_ms)
@@ -497,6 +539,20 @@ impl SimWorld {
                 )
             })
             .collect()
+    }
+
+    /// Whether a weapon hit can break quest object `object`: its gatherable needs no tool
+    /// (`Restriction` other than ToolRequired). Observed: the glyph lock slice
+    /// `lore_glyphtablet_ancientruins_13_19` (`16BS_AncientGlyphLock`, ToolRequired with the Azoth
+    /// staff) has no `DamageReceiverComponent`, and live 2026-12-30 01:40:53 a fire staff hit
+    /// broke it as a quest object and counted its game event; every gatherable that retail broke
+    /// by hits (the nodules, the vines, the gongs, the tablet `MB_MSQ2_DestroyRune_Tablet`) needs
+    /// no tool, and no `DamageableGatherable` variant of build 25810808 names a ToolRequired one.
+    fn breaks_by_hits(&self, object: &QuestObject) -> bool {
+        self.content
+            .gatherables
+            .get(lowercase_crc32(&object.gatherable))
+            .is_none_or(|gatherable| !gatherable.tool_required)
     }
 
     /// Whether a quest of player `number` wants quest object `object` broken: one counts its
@@ -1557,6 +1613,44 @@ mod tests {
         (world, entity, request)
     }
 
+    /// Retail `unseal_ancient_glyph`: the read of the glyph page (3743 at 1781651958626 ms)
+    /// was ended by the server (3746 at 1781651965515 ms) as the page's delayed event removed it.
+    #[test]
+    fn a_read_of_a_gathered_page_ends_when_the_page_goes() {
+        use crate::world::encounter_roots::tests::{
+            GLYPH_GROWS_BACK_MS, GLYPH_LOCK, GLYPH_PAGE_GONE_MS, GLYPH_PAGE_TITLE,
+            glyph_page_objects,
+        };
+        const PAGE_AT: [f32; 3] = [0.0, 10.0, 50.0];
+        let (mut world, _, request) = lore_reader(LoreNote::of(LORE_ID, GLYPH_PAGE_TITLE, None));
+        world.encounter_objects = glyph_page_objects(PAGE_AT);
+        world.encounter_objects.tick(NOW, SERVER_TIME);
+        world
+            .encounter_objects
+            .bring_gathered(&GLYPH_LOCK, NOW + GLYPH_GROWS_BACK_MS);
+        world.interact(
+            &connection(PLAYER),
+            request,
+            GLYPH_PAGE_TITLE.as_bytes(),
+            NOW,
+        );
+        let ended = |world: &mut SimWorld| {
+            let sent = messages_for(
+                &std::mem::take(&mut world.combat_messages),
+                &connection(PLAYER),
+            );
+            sent.iter()
+                .any(|message| matches!(message, ServerMessage::InteractionEnded(_)))
+        };
+        assert!(!ended(&mut world), "the read is open");
+        world.gathers_due(NOW + GLYPH_PAGE_GONE_MS - 1);
+        assert!(!ended(&mut world), "the page still stands");
+        world.gathers_due(NOW + GLYPH_PAGE_GONE_MS);
+        assert!(ended(&mut world), "the page went: its read ends");
+        world.gathers_due(NOW + GLYPH_PAGE_GONE_MS + 1);
+        assert!(!ended(&mut world), "once");
+    }
+
     #[test]
     fn a_lore_read_sets_the_achievement_its_row_names() {
         let (mut world, entity, request) = lore_reader(LoreNote::of(
@@ -1914,6 +2008,45 @@ mod tests {
             _ => None,
         });
         assert_eq!(card, Some(phased_gde_ref(id, RETAIL_PHASE)));
+    }
+
+    /// Live 2026-12-30 01:40:53: a fire staff hit broke the glyph lock of
+    /// `lore_glyphtablet_ancientruins_13_19`, whose slice has no damage receiver, and counted its
+    /// game event; a quest object of a gatherable that needs a tool is gathered, never hit.
+    #[test]
+    fn a_quest_object_that_needs_a_tool_is_no_target() {
+        use nw_content::gathering::{Gatherable, Gatherables};
+        /// `javelindata_gatherables` `16BS_AncientGlyphLock`: `GatheringType` and `Tradeskill`
+        /// AzothStaff, `Restriction` ToolRequired.
+        const AZOTH_STAFF: &str = "AzothStaff";
+        let (mut world, entity, _, _) = growth_world(SHOT_RANGE_M);
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            id: GROWTH.to_owned(),
+            gather_ms: 0,
+            respawn_ms: (GROWTH_RESPAWN_MS, GROWTH_RESPAWN_MS),
+            loot_table: None,
+            loot_container: true,
+            tradeskill: Some(AZOTH_STAFF.to_owned()),
+            tool_required: true,
+            gathering_type: Some(AZOTH_STAFF.to_owned()),
+            game_event: Some(GROWTH_EVENT.to_owned()),
+            action: None,
+            fragment: None,
+        }]);
+        world.content = Arc::new(content);
+        let number = quest_object_number(0);
+        assert!(
+            !world
+                .attack_places(entity)
+                .iter()
+                .any(|(place, _, _)| *place == number)
+        );
+        assert_eq!(
+            world.quest_object_hit(entity, PLAYER, number, NOW),
+            Some(Err(AttackRefusal::UnknownTarget))
+        );
+        assert!(!growth_counted(&world), "its quest step waits for a gather");
     }
 
     /// A growth no quest of the player wants is no target.

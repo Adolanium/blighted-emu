@@ -235,6 +235,12 @@ const TOOL_SLOTS: [(&str, u32); 4] = [
     ("Logging", 33),
     ("Harvesting", 34),
 ];
+/// The `GatheringType` of the gatherables that the Azoth staff opens (client enum
+/// `GatheringToolType` 4): the glyph locks `16BS_AncientGlyphLock*`, `17DW_ArcanaLock*`.
+const AZOTH_STAFF_GATHERING: &str = "AzothStaff";
+/// The paperdoll slot of the Azoth staff (client enum `PaperdollSlotAlias`: `AZOTHSTAFF_SLOT`
+/// 38, after `FISHING_SLOT` 37).
+const AZOTH_STAFF_SLOT: u32 = 38;
 /// The tradeskill of a corpse's gatherable (`GatherableData` `Tradeskill`: `Boar` is skinned,
 /// loot table `BoarSkinning`).
 pub(super) const SKINNING_TRADESKILL: &str = "Skinning";
@@ -1112,12 +1118,21 @@ impl SimWorld {
             })
             .flatten();
         // A crate of an Unknown variant rolls its gatherable's usual variant table (Inferred,
-        // [`nw_content::gathering::CrateLoot::usual_table`]).
+        // [`nw_content::gathering::CrateLoot::usual_table`]). A lock lid that no crate variant
+        // names (`16BS_LegionStoneTomb`, `16BS_AncientGlyphLock`: `FinalLootTable` Empty, their
+        // capitals without a variant name) rolls its own table: its chest holds the loot.
         let usual = (gatherable.loot_container && variant.is_none())
             .then(|| {
                 let crc = request.gatherable?;
                 let usual = self.content.crates.usual_table(crc);
-                tracing::info!(gatherable = %gatherable.id, ?usual, "crate of an unknown variant");
+                match usual {
+                    Some(table) => tracing::info!(
+                        gatherable = %gatherable.id, table, "crate of an unknown variant"
+                    ),
+                    None => tracing::debug!(
+                        gatherable = %gatherable.id, "crate that no variant names"
+                    ),
+                }
                 usual
             })
             .flatten();
@@ -1290,12 +1305,24 @@ impl SimWorld {
     /// Whether player `entity` may gather `gatherable`: one that needs its tradeskill's tool
     /// (`Restriction` ToolRequired) only with an item in the tool's slot (Inferred: retail
     /// answered the skinning knife's absence with the client's "No equipped Knife" prompt, live
-    /// 2026-09-18). A tradeskill without a known slot needs no tool.
+    /// 2026-09-18). A tradeskill without a known slot needs no tool. One of the Azoth staff
+    /// ([`AZOTH_STAFF_GATHERING`], also with `Tradeskill` None: `16BS_AncientGlyph_Backup`)
+    /// needs an item in [`AZOTH_STAFF_SLOT`] (Inferred as for the knife).
     fn holds_tool(&self, entity: Entity, gatherable: &Gatherable) -> bool {
+        if !gatherable.tool_required {
+            return true;
+        }
+        if gatherable.gathering_type.as_deref() == Some(AZOTH_STAFF_GATHERING) {
+            return self
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .is_some_and(|gear| gear.worn_item(AZOTH_STAFF_SLOT).is_some());
+        }
         let has_slot = TOOL_SLOTS
             .iter()
             .any(|(tradeskill, _)| gatherable.tradeskill.as_deref() == Some(*tradeskill));
-        !(gatherable.tool_required && has_slot) || self.worn_tool(entity, gatherable).is_some()
+        !has_slot || self.worn_tool(entity, gatherable).is_some()
     }
 
     /// Whether player `entity` meets the gather rule of `gatherable` (named by `crc` in the
@@ -1519,6 +1546,7 @@ impl SimWorld {
         self.nodes.tick(now_ms);
         self.cannon_shots_due(now_ms);
         self.encounter_objects.tick(now_ms, self.server_ms);
+        self.end_reads_of_gone_notes();
         self.use_owed_objects(now_ms);
         let gone: Vec<u64> = self
             .kept_gathers
@@ -4127,6 +4155,40 @@ pub(crate) mod tests {
         world.gathers_due(end_ms);
         world.gather_open_world(entity, NUMBER, chest, &[], end_ms);
         assert_eq!(world.open_gathers.len(), 1, "the chest is free");
+    }
+
+    /// `javelindata_questgatherables` `16BS_AncientGlyph_Backup`: `GatheringType` AzothStaff,
+    /// `Tradeskill` None, ToolRequired. It is gathered only with an item in the Azoth staff's
+    /// slot (client `PaperdollSlotAlias` `AZOTHSTAFF_SLOT` 38).
+    #[test]
+    fn an_azoth_staff_gather_needs_an_item_in_the_staff_slot() {
+        const BACKUP: &str = "16BS_AncientGlyph_Backup";
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            tradeskill: None,
+            gathering_type: Some(AZOTH_STAFF_GATHERING.to_owned()),
+            ..gatherable(BACKUP, false)
+        }]);
+        world.content = Arc::new(content);
+        place_nodes(&mut world, NUMBER, &[BACKUP]);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, BACKUP), &[], NOW);
+        assert!(
+            world.open_gathers.is_empty(),
+            "no staff, the pick is no staff"
+        );
+        let stand_in = world.content.kits.item(PICK).cloned().expect("an item");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.gear.as_mut().expect("gear").renew(
+                &stand_in,
+                (1, AZOTH_STAFF_SLOT),
+                0,
+                ItemReason::GmGive,
+            );
+        }
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, BACKUP), &[], NOW);
+        assert_eq!(world.open_gathers.len(), 1, "an item in the staff slot");
     }
 
     #[test]

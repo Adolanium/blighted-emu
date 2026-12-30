@@ -74,8 +74,9 @@ pub struct TownPropsFile {
     pub plots: Vec<PlotDoors>,
 }
 
-/// a prop that stands from the gather of a level object until that object grows back: the lore
-/// page of a beast glyph lock. its row of the table is the one of `slice`
+/// a prop that stands from the gather of a level object until that object grows back, or until
+/// its own slice removes it: the lore page of a beast glyph lock. its row of the table is the one
+/// of `slice`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatheredSpawn {
     /// the capital of the gathered object
@@ -86,6 +87,9 @@ pub struct GatheredSpawn {
     pub at: [f32; 3],
     /// its turn, a quaternion x, y, z, w
     pub turn: [f32; 4],
+    /// the seconds after its spawn that its own slice removes it; none when it stays
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_s: Option<f32>,
 }
 
 /// what the triggers of a creature do in its own slice, as its tree or its moves run them
