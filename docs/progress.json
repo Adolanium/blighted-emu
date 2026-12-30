@@ -126,6 +126,10 @@
             {
               "check": "Every column of a water map keeps the floor of its water, so a cave or a room under a lake is dry and a pool above a body does not make it swim (2026-12-26, tests). `just content` builds the water maps of 17 levels, dungeons and raids with them.",
               "proof": "tests"
+            },
+            {
+              "check": "The trading post building in town stands as the client shows it (2026-12-09, tests on the real collision). Live 2026-12-09: the server used the level's octagonal platform, while the client shows the finished trading post building, turned 22 degrees. So the server held the body 0.53 m under the client inside (the fall through the floor), stopped it on rails the client does not have (the invisible wall), and let it pass where the client has walls. The collision now holds that building, and the server puts it at each of the 13 trading posts with its retail turn.",
+              "proof": "tests"
             }
           ]
         },
@@ -152,8 +156,8 @@
               "proof": "live"
             },
             {
-              "check": "The patched copy asks Steam for a real login ticket, like retail (tests only, 2026-12-20): the offline Steam ticket change (an empty ticket) is gone from `scripts/patch-client.py`. Steam must run online. An empty or unsigned ticket still logs in, with no Steam id. Not yet played live.",
-              "proof": "tests"
+              "check": "The patched copy asks Steam for a real login ticket, like retail (2026-12-20): the offline Steam ticket change (an empty ticket) is gone from `scripts/patch-client.py`. Steam must run online. Live 2026-12-23: the server took the Steam id from the ticket of a real login.",
+              "proof": "live"
             },
             {
               "check": "Players patch their own game with one command, `scripts/patch-client.py` (2026-12-21, tests, and run on copies of the real client on Linux): it needs only Python 3, finds the game in the Steam libraries, adds the AWS proxy change on Windows by itself, refuses a client that is not build 25810808, and writes a record next to the copy. Its copies for Linux and for Windows are byte for byte the ones that the launcher made before. Not yet run on a Windows PC.",
@@ -161,6 +165,10 @@
             },
             {
               "check": "The patched client takes a paste of any text without control characters (paste filter edit, patch set revision 2).",
+              "proof": "tests"
+            },
+            {
+              "check": "The client patch leaves the client's own place correction limits at retail's: 0.01 m while moving, 0.3 m over the ground at rest (2026-12-09, tests). The 0.5 m limits of 2026-12-01 did not stop the cast and sheathe restarts and hid smaller gaps; they are gone.",
               "proof": "tests"
             }
           ]
@@ -264,6 +272,10 @@
             {
               "check": "The character select screen starts on the character played last (tests only, 2026-12-12): each character in the login list carries the seconds since its last time in the world, as retail does.",
               "proof": "tests"
+            },
+            {
+              "check": "A player's Steam id (2026-12-20, tests only): `edge-http` checks the client's Steam ticket at `/steam` and in the queue request against Valve's public key, app 1063730 and the expiry, and takes the id only from the signed part. Each account keeps its first Steam id (global migration 0016); a ticket of another id is refused and logged, and no ticket ever stops a login. Other players get the id as retail sends it (1,267 retail ledgers): the 3935 `platformAccountId` and `platformType` on every card, the chat lines, the player data of an online player, the mute notice, group finder members, company invites, generic invites, and the queue token's `SteamUserId`. Copies made with the old offline Steam ticket change send an empty ticket and get no id; the patched copy now sends the real ticket. Live 2026-12-23: a real ticket gave the account its Steam id; the other-player fields are tests only.",
+              "proof": "tests"
             }
           ]
         },
@@ -318,7 +330,7 @@
               "proof": "tests"
             },
             {
-              "check": "The server names each received datagram in 3 acks, 16 ms apart, as the retail server does (2026-12-27, tests, not played); the gateway logs each loss warning with its counts. Whether this ends the network warning pop-up needs a live test.",
+              "check": "The server names each received datagram in 3 acks, 16 ms apart, as the retail server does (2026-12-27, tests); the gateway logs each loss warning with its counts. It does not end the network warning: in a live play of 2026-12-28 the client still raised 8 connection warnings in about 14 minutes.",
               "proof": "tests"
             }
           ]
@@ -344,8 +356,8 @@
               "proof": "bots"
             },
             {
-              "check": "Real clients crossing cell borders: Unknown.",
-              "proof": "none"
+              "check": "Real clients cross sim borders: in a live play of 2026-12-24 (UTC) the project owner went from one sim to the other at x = 7808 two times, with no pull of 0.10 m or more there.",
+              "proof": "live"
             },
             {
               "check": "In the last run 9.6 % of the busiest sim's ticks were still over 33 ms (1 late tick in 120 s).",
@@ -554,7 +566,7 @@
               "proof": "tests"
             },
             {
-              "check": "Players change the layer with `!layer <number>`, with a wait between two moves and not in a fight, dead or in an instance. The player keeps its place, items and quests.",
+              "check": "Players change the layer with `!layer <number>`, with a wait between two moves and not in a fight, dead or in an instance. The player keeps its place, items and quests. Live 2026-12-23: the project owner moved from layer 1 to layer 2 with `!layer 2`, by a real game client.",
               "proof": "tests"
             },
             {
@@ -706,12 +718,8 @@
               "proof": "code"
             },
             {
-              "check": "GM chat commands: not checked live.",
-              "proof": "none"
-            },
-            {
-              "check": "In the 2026-10-30 camp test the client sent no chat line at all (cause: likely the chat probation flag, sent since c3c84794).",
-              "proof": "none"
+              "check": "GM chat commands work live: the client sends the chat line, the server runs the command and answers, with `!layer` (2026-12-23) and `!azoth 1000` (2026-12-28). An unknown command answers with the help hint.",
+              "proof": "live"
             },
             {
               "check": "Game master `!faction <syndicate|marauder|covenant> [player]` sets a faction, and the social service hears it at once (before, only at the next save round); `!company <name>` makes a company of the game master's faction with the game master as governor, and the answer says if it was made, the name is taken, the game master is in a company or has no faction (bots, 2026-11-14: a bot set its faction, made a company, gave it Monarch's Bluffs with `!owner` and used the war board).",
@@ -1100,7 +1108,7 @@
               "proof": "live"
             },
             {
-              "check": "A player logs in and plays on the test server after the change, and an admin site Apply with a design file merges into the new layout.",
+              "check": "An admin site Apply with a design file merges into the new layout: not checked. Play on the new layout works (live 2026-12-26 and 2026-12-27).",
               "proof": "none"
             },
             {
@@ -1567,16 +1575,16 @@
               "proof": "tests"
             },
             {
-              "check": "A walk stop, a turn in place, a pose change and a sheathe go to the next state 200 ms before their length, as in retail (2026-12-08, tests with keyboard and controller). The game's own test of an animation's end is done 0.2 s early when the action list names no other time; the server read that as 0 and waited 6 records too long, so the hatchet and great sword sheathes stayed until a move key. Tests: `a_sheathe_ends_two_tenths_before_its_row_ends_with_keyboard_and_controller`, `a_run_let_go_goes_to_the_idle_two_tenths_before_the_end_of_the_stop`.",
+              "check": "A walk stop, a turn in place, a pose change and a sheathe go to the next state 200 ms before their length, as in retail (2026-12-08, tests with keyboard and controller). The game's own test of an animation's end is done 0.2 s early when the action list names no other time; the server read that as 0 and waited 6 records too long, so the hatchet and great sword sheathes stayed until a move key. The sheathe part was the earlier player code; its test went with it in 1371572a. Test: `a_run_let_go_goes_to_the_idle_two_tenths_before_the_end_of_the_stop`.",
               "proof": "tests"
             },
             {
-              "check": "A weapon key from a sheathed hand plays the weapon's own stand and draw in the record of the key, as the client does (2026-12-08, tests with keyboard and controller). Before, the server played the empty-hand stand and draw in that record and the weapon's in the next, so a draw with a quick turn or dodge corrected the player. Test: `a_weapon_key_draws_with_the_weapons_own_moves_in_its_record_with_keyboard_and_controller`.",
-              "proof": "tests"
+              "check": "A weapon key from a sheathed hand plays the weapon's own stand and draw in the record of the key, as the client does (2026-12-08, tests with keyboard and controller). Before, the server played the empty-hand stand and draw in that record and the weapon's in the next, so a draw with a quick turn or dodge corrected the player. Test: `a_weapon_key_draws_with_the_weapons_own_moves_in_its_record_with_keyboard_and_controller`. Earlier player code: its code and test were removed when players moved to the client's script (1371572a).",
+              "proof": "none"
             },
             {
-              "check": "An action's animation that ends exactly on a frame edge ends one record later, as the client's own records show (2026-12-08, tests with keyboard and controller at the client's 1/30 s frames, and an offline replay of a live play). Before, the great sword and hatchet sheathes and draws, the run stop and the dodge ended one record before the client and took it over. A hit shake still ends at its full length, as retail. The client's own cause is not known. Tests: `a_sheathe_ends_two_tenths_before_its_row_ends_with_keyboard_and_controller`, `a_weapon_key_draws_with_the_weapons_own_moves_in_its_record_with_keyboard_and_controller`, `a_fragment_is_done_at_the_end_of_its_animation_less_its_offset`.",
-              "proof": "tests"
+              "check": "An action's animation that ends exactly on a frame edge ends one record later, as the client's own records show (2026-12-08, tests with keyboard and controller at the client's 1/30 s frames, and an offline replay of a live play). Before, the great sword and hatchet sheathes and draws, the run stop and the dodge ended one record before the client and took it over. A hit shake still ends at its full length, as retail. The client's own cause is not known. Tests: `a_sheathe_ends_two_tenths_before_its_row_ends_with_keyboard_and_controller`, `a_weapon_key_draws_with_the_weapons_own_moves_in_its_record_with_keyboard_and_controller`, `a_fragment_is_done_at_the_end_of_its_animation_less_its_offset`. Earlier player code: its code and test were removed when players moved to the client's script (1371572a and 0dc94df3).",
+              "proof": "none"
             },
             {
               "check": "Open: the end of the summon animation's upper-body slot. In retail it rests at the full length in most summons; the rule for it is not proven.",
@@ -1591,24 +1599,24 @@
               "proof": "tests"
             },
             {
-              "check": "The action-list runner reads the game's virtual inputs as the client does (2026-12-07, tests and an offline replay of a live play, keyboard and controller): an attack key counts for an action list only when the list's own condition for that input can hold, so a hatchet throw aim no longer starts a light attack, and an attack key that is only held after its release no longer fills the next-attack buffer. When the client names its next action in its input record and the game's action lists allow that step from the server's state, the server takes the client's step. Tests: `the_attack_key_s_virtual_input_is_off_in_a_throw_aim_with_keyboard_and_controller`, `a_proposed_step_near_its_clip_is_taken_and_one_the_rules_rule_out_is_not`, `a_proposed_action_starts_only_where_the_grid_lets_it`, `the_virtual_input_lists_give_their_named_conditions`.",
-              "proof": "tests"
+              "check": "The action-list runner reads the game's virtual inputs as the client does (2026-12-07, tests and an offline replay of a live play, keyboard and controller): an attack key counts for an action list only when the list's own condition for that input can hold, so a hatchet throw aim no longer starts a light attack, and an attack key that is only held after its release no longer fills the next-attack buffer. When the client names its next action in its input record and the game's action lists allow that step from the server's state, the server takes the client's step. Tests: `the_attack_key_s_virtual_input_is_off_in_a_throw_aim_with_keyboard_and_controller`, `a_proposed_step_near_its_clip_is_taken_and_one_the_rules_rule_out_is_not`, `a_proposed_action_starts_only_where_the_grid_lets_it`, `the_virtual_input_lists_give_their_named_conditions`. Earlier player code: its code and test were removed when players moved to the client's script (0dc94df3).",
+              "proof": "none"
             },
             {
-              "check": "Weapon keys and the sheathe key after a swap by the weapon key (2026-12-07 fourth live test, tests and an offline replay of the live play): a draw by weapon key 2 left the runner on option 2 for good, so after the gear swapped to another weapon the server took no weapon key and no sheathe key, and the new weapon read the old weapon's tags (a hatchet with an ice gauntlet's tags). The option a draw puts in use now follows the gear. In the replay the server now takes each weapon key and sheathe key of that play. Test: `a_main_hand_option_put_in_use_follows_the_gear_as_it_swaps_and_the_heart_gem_does_not`.",
-              "proof": "tests"
+              "check": "Weapon keys and the sheathe key after a swap by the weapon key (2026-12-07 fourth live test, tests and an offline replay of the live play): a draw by weapon key 2 left the runner on option 2 for good, so after the gear swapped to another weapon the server took no weapon key and no sheathe key, and the new weapon read the old weapon's tags (a hatchet with an ice gauntlet's tags). The option a draw puts in use now follows the gear. In the replay the server now takes each weapon key and sheathe key of that play. Test: `a_main_hand_option_put_in_use_follows_the_gear_as_it_swaps_and_the_heart_gem_does_not`. Earlier player code: its code and test were removed when players moved to the client's script (0dc94df3).",
+              "proof": "none"
             },
             {
-              "check": "Hatchet aimed throw (2026-12-07 fourth live test, tests and an offline replay, keyboard and controller): a click while aiming starts the throw only, as on the client. Before, the server also started a melee swing beside the throw, which moved the body and pulled the player back. An action that a clip asks for now starts first, and its start changes apply before the other actions test their rules. Test: `an_action_a_clip_asks_for_starts_first_and_its_changes_stop_the_others`.",
-              "proof": "tests"
+              "check": "Hatchet aimed throw (2026-12-07 fourth live test, tests and an offline replay, keyboard and controller): a click while aiming starts the throw only, as on the client. Before, the server also started a melee swing beside the throw, which moved the body and pulled the player back. An action that a clip asks for now starts first, and its start changes apply before the other actions test their rules. Test: `an_action_a_clip_asks_for_starts_first_and_its_changes_stop_the_others`. Earlier player code: its code and test were removed when players moved to the client's script (0dc94df3).",
+              "proof": "none"
             },
             {
               "check": "Open: hatchet aimed throws with fast clicks replay the throw animation about 4 times a second (live 2026-12-08). The 2026-12-09 fix of the throw's start record (see Ranged and magic) is the inferred cause; a live check is open.",
               "proof": "none"
             },
             {
-              "check": "A tag group clear and a tag of that group set at the same time leave the set tag (2026-12-07, tests; the order is seen in the client's trace of a back dodge). Test: `a_group_clear_and_a_set_of_its_tag_in_one_step_keep_the_set_tag`.",
-              "proof": "tests"
+              "check": "A tag group clear and a tag of that group set at the same time leave the set tag (2026-12-07, tests; the order is seen in the client's trace of a back dodge). Test: `a_group_clear_and_a_set_of_its_tag_in_one_step_keep_the_set_tag`. Earlier player code: its code and test were removed when players moved to the client's script (0dc94df3).",
+              "proof": "none"
             },
             {
               "check": "An animation variant needs the tags of the animation it is built on and its own tags (2026-12-07, tests and an offline replay: fewer missed void gauntlet starts). Test: `a_sequence_built_on_another_needs_that_ones_tags_and_its_own`.",
@@ -1619,8 +1627,8 @@
               "proof": "none"
             },
             {
-              "check": "A back dodge with the weapon put away rolls back, as on the client (2026-12-08, tests and an offline replay of a live play, keyboard and controller). The roll direction rule needs a weapon class tag; with no weapon drawn the server now gives the `Unarmed` tag, so the back key picks the back roll. A controller reads the strafe setting by its own name, which is off, so its stick pulled back rolls the way the stick points, as the game's dodge rules say. Before, the server rolled forward and pulled the player. Test: `a_player_with_the_weapon_away_rolls_back_on_the_back_key_and_toward_a_pulled_pad_stick`.",
-              "proof": "tests"
+              "check": "A back dodge with the weapon put away rolls back, as on the client (2026-12-08, tests and an offline replay of a live play, keyboard and controller). The roll direction rule needs a weapon class tag; with no weapon drawn the server now gives the `Unarmed` tag, so the back key picks the back roll. A controller reads the strafe setting by its own name, which is off, so its stick pulled back rolls the way the stick points, as the game's dodge rules say. Before, the server rolled forward and pulled the player. Test: `a_player_with_the_weapon_away_rolls_back_on_the_back_key_and_toward_a_pulled_pad_stick`. Earlier player code: its code and test were removed when players moved to the client's script (1371572a).",
+              "proof": "none"
             },
             {
               "check": "Open: while aiming a hatchet throw, the client plays its out-of-stamina aim animation at times and the server does not. Cause Unknown.",
@@ -1659,8 +1667,8 @@
               "proof": "tests"
             },
             {
-              "check": "A mantle moves the body as retail climbs did (2026-12-09, tests with keyboard and controller). Retail own climbs (60 low, 40 high) rose the same share of the wall in each record and went on by the clip's own root motion; the speed of the press went on for the first three records only. The server now reads the clip's root (`unarmed_mantle_low`, `unarmed_mantle_high`) and that rise, and the climb ends where the action lists end the mantle, with the body on the top. Before, the server rose evenly over half a second (live 2026-12-09: 0.14 m a record where the client rose 0.4 m), so the client was pulled back at the start, and the server ended 0.5 to 1.1 m past the client and fell off the top. Tests: `a_low_mantle_rises_and_goes_on_as_retail_climbs_did`, `a_mantle_ends_where_the_runner_ends_its_action_on_the_top`.",
-              "proof": "tests"
+              "check": "A mantle moves the body as retail climbs did (2026-12-09, tests with keyboard and controller). Retail own climbs (60 low, 40 high) rose the same share of the wall in each record and went on by the clip's own root motion; the speed of the press went on for the first three records only. The server now reads the clip's root (`unarmed_mantle_low`, `unarmed_mantle_high`) and that rise, and the climb ends where the action lists end the mantle, with the body on the top. Before, the server rose evenly over half a second (live 2026-12-09: 0.14 m a record where the client rose 0.4 m), so the client was pulled back at the start, and the server ended 0.5 to 1.1 m past the client and fell off the top. Tests: `a_low_mantle_rises_and_goes_on_as_retail_climbs_did`, `a_mantle_ends_where_the_runner_ends_its_action_on_the_top`. Earlier player code: its code and test were removed when players moved to the client's script (7a1b56b4).",
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-08, client trace): in the town, some server jumps do not rise at all while the client jumps 0.5 to 0.8 m, and some go lower than the client's. Cause Unknown; the town's collision is the first place to look.",
@@ -1671,8 +1679,8 @@
               "proof": "none"
             },
             {
-              "check": "A held attack key takes no transition clip that has a key lockout (`SingleActivationKeyLockout`); only a new press does, as on the client. This keeps the staff, ice gauntlet, void gauntlet, flail, greatsword and great axe heavy chains in step with the client (2026-12-08, tests).",
-              "proof": "tests"
+              "check": "A held attack key takes no transition clip that has a key lockout (`SingleActivationKeyLockout`); only a new press does, as on the client. This keeps the staff, ice gauntlet, void gauntlet, flail, greatsword and great axe heavy chains in step with the client (2026-12-08, tests). Earlier player code: its code and test were removed when players moved to the client's script (0dc94df3).",
+              "proof": "none"
             },
             {
               "check": "A step that a transition clip starts, whose fragment retail never started, plays in the layer state of the action that started it (the musket stance aim; 2026-12-08, tests).",
@@ -1684,10 +1692,6 @@
             },
             {
               "check": "A body in the air lands only on a top near its feet, not on a stone top more than a step above them (2026-12-08, tests).",
-              "proof": "tests"
-            },
-            {
-              "check": "A falling shot that meets no body and no solid comes down on the terrain under its arc, so the musket trap toss lands and places its trap (2026-12-08, tests).",
               "proof": "tests"
             },
             {
@@ -1703,16 +1707,8 @@
               "proof": "none"
             },
             {
-              "check": "The trading post building in town stands as the client shows it (2026-12-09, tests on the real collision). Live 2026-12-09: the server used the level's octagonal platform, while the client shows the finished trading post building, turned 22 degrees. So the server held the body 0.53 m under the client inside (the fall through the floor), stopped it on rails the client does not have (the invisible wall), and let it pass where the client has walls. The collision now holds that building, and the server puts it at each of the 13 trading posts with its retail turn.",
-              "proof": "tests"
-            },
-            {
               "check": "Open (live 2026-12-08, client trace): after the unstuck and a jump, the server holds a strafe while the client starts a sprint, about 30 take-overs. Cause not known yet.",
               "proof": "none"
-            },
-            {
-              "check": "The client patch leaves the client's own place correction limits at retail's: 0.01 m while moving, 0.3 m over the ground at rest (2026-12-09, tests). The 0.5 m limits of 2026-12-01 did not stop the cast and sheathe restarts and hid smaller gaps; they are gone. The server's `player pull` log line uses the retail rule, so every gap the retail client corrects shows.",
-              "proof": "tests"
             },
             {
               "check": "Open: after a climb with the forward key held, the client sprints and the server runs a strafe start; the client then restarts its sprint start each record and the server takes it over each time, so the player stands in the sprint start pose until the key is let go (live 2026-12-09). Which condition keeps the server's sprint off is not known yet.",
@@ -1731,8 +1727,8 @@
               "proof": "none"
             },
             {
-              "check": "A body that walks or runs off an edge turns to the keys' way at 50 degrees a second in the fall, as retail (2026-12-09, tests with keyboard and controller). Retail own falls (400 off an edge, keys turned 20 degrees or more): a turn cap of 40 to 50 degrees a second left a mean gap of 10 degrees to retail's way; a turn at once, the server's rule before, 22. Live 2026-12-09: the client's body turned 1.66 degrees a record in a fall, the server took the keys' way at once and landed up to 0.7 m away, so the player was pulled after jumps off stairs and ledges. The rule for a controller stick is inferred from the keys. Test: `a_body_falling_off_an_edge_turns_to_the_keys_at_the_fall_rate_with_keyboard_and_controller`.",
-              "proof": "tests"
+              "check": "A body that walks or runs off an edge turns to the keys' way at 50 degrees a second in the fall, as retail (2026-12-09, tests with keyboard and controller). Retail own falls (400 off an edge, keys turned 20 degrees or more): a turn cap of 40 to 50 degrees a second left a mean gap of 10 degrees to retail's way; a turn at once, the server's rule before, 22. Live 2026-12-09: the client's body turned 1.66 degrees a record in a fall, the server took the keys' way at once and landed up to 0.7 m away, so the player was pulled after jumps off stairs and ledges. The rule for a controller stick is inferred from the keys. Test: `a_body_falling_off_an_edge_turns_to_the_keys_at_the_fall_rate_with_keyboard_and_controller`. Earlier player code: its code and test were removed when players moved to the client's script (75bcde5f).",
+              "proof": "none"
             },
             {
               "check": "Reading a note or talking keeps a sheathed weapon away; the inventory and prone draw it again (2026-12-09, tests), as retail.",
@@ -1867,8 +1863,8 @@
               "proof": "live"
             },
             {
-              "check": "A sheathe of a flail with a shield ends at the time of the animation the client builds it on (2026-12-14, tests with keyboard and controller, standing and moving). The client builds the flail and shield's sheathe on the plain one-handed sheathe (600 ms), not on the flail's own (800 ms). The server timed it by the flail's own, kept the sheathe for 18 records where the client kept it 12 to 14, and the client replayed the sheathe in each of those records, so the flail stayed in the hand (live 2026-12-14). Test: `a_flail_with_a_shield_sheathes_in_the_time_of_the_row_it_builds_on`. Not played yet.",
-              "proof": "tests"
+              "check": "A sheathe of a flail with a shield ends at the time of the animation the client builds it on (2026-12-14, tests with keyboard and controller, standing and moving). The client builds the flail and shield's sheathe on the plain one-handed sheathe (600 ms), not on the flail's own (800 ms). The server timed it by the flail's own, kept the sheathe for 18 records where the client kept it 12 to 14, and the client replayed the sheathe in each of those records, so the flail stayed in the hand (live 2026-12-14). Test: `a_flail_with_a_shield_sheathes_in_the_time_of_the_row_it_builds_on`. Not played yet. Earlier player code: its code and test were removed when players moved to the client's script (1371572a).",
+              "proof": "none"
             },
             {
               "check": "The auto traversal option (2026-12-12, tests with keyboard and controller): with the option on, a walk into a fence or a step vaults or steps up with no jump key, as the retail client does. Before, the server ignored the option and each auto vault pulled the player back.",
@@ -2023,8 +2019,8 @@
               "proof": "none"
             },
             {
-              "check": "A jump pressed while the game's jump action does not start (out of stamina: the jump list's `IfCanDodge` holds the press) does not lift the server body, with keyboard and controller (2026-12-17, tests). Bug, live 2026-12-18 UTC: a jump pressed in an exhausted sprint up some steps did nothing on the client, but the server body jumped on the key alone, flew up to 0.46 m higher and landed two records late, and the client was pulled back at the landing.",
-              "proof": "tests"
+              "check": "A jump pressed while the game's jump action does not start (out of stamina: the jump list's `IfCanDodge` holds the press) does not lift the server body, with keyboard and controller (2026-12-17, tests). Bug, live 2026-12-18 UTC: a jump pressed in an exhausted sprint up some steps did nothing on the client, but the server body jumped on the key alone, flew up to 0.46 m higher and landed two records late, and the client was pulled back at the landing. Earlier player code: its code and test were removed when players moved to the client's script (75bcde5f).",
+              "proof": "none"
             },
             {
               "check": "A moving jump falls from its top at the pull of a fall from an edge (9.8 m/s²), not at the rise's pull, with keyboard and controller (2026-12-17, tests). Retail moving jumps fell from their top at a median 9.71 m/s² (170 jumps of the retail own ledgers). Bug, live 2026-12-18 UTC: after a running jump off a ledge the server body landed a record before the client and pulled it into the landing roll in the air.",
@@ -2039,8 +2035,8 @@
               "proof": "tests"
             },
             {
-              "check": "A bow's aimed shot keeps its shot clip when it takes the `Bow_Charge` case, which has no clip in this client build: the aim layer plays on and the reload starts at the shot's own 467 ms, as in 15 of 16 retail aimed shots (2026-12-18, tests). Before, the server ended the shot a record later and restarted the aim, and the client was taken over about 12 times per aimed shot.",
-              "proof": "tests"
+              "check": "A bow's aimed shot keeps its shot clip when it takes the `Bow_Charge` case, which has no clip in this client build: the aim layer plays on and the reload starts at the shot's own 467 ms, as in 15 of 16 retail aimed shots (2026-12-18, tests). Before, the server ended the shot a record later and restarted the aim, and the client was taken over about 12 times per aimed shot. Earlier player code: its code and test were removed when players moved to the client's script (75bcde5f).",
+              "proof": "none"
             },
             {
               "check": "A bow hip shot press counts for the next hip shot only from the record that starts at or after the 400 ms buffer start: in 535 retail hip shots a last press at 12 records never gave a new shot (2026-12-18, tests, keyboard and game pad). Before, the server fired an extra hip shot from that press.",
@@ -2052,38 +2048,6 @@
             },
             {
               "check": "The own state's rotation is the body's facing, sent when it turns, and lookDir the camera's: with freeform movement on, a run back keeps facing back after the stop and after the inventory closes (retail arvaysa_running_back_freedom_movement)",
-              "proof": "tests"
-            },
-            {
-              "check": "Other players see the body's facing too (2026-12-20, tests only): a freeform or pad run back faces back after the stop; the keys with freeform off face the camera; the inventory turns the body round with its clip and back after the close; a server area hand-off keeps the look apart from the facing. Retail ledgers: 1,267 files, 3,077 standing inventory opens.",
-              "proof": "tests"
-            },
-            {
-              "check": "Other players get the public part of a player's own states as retail sends it (2026-12-20, tests only; all 1,267 retail ledgers, 42,636 cards of other players): the group, company, game mode, interaction target, downed state, temporary sides, objectives grace time, invite, builder state and music (slot 0 of each), on the card from the first change on and as each change; the level up; the visual scripts of used potions and items",
-              "proof": "tests"
-            },
-            {
-              "check": "Other players get the rest of a player's state as retail sends it (2026-12-20, tests only; 1,267 retail ledgers): the last card values, the stance and teleport children of the action state, the interact, align-to-terrain, swim and stealth children, and the grit, rest, stance and block children. Sims and the director must run the same build (the ghost format changed).",
-              "proof": "tests"
-            },
-            {
-              "check": "Invulnerability counts like retail (2026-12-20, tests only): the player script runner reads the invulnerability clips of the game data (a dodge is 0 to 0.5 s and shows the immune text on a hit), other players get the counts and death's door, and a hit in a shown clip shows the target its immune text (1924).",
-              "proof": "tests"
-            },
-            {
-              "check": "Other players get a player's world calls (2026-12-20, tests only): the mount enable (2749), the time answers and day phase changes, the converted items of a flagged death (6526), the company data changes (5429), and area and emote chat lines on the sender's header; instant status effect scripts and potion scripts (608) go to the holder and the players that see it; the hit scan codec (2832) reads the retail 97-byte body.",
-              "proof": "tests"
-            },
-            {
-              "check": "A revive answer names no object (2026-12-20, tests only; retail 134 of 134 empty), and every arena player, the dead one too, gets the death recap (4977).",
-              "proof": "tests"
-            },
-            {
-              "check": "A tether held by what its shot hit ties it to its caster for every player near (2909, 2026-12-20, tests only): the Claw Shot tether; retail 1,462 calls in 1,267 ledgers, the second id the caster in 996 of 996 calls with a known spell. The Draining Tether (no shot) sends none: what it ties to is Unknown.",
-              "proof": "tests"
-            },
-            {
-              "check": "A player's Steam id (2026-12-20, tests only): `edge-http` checks the client's Steam ticket at `/steam` and in the queue request against Valve's public key, app 1063730 and the expiry, and takes the id only from the signed part. Each account keeps its first Steam id (global migration 0016); a ticket of another id is refused and logged, and no ticket ever stops a login. Other players get the id as retail sends it (1,267 retail ledgers): the 3935 `platformAccountId` and `platformType` on every card, the chat lines, the player data of an online player, the mute notice, group finder members, company invites, generic invites, and the queue token's `SteamUserId`. Copies made with the old offline Steam ticket change send an empty ticket and get no id; the patched copy now sends the real ticket. Not proved on a real ticket: no capture or log holds one.",
               "proof": "tests"
             },
             {
@@ -2365,7 +2329,23 @@
               "proof": "tests"
             },
             {
-              "check": "A player's new state takes the server time at which its input came, at most 100 ms before it goes out, as retail does (2026-12-27, tests, not played). In retail open-world and war recordings 5 % of the new player states came 15 to 18 ms apart, though the client's frame times are never under 33 ms; the old rule that retail stamps by the client's frame times (2026-11-18) was wrong, and ours then had 1 %. The 100 ms limit keeps states fresh when inputs come in bursts (live 2026-11-18: stamps up to 1,132 ms old without it). Mob states stay on 33 ms steps in retail; how ours space now needs a fresh recording.",
+              "check": "A player's new state takes the server time at which its input came, at most 100 ms before it goes out, as retail does (2026-12-27, tests; played 2026-12-28 in a short live run: client take-overs fell to 62 in 12.9 minutes, from 227 in 38.7 minutes before). In retail open-world and war recordings 5 % of the new player states came 15 to 18 ms apart, though the client's frame times are never under 33 ms; the old rule that retail stamps by the client's frame times (2026-11-18) was wrong, and ours then had 1 %. The 100 ms limit keeps states fresh when inputs come in bursts (live 2026-11-18: stamps up to 1,132 ms old without it). Mob states stay on 33 ms steps in retail; how ours space now needs a fresh recording.",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players see the body's facing too (2026-12-20, tests only): a freeform or pad run back faces back after the stop; the keys with freeform off face the camera; the inventory turns the body round with its clip and back after the close; a server area hand-off keeps the look apart from the facing. Retail ledgers: 1,267 files, 3,077 standing inventory opens.",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players get the public part of a player's own states as retail sends it (2026-12-20, tests only; all 1,267 retail ledgers, 42,636 cards of other players): the group, company, game mode, interaction target, downed state, temporary sides, objectives grace time, invite, builder state and music (slot 0 of each), on the card from the first change on and as each change; the level up; the visual scripts of used potions and items",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players get the rest of a player's state as retail sends it (2026-12-20, tests only; 1,267 retail ledgers): the last card values, the stance and teleport children of the action state, the interact, align-to-terrain, swim and stealth children, and the grit, rest, stance and block children. Sims and the director must run the same build (the ghost format changed).",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players get a player's world calls (2026-12-20, tests only): the mount enable (2749), the time answers and day phase changes, the converted items of a flagged death (6526), the company data changes (5429), and area and emote chat lines on the sender's header; instant status effect scripts and potion scripts (608) go to the holder and the players that see it; the hit scan codec (2832) reads the retail 97-byte body.",
               "proof": "tests"
             }
           ]
@@ -2439,8 +2419,8 @@
               "proof": "tests"
             },
             {
-              "check": "The emotes of the player's compiled script: not tested, and its emote step only writes a warning to the log.",
-              "proof": "none"
+              "check": "The player's compiled script plays the emotes (2026-12-21, tests): it starts an emote and plays it until it ends it, bars emotes where the script says so, and names the emote's animation; the server lets an emote run when it is free or held.",
+              "proof": "tests"
             },
             {
               "check": "The emote's `ApplyMoveSpeedMultiplier MoveSpeedMod` (at most 1.0) does not scale its root motion: the sim keeps no `MoveSpeedMod` stat for any player move yet.",
@@ -2638,10 +2618,6 @@
               "proof": "tests"
             },
             {
-              "check": "The stamina price of a block (2026-12-25, tests): it is lower against a mob of a lower level (5 % for each level, at least half; 858 of 1,075 retail blocks fit), it takes the shield's own stability (152 of 156), and a second blocked hit within half a second costs 15 % less. Not known: why 26 of 96 such great sword blocks fit neither price.",
-              "proof": "tests"
-            },
-            {
               "check": "An area hit names a body part that the mob has (2026-12-27, tests, not played): the client draws the damage number at that part. Before, hammer area hits on a lion named the torso it does not have, and showed no number.",
               "proof": "tests"
             },
@@ -2720,6 +2696,10 @@
             {
               "check": "Open: the client's tired idle after an empty bar. Retail is mixed (169 cases: 46 tired, 87 plain, 36 both); which client rule picks it is Unknown. The server plays the tired idle until the bar is full.",
               "proof": "none"
+            },
+            {
+              "check": "Invulnerability counts like retail (2026-12-20, tests only): the player script runner reads the invulnerability clips of the game data (a dodge is 0 to 0.5 s and shows the immune text on a hit), other players get the counts and death's door, and a hit in a shown clip shows the target its immune text (1924).",
+              "proof": "tests"
             }
           ]
         },
@@ -2744,7 +2724,7 @@
               "proof": "none"
             },
             {
-              "check": "The rest of the retail 1 s rise delay, facing arc.",
+              "check": "The facing arc of a block: not checked against retail.",
               "proof": "none"
             },
             {
@@ -2834,6 +2814,10 @@
             {
               "check": "A block of a mob's ranged attack takes the ranged numbers of the blocking weapon (2026-12-26, tests, not played): a great sword pays 0.7 of the stamina, as 4 of 5 retail blocks show. That a share of the health passes is Inferred from the game data.",
               "proof": "tests"
+            },
+            {
+              "check": "The stamina price of a block (2026-12-25, tests): it is lower against a mob of a lower level (5 % for each level, at least half; 858 of 1,075 retail blocks fit), it takes the shield's own stability (152 of 156), and a second blocked hit within half a second costs 15 % less. Not known: why 26 of 96 such great sword blocks fit neither price.",
+              "proof": "tests"
             }
           ]
         },
@@ -2891,10 +2875,6 @@
             },
             {
               "check": "An arrow flies to the point under the crosshair (tests only, 2026-11-19): it flew along the camera's angles from the body, 1.6 to 1.8 m under the camera, and passed under a boar 30 m away. In 1,195 retail ledgers arrows that hit a mob flew 0.42 degrees (median) from the line to the crosshair point.",
-              "proof": "tests"
-            },
-            {
-              "check": "The rest of the retail cooldown cut is the cooldown perks of worn gear (2026-12-27, tests, not played).",
               "proof": "tests"
             },
             {
@@ -3198,8 +3178,8 @@
               "proof": "none"
             },
             {
-              "check": "A click that an action list answers with a new action shows the new animation in the record of the click and starts the new action in the next record, as retail (2026-12-09, tests). Retail own records: hatchet ready to throw 753 of 757, bow reload to shot 1,033 of 1,060, the aimed charge shot 25 of 25; moves on other keys start in one record, as before. Before, the server started the throw one record before the client, so the client went back to the ready pose and the server took it over. Test: `a_transition_clip_shows_its_fragment_in_the_asking_state_and_starts_the_action_after`.",
-              "proof": "tests"
+              "check": "A click that an action list answers with a new action shows the new animation in the record of the click and starts the new action in the next record, as retail (2026-12-09, tests). Retail own records: hatchet ready to throw 753 of 757, bow reload to shot 1,033 of 1,060, the aimed charge shot 25 of 25; moves on other keys start in one record, as before. Before, the server started the throw one record before the client, so the client went back to the ready pose and the server took it over. Test: `a_transition_clip_shows_its_fragment_in_the_asking_state_and_starts_the_action_after`. Earlier player code: the action list runner and this test are gone (0f4776ee, 0dc94df3).",
+              "proof": "none"
             },
             {
               "check": "Open: the bow twitches when the left button is spammed (live 2026-12-09). The server starts the hip aim on the upper body 2 records after the hip shot; retail started it 1 record after in 249 of 249 own shots, and the client takes over and rests between shots. The game's hip aim waits for a mark 67 ms into the shot; how retail starts the aim one record after is **Unknown**.",
@@ -3302,8 +3282,8 @@
               "proof": "tests"
             },
             {
-              "check": "Bow aim from a run or a sprint plays the bow aim and the aimed strafe at once: an `Aim` tag case with a delay under 100 ms goes on in its record (`Bow_ReadyWeapon`, 70 ms).",
-              "proof": "tests"
+              "check": "Bow aim from a run or a sprint plays the bow aim and the aimed strafe at once: an `Aim` tag case with a delay under 100 ms goes on in its record (`Bow_ReadyWeapon`, 70 ms). Earlier player code: removed when players moved to the client's script (75bcde5f).",
+              "proof": "none"
             },
             {
               "check": "Musket and bow aim layer: a running aim keeps its tagged sequence and never falls back to the plain `Aim` (the musket hip shot's second shot look, live 2026-12-17).",
@@ -3379,6 +3359,14 @@
             },
             {
               "check": "A mob's arrow, bolt or bomb stops at the first rock or wall on its way, so a player behind cover takes no hit, as retail shots end on the level (169 retail recordings, `SQ-Elysian-Wilds-1` 344.49 s; 2026-12-28, tests). A mob does not yet walk to a place where it sees the player: its sight check is open.",
+              "proof": "tests"
+            },
+            {
+              "check": "A tether held by what its shot hit ties it to its caster for every player near (2909, 2026-12-20, tests only): the Claw Shot tether; retail 1,462 calls in 1,267 ledgers, the second id the caster in 996 of 996 calls with a known spell. The Draining Tether (no shot) sends none: what it ties to is Unknown.",
+              "proof": "tests"
+            },
+            {
+              "check": "A falling shot that meets no body and no solid comes down on the terrain under its arc, so the musket trap toss lands and places its trap (2026-12-08, tests).",
               "proof": "tests"
             }
           ]
@@ -3611,6 +3599,10 @@
             },
             {
               "check": "A mob whose behaviour reads it falls to death's door first, and the client sees it; a kill pit or deadly fall kills at once, also through a cutscene shield (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "A revive answer names no object (2026-12-20, tests only; retail 134 of 134 empty), and every arena player, the dead one too, gets the death recap (4977).",
               "proof": "tests"
             }
           ]
@@ -4335,7 +4327,7 @@
               "proof": "tests"
             },
             {
-              "check": "A mob's close hit lands where the attack itself is (2026-12-26, tests, not played): the hit shape of the attack's clip follows its bone, weapon or body through the swing, at the size of the mob, and must touch the player's body. Before, the server checked a distance and a wedge in front of the mob. Against 16,101 retail hits the new shapes touch the player within 0.2 m in 79 % of cases; the old wedge held 34 % of the hits of simple swings.",
+              "check": "A mob's close hit lands where the attack itself is (2026-12-26, tests; played 2026-12-27: jungle lion bites still counted from 4.9 to 7.5 m away, open): the hit shape of the attack's clip follows its bone, weapon or body through the swing, at the size of the mob, and must touch the player's body. Before, the server checked a distance and a wedge in front of the mob. Against 16,101 retail hits the new shapes touch the player within 0.2 m in 79 % of cases; the old wedge held 34 % of the hits of simple swings.",
               "proof": "tests"
             },
             {
@@ -4624,11 +4616,7 @@
               "proof": "live"
             },
             {
-              "check": "The growth explosion in the tutorial level (level not yet checked).",
-              "proof": "none"
-            },
-            {
-              "check": "The weapon pick after the beach bag completes when the bag was taken before its trigger",
+              "check": "The weapon pick after the beach bag completes when the bag was taken before its trigger (2026-11-12, tests): the held items count as a loot, so the bag's weapon still ends its weapon take group. Seen live on 2026-11-12 before the fix; this case was not played again after it.",
               "proof": "tests"
             },
             {
@@ -4636,11 +4624,11 @@
               "proof": "tests"
             },
             {
-              "check": "The tutorial's level objects run by the rules of their own slices (2026-12-23, tests): what a player sees near them, the triggers, the delayed events, the chests and the captain's bag. Before, the server played back a list of seen object states. A live check is open.",
-              "proof": "tests"
+              "check": "The tutorial's level objects run by the rules of their own slices (2026-12-23): what a player sees near them, the triggers, the delayed events, the chests and the captain's bag. Before, the server played back a list of seen object states. Played live on 2026-12-28: the owner played the whole tutorial with no blocker.",
+              "proof": "live"
             },
             {
-              "check": "The captain's grab pulls the player all the way in front of him (2026-12-28, tests): the pull goes over the open floor of the level. Before, it went only over floor that a player had walked on since the server started, so the first player of a new server moved 0.25 m of 6.5 m. A live check is open.",
+              "check": "Thorpe's grab pulls the player all the way in front of him (2026-12-28, tests): the pull goes over the open floor of the level. Before, it went only over floor that a player had walked on since the server started, so the first player of a new server moved 0.25 m of 6.5 m (found in the owner's live play of 2026-12-28). A live check is open.",
               "proof": "tests"
             }
           ]
@@ -4678,7 +4666,7 @@
               "proof": "tests"
             },
             {
-              "check": "The corruption growths of Amidst the Wreckage (the corrupted crows): the server names the growth's own level object, not the plot on the same point, and a growth breaks on its first hit as on retail (the loot tracker entry came 38 ms after the first hit; four growths took four hits). With the right object the growth is an instanced object, so its break leaves the retail loot tracker entry. Not done: the break effect was not seen in the game after this fix.",
+              "check": "The corruption growths of Amidst the Wreckage (the corrupted crows): the server names the growth's own level object, not the plot on the same point, and a growth breaks on its first hit as on retail (the loot tracker entry came 38 ms after the first hit; four growths took four hits). With the right object the growth is an instanced object, so its break leaves the retail loot tracker entry. Played live on 2026-12-18: the growths break and explode.",
               "proof": "live"
             },
             {
@@ -4710,15 +4698,15 @@
               "proof": "code"
             },
             {
-              "check": "Not done: the server's place of a player after a camera zoom during a fight. In the play test of 2026-11-30 the server held a camera distance of 2.5 m after a zoom in and out (true 7.1 m), put the player 3.5 m short of its real place, and ten swings behind a boar hit nothing until the player stood still for 12 s. The correction runs only at rest and every attack blocks it.",
-              "proof": "none"
+              "check": "The server's place of a player after a camera zoom during a fight (play test 2026-11-30: the server held a camera distance of 2.5 m after a zoom, put the player 3.5 m short of its real place, and ten swings behind a boar hit nothing). Fixed since the server computes the body from the keys and the client's script (2026-12, tests): the camera turns only the look and never carries the body. Not played again in a fight with a zoom.",
+              "proof": "tests"
             },
             {
               "check": "A dead mob comes back by the game's own refresh zones (2026-12-25, tests): the level places about 1,550 zones, each with its own times. A mob in a zone comes back when no player was in the zone for its time (most often 120 s), and at the latest after the zone's full time (most often 300 s). A mob outside all zones takes the time of its own spawner (most often 360 s), and a nest mob the time of its nest. In four zone kinds that no capture shows well the rule of before stays. Of 421 returns in the retail captures the rule gives 316 within 2 s and is too early in 14; the rule of before gives 163 and is too early in 50. Not known: whether the retail server uses the zones in just this way, the times in those four zone kinds, and what other players near a camp did to a return in a capture. Since 2026-12-26 (tests) the empty time runs from the last player in the zone, not from the death (466 of 780 retail returns fit, 448 before), and a mob belongs to every zone above and below it that ignores height.",
               "proof": "tests"
             },
             {
-              "check": "The Demon Storm veil takes hits on its real hit box (play test 2026-11-30: the veil could not be broken; the server tested hits against a small body at the veil's spawn point, 3.2 m behind its face, and 161 swings at the face touched nothing). The box of a damageable structure comes from its slice, turned and scaled by its placement (`open-world/structure-boxes.json`); melee swings, shots and area hits use it; the veil comes back after its spawner's 10 s (retail: 13 s). Not done: a player breaking the veil and walking through was not played; the second veil of the Monarch's Bluffs cave has a mesh body, not a box, and still uses the small body. Played live on 2026-12-01: a player broke the veil and went through.",
+              "check": "The Demon Storm veil takes hits on its real hit box (play test 2026-11-30: the veil could not be broken; the server tested hits against a small body at the veil's spawn point, 3.2 m behind its face, and 161 swings at the face touched nothing). The box of a damageable structure comes from its slice, turned and scaled by its placement (`open-world/structure-boxes.json`); melee swings, shots and area hits use it; the veil comes back after its spawner's 10 s (retail: 13 s). Played live on 2026-12-01: a player broke the veil and went through. Open: the second veil of the Monarch's Bluffs cave has a mesh body, not a box, and still uses the small body.",
               "proof": "live"
             },
             {
@@ -4738,7 +4726,7 @@
               "proof": "none"
             },
             {
-              "check": "The corruption growths of Amidst the Wreckage take hits at weapon range (swings, arrows, bullets, pellets, spell areas; retail hits landed 4 to 11 m out), and their card, hit and loot entry carry the player's phase as retail, so the client marks them depleted and they explode (2026-12-18, tests; not played live yet). Played live on 2026-12-18: hits from range and the growths explode.",
+              "check": "The corruption growths of Amidst the Wreckage take hits at weapon range (swings, arrows, bullets, pellets, spell areas; retail hits landed 4 to 11 m out), and their card, hit and loot entry carry the player's phase as retail, so the client marks them depleted and they explode (2026-12-18). Played live on 2026-12-18: hits from range land and the growths explode; the owner confirmed it again on 2026-12-29. These growths are on the starting beach, not in the tutorial level.",
               "proof": "live"
             }
           ]
@@ -4821,7 +4809,7 @@
               "proof": "tests"
             },
             {
-              "check": "Live check of the new steps (Truffle Fever failed live before the fix); pin limit Unknown.",
+              "check": "Live check of the new steps (Truffle Fever failed live before the fix).",
               "proof": "none"
             },
             {
@@ -4829,7 +4817,7 @@
               "proof": "none"
             },
             {
-              "check": "Live check of the races and the faction join.",
+              "check": "Live check of the races. The faction join was played live (see Main story and side quests).",
               "proof": "none"
             },
             {
@@ -4837,7 +4825,7 @@
               "proof": "tests"
             },
             {
-              "check": "Puzzle scripts, the emote step, trigger areas of instance levels (20).",
+              "check": "The emote step and the trigger areas of instance levels (20).",
               "proof": "none"
             },
             {
@@ -4849,7 +4837,7 @@
               "proof": "tests"
             },
             {
-              "check": "Emote tasks and puzzle (slayer script) tasks: the client message is Unknown, no retail capture.",
+              "check": "Emote tasks: the client message is Unknown, no retail capture. Puzzle (slayer script) steps: see the bot check.",
               "proof": "none"
             },
             {
@@ -4959,8 +4947,8 @@
               "proof": "tests"
             },
             {
-              "check": "Full live run.",
-              "proof": "none"
+              "check": "Played live: the beach quests 12-1 to 12-9 up to the Demon Storm turn-in, and the main story from the beach up to the cannons and the tablet (see Starting beach and Main story and side quests).",
+              "proof": "live"
             }
           ]
         },
@@ -4981,7 +4969,7 @@
               "proof": "live"
             },
             {
-              "check": "The faction join works. A faction board offers its missions as retail (tests only, 2026-11-11): three PvE missions and the PvP missions of the player's faction and the board's territory, drawn by the game's mission weights, kept for 300 s; a take sends the taken element and starts the mission. A mission with a task the server does not run (most PvP missions) is not offered.",
+              "check": "The faction join works. A faction board offers its missions as retail (tests only, 2026-11-11): three PvE missions and the PvP missions of the player's faction and the board's territory, drawn by the game's mission weights, kept for 300 s; a take sends the taken element and starts the mission. A mission with a task the server does not run (most PvP missions) is not offered. A tester joined the Syndicate live at the end of its join chain (2026-12-18); the board's missions were not played.",
               "proof": "tests"
             },
             {
@@ -5025,8 +5013,8 @@
               "proof": "none"
             },
             {
-              "check": "The holdout trial (Strength of a Soul) runs as a world event (tests ran 2026-12-27, not played): setup, the start glyph, the 60 s holdout with its guardian waves, 60 s to get out and the cleanup, with the root's stage states as retail; the gathered glyph goes empty with its 3 s delayed event and goes at its end, as retail; the one-way door spawns at the holdout's start at its retail place and turn with its retail states (closed door) and goes 10 s after the end.",
-              "proof": "tests"
+              "check": "The holdout trial (Strength of a Soul) runs as a world event: setup, the start glyph, the 60 s holdout with its guardian waves, 60 s to get out and the cleanup, with the root's stage states as retail; the gathered glyph goes empty with its 3 s delayed event and goes at its end, as retail; the one-way door spawns at the holdout's start at its retail place and turn with its retail states (closed door) and goes 10 s after the end. Played live by a tester on 2026-12-29: the holdout, its timer, the door and the way out worked, and the quest went on.",
+              "proof": "live"
             },
             {
               "check": "The stronghold siren world event stands at its retail place with its 18 stages and shows its two closed teleport doors on its root as retail (tests ran 2026-11-12). Its place comes from the retail capture: no client file places it.",
@@ -5305,12 +5293,12 @@
               "proof": "tests"
             },
             {
-              "check": "The Syndicate join chain runs to the faction pick (2026-12-13, tests on the retail data). Bug: the wolf lure of Fickle Fusions, Fanged Folly showed as another quest's object (a Marauders powder barrel, only on that quest), so no Syndicate player could use it and the alpha never came. Its card carried the variation row of the older client build the capture came from (673); the current build's row is 675. Now each start object's card names the row of its slice's own variant in the current build's table (14 quest objects had a wrong row, all off by 2). Tests: the lure stands with row 675, its gather brings three wolf waves and the alpha, and the alpha's death ends the step; the azoth water, both wells and three water barrels end their steps by real gathers; the six quests of the chain walk to their end. No step of the chain is a fishing step. Needs the regenerated dungeon-scripts.json on the server. Not seen live.",
-              "proof": "tests"
+              "check": "The Syndicate join chain runs to the faction pick (2026-12-13, tests on the retail data). Bug: the wolf lure of Fickle Fusions, Fanged Folly showed as another quest's object (a Marauders powder barrel, only on that quest), so no Syndicate player could use it and the alpha never came. Its card carried the variation row of the older client build the capture came from (673); the current build's row is 675. Now each start object's card names the row of its slice's own variant in the current build's table (14 quest objects had a wrong row, all off by 2). Tests: the lure stands with row 675, its gather brings three wolf waves and the alpha, and the alpha's death ends the step; the azoth water, both wells and three water barrels end their steps by real gathers; the six quests of the chain walk to their end. No step of the chain is a fishing step. Needs the regenerated dungeon-scripts.json on the server. Played live by a tester (2026-12-15 to 2026-12-18, after the fix): the alpha came at the lure, the talk steps counted, and the chain ended at the faction join.",
+              "proof": "live"
             },
             {
-              "check": "A talk with an NPC counts for each NPC that shares its talk name (2026-12-15, live log). Bug: after the alpha, talking to Aventus at the Syndicate enclave did nothing. The client names an NPC by its GenericName (@9807_Aventus), which both Aventus records share; the step waits for the record id 9807_Aventus_01. The sim compared the two and never matched. 388 talk steps of the data had the same gap (NPC_04291 against @NPC_04291_name and more). The quest walk now talks by the name the client sends. Tests ran 2026-12-27, not played. Not seen live.",
-              "proof": "tests"
+              "check": "A talk with an NPC counts for each NPC that shares its talk name (2026-12-15, live log). Bug: after the alpha, talking to Aventus at the Syndicate enclave did nothing. The client names an NPC by its GenericName (@9807_Aventus), which both Aventus records share; the step waits for the record id 9807_Aventus_01. The sim compared the two and never matched. 388 talk steps of the data had the same gap (NPC_04291 against @NPC_04291_name and more). The quest walk now talks by the name the client sends. Played live: after the fix a tester talked to Aventus and the quest went on (2026-12-16).",
+              "proof": "live"
             },
             {
               "check": "A quest step that hands the player a carried item (`TaskGiveAndTakeItem`) gives it at the step's start, also when its row has a chest drop chance, and takes it back when the quest ends (2026-12-17, tests). Bug (live 2026-12-16): Woes of the Wise (`FactionIntro_Syndicate_Vector`) showed no task and could not go on, because the server waited for the note to drop from a chest; one player got it only by chance from a chest the next day. The Idle Squire (`C91_FQ_03_Vector`) stalled the same way. In 21 retail captures of such steps the step was done in the same update as its start, with no chest opened. A saved quest that waits on such a step gets its item at the next login. Not seen live.",
@@ -5339,8 +5327,8 @@
               "proof": "tests"
             },
             {
-              "check": "Live check after the tutorial.",
-              "proof": "none"
+              "check": "Played live after the tutorial (play test of 2026-11-30, a new character): every quest, kill and charting experience gain equals retail (see Starting beach, character XP per gain).",
+              "proof": "live"
             },
             {
               "check": "Attributes scale weapon damage as retail (tests only, 2026-11-11; see Melee hits). Open: the attribute threshold effects that are status effects (evidence conflicts).",
@@ -5538,8 +5526,8 @@
               "proof": "tests"
             },
             {
-              "check": "Live check outside the tutorial.",
-              "proof": "none"
+              "check": "Played live outside the tutorial: mob loot bags and chests gave their items (2026-12-12 in Weaver's Fen and Brimstone Sands; 2026-12-26 the Elite Ancient Chest loot).",
+              "proof": "live"
             },
             {
               "check": "A quest item that a named mob drops is in the loot bag of its kill, and the loot interaction (kind 28) on the bag gives it (bots, 2026-11-17: A Pirate's Plan's blunderbuss, Broken Oath's three seals).",
@@ -5856,16 +5844,16 @@
               "proof": "tests"
             },
             {
-              "check": "Fishing quest steps and quest fish.",
-              "proof": "tests"
+              "check": "Fishing quest steps and quest fish. Played live by a tester (2026-12-18): the catch and the salvage steps of a fishing quest (a clam) ended.",
+              "proof": "live"
             },
             {
               "check": "Closing the bait window keeps it closed when the bait choice and the close arrive in either order. A repeated cancel preserves the bait and a new press after acknowledgement opens the window again (2026-12-28, tests only).",
               "proof": "tests"
             },
             {
-              "check": "Result of the live run: Unknown.",
-              "proof": "none"
+              "check": "Played live by a tester (2026-12-13 to 2026-12-18): the cast works, and a hooked clam was caught and salvaged for its quest.",
+              "proof": "live"
             },
             {
               "check": "Attribute threshold bonuses on fishing (tests only, 2026-11-12): Focus 50 makes the cast 3 % farther, and Focus 25, 200 and 250 add 0.5, 1.5 and 2.0 to the fish size roll, from the status effect each threshold ability holds.",
@@ -5888,20 +5876,20 @@
               "proof": "bots"
             },
             {
-              "check": "The tool goes into the gather hand: the fishing pole while the player fishes, and a gather's tool during the gather (2026-11-26, tests only). Before, the hand kept the weapon: a player's musket fired at a cast, and mining played the plain gather animation (reports of 2026-11-25). The pole and the skinning knife are as two retail captures show; the pickaxe, the logging axe and the sickle are Inferred (no capture shows them). Not seen live.",
-              "proof": "tests"
+              "check": "The tool goes into the gather hand: the fishing pole while the player fishes, and a gather's tool during the gather (2026-11-26, tests only). Before, the hand kept the weapon: a player's musket fired at a cast, and mining played the plain gather animation (reports of 2026-11-25). The pole and the skinning knife are as two retail captures show; the pickaxe, the logging axe and the sickle are Inferred (no capture shows them). Played live: the pole is in the hand and the cast uses it with weapons worn (a tester's server 2026-11-27; a tester 2026-12-13).",
+              "proof": "live"
             },
             {
               "check": "With the pole out the attack key swings no weapon, held or let go, and the same holds in a musical performance (2026-12-25, tests through the keys).",
               "proof": "tests"
             },
             {
-              "check": "A hook in a bite catches a fish (a tester's report of 2026-12-13: the cast worked, but each hook said the fish swam away). Two faults: the loot data loader lost the first item of each loot bucket (501 of 524 retail buckets, so some catch rolls landed on an empty bucket), and the catch roll did not hold the territory's loot tags after the player left the named areas. Tests: in each fishing territory every catch roll of the retail tables gives a fish (salt water in two inland territories excepted: the data names none there). Not seen live.",
-              "proof": "tests"
+              "check": "A hook in a bite catches a fish (a tester's report of 2026-12-13: the cast worked, but each hook said the fish swam away). Two faults: the loot data loader lost the first item of each loot bucket (501 of 524 retail buckets, so some catch rolls landed on an empty bucket), and the catch roll did not hold the territory's loot tags after the player left the named areas. Tests: in each fishing territory every catch roll of the retail tables gives a fish (salt water in two inland territories excepted: the data names none there). Played live on 2026-12-18: a tester caught a quest clam.",
+              "proof": "live"
             },
             {
-              "check": "The reel, the line tension, the catch, its loot and the fishing quest steps after a hook: not seen live yet.",
-              "proof": "none"
+              "check": "The reel, the line tension, the catch, its loot and the fishing quest steps after a hook: played live by a tester on 2026-12-18 (a quest clam caught and salvaged).",
+              "proof": "live"
             },
             {
               "check": "The server checks the fishing state that the game sends with each step (2026-12-25, tests; the rule is from two retail captures). It counts only when it is a state that the server gave this player and the game can still be in. Any other claim reads as the state of the server.",
@@ -5950,12 +5938,12 @@
               "proof": "none"
             },
             {
-              "check": "No live test.",
+              "check": "No live test of repair, transmog and dyes (salvage: see the bot check).",
               "proof": "none"
             },
             {
-              "check": "A salvage by a bot (2026-11-23).",
-              "proof": "bots"
+              "check": "A salvage by a bot (2026-11-23). Played live too: the owner salvaged eight items (2026-12-12; two gave nothing, fixed below) and a tester salvaged a quest clam (2026-12-18).",
+              "proof": "live"
             },
             {
               "check": "Salvage picks its table row by the item's own rarity (its rolled perks) when the item has no forced rarity: rolled drops no longer salvage to nothing (live 2026-12-12).",
@@ -5988,7 +5976,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open: no real game client has shown the store after this change. That the store's \"requires the expansion\" text and the Marks of Fortune counter read the entitlement state is Inferred (no client trace). The state does not carry retail's other bits and balances (season rewards, Twitch and Prime items, dyes, emotes). Marks of Fortune given by `blighted-admin give-marks` while the account plays show after its next login. Which id the client names in its store web paths (a live log of 2026-11-05 showed a Steam id, which finds no account) is not checked again.",
+              "check": "A real game client showed the store with its Marks of Fortune balance and bought two store mounts (a tester's server, 2026-11-25). That the store's \"requires the expansion\" text and the Marks of Fortune counter read the entitlement state is Inferred (no client trace). Open: the state does not carry retail's other bits and balances (season rewards, Twitch and Prime items, dyes, emotes). Marks of Fortune given by `blighted-admin give-marks` while the account plays show after its next login. Which id the client names in its store web paths (a live log of 2026-11-05 showed a Steam id, which finds no account) is not checked again.",
               "proof": "none"
             },
             {
@@ -6279,7 +6267,7 @@
               "proof": "tests"
             },
             {
-              "check": "Live check of mount food from a quick slot. Unknown: a dismount on a hit while idle (no retail capture shows one), town exclusion areas and forced walk, the trample message (6731), charm multipliers, the quest's required level (1 or 20).",
+              "check": "Live check of mount food from a quick slot. Unknown: a dismount on a hit while idle (no retail capture shows one), town exclusion areas and forced walk, the trample message (6731), charm multipliers. The game data gives the horse quest (My Kingdom for a Horse) level 1 and the quest that sends a player to it level 20.",
               "proof": "none"
             },
             {
@@ -6625,10 +6613,6 @@
               "proof": "tests"
             },
             {
-              "check": "Not seen with a real client: entering a story instance.",
-              "proof": "none"
-            },
-            {
               "check": "Expedition gates work by the level's own rules (2026-12-23, tests): each gate, door, light bridge, portal stone and arena blocker is its own network entity, and the server runs the game's compiled level scripts and the state rules of each object, so a gate opens and closes for the reason the script gives. A level without a script has its gates open. A live check is open.",
               "proof": "tests"
             },
@@ -6849,16 +6833,16 @@
               "proof": "tests"
             },
             {
-              "check": "Live: a player enters the Lost Legacy trial at its door, ends its steps and comes back.",
-              "proof": "none"
+              "check": "A player enters the Lost Legacy trial at its door, ends its steps and comes back: played live by a tester (2026-12-20: the door, the fight, the phases, the kill and the task; 2026-12-28 the trial finished again). The boss's life bar is the check below.",
+              "proof": "live"
             },
             {
-              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Open: the client's own time limit for the answer is Unknown, and a live try is open.",
-              "proof": "tests"
+              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Played live on 2026-12-20: a tester went into the Lost Legacy trial at its door. Not known: the client's own time limit for the answer.",
+              "proof": "live"
             },
             {
-              "check": "An early activation `Success` goes with the queued state of its trial (state 3, the activation time and the game mode), and the grant keeps that time (2026-12-17, tests). Bug (Discord, Lost Legacy): the client got the early `Success` with no queued state, cancelled, and sent no 946. Retail sent the queued state 7 to 61 ms after each of 84 `Success` answers in 78 ledgers, and the 946 came 0.89 to 6.65 s after the `Success`. Not played live yet.",
-              "proof": "tests"
+              "check": "An early activation `Success` goes with the queued state of its trial (state 3, the activation time and the game mode), and the grant keeps that time (2026-12-17, tests). Bug (Discord, Lost Legacy): the client got the early `Success` with no queued state, cancelled, and sent no 946. Retail sent the queued state 7 to 61 ms after each of 84 `Success` answers in 78 ledgers, and the 946 came 0.89 to 6.65 s after the `Success`. This was also the cause of the solo door of the `QuestGawain` quest where the client sent no request to go in (test server 2026-12-14 and 2026-12-15). Played live on 2026-12-20: a tester went into the trial at its door.",
+              "proof": "live"
             },
             {
               "check": "An expedition has respawn points as retail (2026-12-12, tests): the level's type 0 landmarks of its own level are the points (they equal retail's to 0.01 m); each run gives them new ids; a living player within 9 m of one gets it as its only home point (kind 10, `@Respawn_EntranceName` for the point nearest the group's spot, else `@Respawn_ShrineName`); a respawn lands on it, names it as used and starts its 30 s cooldown. Before, a death in an expedition respawned at the open world's nearest point. Open: the activation radius (Inferred 9 to 10 m) and the respawn before the first point (the entrance, Inferred).",
@@ -7992,7 +7976,7 @@
               "proof": "none"
             },
             {
-              "check": "Live test with the game client: the purchase screen, the furniture placement view, a furniture move, trophies, travel home, a visit of another player's house.",
+              "check": "Live test with the game client: the purchase, the furniture placement view, a furniture move, trophies, travel home, a visit of another player's house. A tester's purchase screen opened, but the buy and the preview failed (2026-11-27 and 2026-12-18); both have fixes since (tests only).",
               "proof": "none"
             },
             {
@@ -8096,7 +8080,7 @@
     "**PvP reward track: live check.** Join a faction, earn PvP experience up to each stage, take one reward of each kind, rank up at the full track, then log out and in and go to another server area: rank, points and rewards stay.",
     "**Live check of the void gauntlet and of solo dungeons (2026-12-24, not played).**\n\n- Void gauntlet: Q for the void blade, light and heavy attacks, Q again; the normal attacks come back at once. Do light chains with two other weapons too.\n- Solo dungeons (`allowed = true` in `[solo_dungeons]`): go alone into one expedition, one raid and one season trial and come out again; open a raid door, walk away, and see that the raid of one ends.",
     "**Live check of boss targets and boss looks (2026-12-24, tests only).** With two or more players, leaps and thrown spells for a far target go to the farthest player. Boss markers, helpers and ice bridges, the Ancient Guardian mage's skeletons and the briar tangles of the Cutlass Keys raid look as on retail. Mobs that had no look before (for example Darkness event mobs and the sulfur elemental waves) show.",
-    "**Live check of the content built from the install (2026-12-23, tests only).** Tutorial from the ship to the beach; one portal, hive and monolith breach; the expeditions Amrine and Starstone with every gate; a war and an invasion; an Outpost Rush gate and turret; town lights, stations, house plots and trading post; respawn at a level point.",
+    "**Live check of the content built from the install (2026-12-23, tests only).** one portal, hive and monolith breach; the expeditions Amrine and Starstone with every gate; a war and an invasion; an Outpost Rush gate and turret; town lights, stations, house plots and trading post; respawn at a level point.",
     "**Fire Cannon cave (2026-12-23):** one player went in and out live. Still to play: standing, crouched and prone; a gap that closes (you are moved out, never held); a second player on the other side sees the same wall; a chopped tree leaves a solid stump.",
     "**Play fixes of 2026-12-23:** ride over a map border at full speed; a pistoleer stops shooting soon after 30 m; dead wolves stay down; the layer list shows one player as one player.",
     "**Death in trials and dungeons:** in the Lost Legacy trial, die and respawn at the trial's start, then leave and stand outside the door. The admin page shows a player in an instance, and *Send out of instance* and *Teleport* work.",
@@ -8109,7 +8093,7 @@
     "**Combat and weapons: live check.** Damage growth with Strength and crits, every weapon's light and heavy attacks, shots, abilities with cooldowns and mana, gathering and weapon boost tokens, status bar bonuses, PvP, duels, the faction board, PvP flags, the free-for-all zone, AFK removal, pronouns, afflictions (blight and erosion) and day and night.",
     "**Ranged combat gaps:** the block rise delay (retail evidence conflicts), the block facing arc (Unknown), Penetrating Shot, and mobs that block.",
     "**Mob behaviour:** find why one mob can stop walking home, hits from behind, and the road float on the way to Hapless Howe. Stuck fixes of the game data are Unknown.",
-    "**Beach and first hours:** check again the beach play test faults (misses on boars and mariners, long mob reach, mobs in walls, debuff times, fall damage, the temple door wall), the food buff, the watchtower crate and the growths. Then play the main story quests, gathering, crafting, shops and fast travel.",
+    "**Beach and first hours:** check again the beach play test faults (misses on boars and mariners, long mob reach, mobs in walls, debuff times, fall damage), the food buff and the watchtower crate. Then play the main story quests, gathering, crafting, shops and fast travel.",
     "**Quests: live check and gaps.** Many quests at once, the journal limits, the stones of Bridge into the Past and the staff ritual of Arcana Aligned. Still open: the emote step (needs a retail recording of `/dance`), the PvP patrol step, empty templates, and quest steps whose mob, event or item has no known source.",
     "**Gathering, crafting and camps: live check.** Start animations of chop, mine, loot and pick; plants and boulders grow back; respawn at a camp, craft there, place a camp with no wood; shared gather counters and daily reset; gather and tracker rules for quest objects.",
     "**Dungeons and expeditions: live check.** Play them with a group: objectives, times, score, gates and bridges, mutated runs and curses, catacombs rooms and secret doors, map pictures, rested experience and kill credit, level doors and the holdout glyph. Group finder and raids need a recorded group finder session.",
@@ -8117,7 +8101,7 @@
     "**Wars and invasions: live check.** Declare a war, sign up, fill the roster, fight in the fort instance, take the points, see the territory change owner; the war gate door; corruption areas in invasions. Still open: war camps, forts no capture shows and fort walls.",
     "**Territories, companies and town projects: live check.** Owners and upkeep, taxes, the town board and war board, project starts and missions, influence and war declaration. Still open: what a missed upkeep does, the owner's tax share and the retail way to take a territory.",
     "**Breaches and world events: live check.** Portals, waves and rewards; lighthouse lure and powder kegs; sun disk; world events that start by their volume. Still open: monoliths, hives, breach difficulties 5 and 6, contribution, world boss and world tour schedules.",
-    "**Store, barber and seasons: live check.** Store mounts show prices and can be bought; barber tokens change the look; season cards, stamps and rewards. Still open: the premium track, entitlement rewards, the wild stamp award and the pattern bonus.",
+    "**Store, barber and seasons: live check.** Store mount prices show as on retail; barber tokens change the look; season cards, stamps and rewards. Still open: the premium track, entitlement rewards, the wild stamp award and the pattern bonus.",
     "**Artifacts, housing, heartrunes and trophies: live check.** Artifact equip and perk tasks, house purchase, trophy buffs. Still open: the perk unlock and PvP kills for perk tasks.",
     "**Trading post:** a live test with two players; posting fees are Unknown.",
     "**Cursed chests in free-for-all zones:** add the chest's object card from a shared retail capture, then check that chests stand and that a gather needs the flag.",
