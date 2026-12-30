@@ -1684,17 +1684,18 @@ mod tests {
             ),
             ..PlayerContent::default()
         });
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        player.station = Some(KITCHEN.to_owned());
-        let gear = player.gear.as_mut().expect("gear");
-        for (food, _) in foods {
-            assert!(gear.add(
-                world.content.kits.item(food).expect("food"),
-                held,
-                ItemReason::GmGive
-            ));
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.station = Some(KITCHEN.to_owned());
+            let gear = player.gear.as_mut().expect("gear");
+            for (food, _) in foods {
+                assert!(gear.add(
+                    world.content.kits.item(food).expect("food"),
+                    held,
+                    ItemReason::GmGive
+                ));
+            }
         }
-        drop(player);
         (world, entity)
     }
 
