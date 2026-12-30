@@ -1497,6 +1497,9 @@ pub struct PlayerContent {
     pub gather_rules: GatherRules,
     /// The cyclic states each gatherable shows.
     pub cyclic_gatherables: CyclicGatherables,
+    pub(crate) stones: crate::world::cyclic::Stones,
+    /// Master_Quest and Master_Quest_Instanced share the nodule's controller id.
+    pub(crate) quest_gather_controllers: HashSet<u64>,
     /// The gathering efficiency of each tool item.
     pub tools: ToolEfficiencies,
     /// What the salvage of each item gives.
@@ -2427,6 +2430,20 @@ impl PlayerContent {
             starting_ranks: StartingRanks::from_tables(tables),
             elite_chests: EliteChests::from_tables(tables),
             gather_rules: GatherRules::from_tables(tables),
+            stones: crate::world::cyclic::Stones::build(
+                tables,
+                &level.capitals,
+                &cyclic_gatherables,
+            ),
+            quest_gather_controllers: level
+                .capitals
+                .iter()
+                .filter(|c| {
+                    c.slice_name.eq_ignore_ascii_case("Master_Quest")
+                        || c.slice_name.eq_ignore_ascii_case("Master_Quest_Instanced")
+                })
+                .filter_map(|c| capital_id(&c.id))
+                .collect(),
             cyclic_gatherables,
             tools: ToolEfficiencies::from_tables(tables),
             salvage: Salvage::from_tables(tables),

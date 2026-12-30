@@ -500,12 +500,15 @@ impl SimWorld {
     }
 
     /// Whether a quest of player `number` wants quest object `object` broken: one counts its
-    /// game event, an active task names one of its quest tags
+    /// game event on a damageable object, an active task names one of its quest tags
     /// ([`crate::player_content::QuestObject::quest_tags`]), or a waiting item task drops from
     /// its gatherable.
     fn wants_broken(&self, number: u64, object: &QuestObject) -> bool {
+        // A TaskGameEvent can also be a normal gather (the Sirius jewel) or a proximity
+        // trigger. Only a damage receiver or a damageable variant makes it a weapon target.
+        let damageable = object.takes_hits || !object.quest_tags.is_empty();
         self.quests_of_player(number).iter().any(|quest| {
-            quest.run.counts_game_event(&object.event)
+            (damageable && quest.run.counts_game_event(&object.event))
                 || object
                     .quest_tags
                     .iter()
@@ -1660,6 +1663,10 @@ mod tests {
     /// A world whose player is on the growth quest, the growth `north_m` north of it; the
     /// player's entity, its place and the growth's GDE id.
     fn growth_world(north_m: f32) -> (SimWorld, Entity, Position, u64) {
+        object_world(north_m, GROWTH_SLICE)
+    }
+
+    fn object_world(north_m: f32, slice: &str) -> (SimWorld, Entity, Position, u64) {
         use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
         use nw_world::records::{Capital, GatherablePoint};
 
@@ -1715,7 +1722,7 @@ mod tests {
             &counted_game_events(&rows),
             &[Capital {
                 id: GROWTH_GUID.to_owned(),
-                slice_name: GROWTH_SLICE.to_owned(),
+                slice_name: slice.to_owned(),
                 position: growth_at,
                 ..Capital::default()
             }],
@@ -1914,6 +1921,20 @@ mod tests {
             _ => None,
         });
         assert_eq!(card, Some(phased_gde_ref(id, RETAIL_PHASE)));
+    }
+
+    #[test]
+    fn a_shot_cannot_complete_an_instanced_interaction_or_lock_its_object() {
+        let (mut world, entity, from, id) = object_world(SHOT_RANGE_M, "Master_Quest_Instanced");
+        assert!(world.quest_object_places(entity).is_empty());
+        assert!(!shoot_north(&mut world, entity, from).contains(&true));
+        assert_eq!(
+            world.quest_object_hit(entity, PLAYER, quest_object_number(0), NOW),
+            Some(Err(AttackRefusal::UnknownTarget))
+        );
+        assert!(!growth_counted(&world));
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(player.loot.listed(&object_ref(id)).is_none());
     }
 
     /// A growth no quest of the player wants is no target.

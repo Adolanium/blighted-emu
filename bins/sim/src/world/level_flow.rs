@@ -129,6 +129,10 @@ impl Achievements {
     /// Notes the new `value` of byte `byte`.
     fn note(&mut self, byte: u32, value: u8) {
         self.revision += 1;
+        self.queue(byte, value);
+    }
+
+    fn queue(&mut self, byte: u32, value: u8) {
         match self
             .changes
             .iter_mut()
@@ -211,6 +215,9 @@ pub(super) struct LevelFlow {
     queued_cutscene: Option<u32>,
     /// The achievement bits: the saved ones and every one set since.
     achievements: Achievements,
+    /// Per-bit presentation deadlines. Saves, handoffs and quest checks
+    /// always use the authoritative bits, including a just-solved puzzle.
+    show_after: Vec<(u32, u64)>,
 }
 
 impl LevelFlow {
@@ -259,6 +266,7 @@ impl LevelFlow {
             cutscene: None,
             queued_cutscene: None,
             achievements,
+            show_after: Vec::new(),
         }
     }
 
@@ -319,6 +327,7 @@ impl LevelFlow {
             cutscene: None,
             queued_cutscene: None,
             achievements,
+            show_after: Vec::new(),
         }
     }
 
@@ -489,6 +498,7 @@ impl LevelFlow {
     /// The whole achievement state for the spawn card. Changes made so far are in it.
     pub(super) fn first_achievements(&mut self) -> AchievementState {
         self.achievements.changes.clear();
+        self.show_after.clear();
         AchievementState {
             bits: Some(AchievementBits::Full(FullList {
                 version: Some(self.achievements.version),
@@ -498,8 +508,28 @@ impl LevelFlow {
     }
 
     /// The achievement changes not sent yet, as one state; `None` without changes.
-    pub(super) fn take_achievement_changes(&mut self) -> Option<AchievementState> {
-        let changes = self.achievements.take_changes()?;
+    pub(super) fn take_achievement_changes(&mut self, now_ms: u64) -> Option<AchievementState> {
+        let achievements = &mut self.achievements;
+        self.show_after.retain(|&(bit, until)| {
+            if now_ms < until {
+                return true;
+            }
+            let byte = bit / u8::BITS;
+            achievements.queue(byte, achievements.bits[byte as usize]);
+            false
+        });
+        // Each delta replaces a whole byte. Other achievements in the same
+        // byte must still arrive immediately while a stone is rotating.
+        for &(bit, _) in &self.show_after {
+            if let Some((_, value)) = achievements
+                .changes
+                .iter_mut()
+                .find(|(byte, _)| *byte == bit / u8::BITS)
+            {
+                *value &= !(1 << (bit % u8::BITS));
+            }
+        }
+        let changes = achievements.take_changes()?;
         Some(AchievementState {
             bits: Some(AchievementBits::Changes(changes)),
         })
@@ -507,9 +537,22 @@ impl LevelFlow {
 
     /// Sets achievement `id` of `rules`; an id the content does not have changes nothing.
     pub(super) fn set_achievement(&mut self, rules: &AchievementRules, id: &str) {
-        if let Some(bit) = rules.indexes.index(id) {
-            self.achievements.set(bit);
+        self.grant_achievement(rules, id, None);
+    }
+
+    pub(super) fn grant_achievement(
+        &mut self,
+        rules: &AchievementRules,
+        id: &str,
+        visible_at: Option<u64>,
+    ) {
+        let Some(bit) = rules.bit(id) else { return };
+        if let Some(until) = visible_at
+            && !self.has_achievement(rules, id)
+        {
+            self.show_after.push((bit, until));
         }
+        self.achievements.set(bit);
     }
 
     /// Whether the player has achievement `id` of `rules`; an id the content does not have is
@@ -532,6 +575,7 @@ impl LevelFlow {
     /// Clears achievement `id` (a quest's `TaskLockAchievement`).
     pub(super) fn clear_achievement(&mut self, rules: &AchievementRules, id: &str) {
         if let Some(bit) = rules.indexes.index(id) {
+            self.show_after.retain(|&(held, _)| held != bit);
             self.achievements.clear(bit);
         }
     }
@@ -608,6 +652,39 @@ mod tests {
     }
 
     #[test]
+    fn a_puzzle_delays_only_its_own_bit_until_the_turn_ends() {
+        let rules = AchievementRules::of(
+            &AchievementIndexes::build([("light".to_owned(), 5202), ("other".to_owned(), 5203)]),
+            &[],
+        );
+        let mut player = flow();
+        player.first_achievements();
+        player.grant_achievement(&rules, "light", Some(NOW + 1000));
+        player.set_achievement(&rules, "other");
+        assert!(player.has_achievement(&rules, "light"));
+        assert!(player.achievement_bits().contains(&5202));
+        let changed = |player: &mut LevelFlow, time| {
+            let Some(AchievementBits::Changes(changes)) =
+                player.take_achievement_changes(time).and_then(|s| s.bits)
+            else {
+                panic!("changes")
+            };
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].byte, 650);
+            changes[0].value
+        };
+        assert_eq!(changed(&mut player, NOW), 8);
+        assert!(player.take_achievement_changes(NOW + 999).is_none());
+        assert_eq!(changed(&mut player, NOW + 1000), 12);
+        assert!(player.take_achievement_changes(NOW + 1001).is_none());
+        player.clear_achievement(&rules, "light");
+        player.grant_achievement(&rules, "light", Some(NOW + 2000));
+        player.clear_achievement(&rules, "light");
+        assert_eq!(changed(&mut player, NOW + 1100), 8);
+        assert!(player.take_achievement_changes(NOW + 2000).is_none());
+    }
+
+    #[test]
     fn a_player_starts_with_the_expansion_and_its_archetype() {
         let mut flow = flow();
         let first = flow.first_achievements();
@@ -619,7 +696,7 @@ mod tests {
         assert!(bit(&first, EXPANSION_BIT));
         assert!(bit(&first, WARMONGER_BIT));
         assert!(!bit(&first, INTRO_UNLOCK_BIT));
-        assert_eq!(flow.take_achievement_changes(), None);
+        assert_eq!(flow.take_achievement_changes(NOW), None);
     }
 
     #[test]
@@ -644,7 +721,7 @@ mod tests {
         let first = flow.first_achievements();
         assert!(bit(&first, EXPANSION_BIT));
         assert!(bit(&first, RETRACTION_BIT));
-        assert_eq!(flow.take_achievement_changes(), None);
+        assert_eq!(flow.take_achievement_changes(NOW), None);
     }
 
     #[test]
@@ -677,7 +754,7 @@ mod tests {
             "above the versions the client has"
         );
         assert_eq!(
-            flow.take_achievement_changes(),
+            flow.take_achievement_changes(NOW),
             None,
             "the full state holds them"
         );
@@ -705,8 +782,9 @@ mod tests {
         assert!(!flow.has_achievement(&rules, CHARTED));
         flow.set_achievement(&rules, CHARTED);
         assert!(flow.has_achievement(&rules, CHARTED));
-        let Some(AchievementBits::Changes(changes)) =
-            flow.take_achievement_changes().and_then(|state| state.bits)
+        let Some(AchievementBits::Changes(changes)) = flow
+            .take_achievement_changes(NOW)
+            .and_then(|state| state.bits)
         else {
             panic!("the new bit goes to the client");
         };
@@ -724,10 +802,15 @@ mod tests {
         const NEW_BIT: u32 = 1_001;
         let mut flow = LevelFlow::resumed(ENTITY, 0, &CARRIED, CARRIED_VERSION);
         assert_eq!(flow.achievement_bits(), CARRIED.to_vec());
-        assert_eq!(flow.take_achievement_changes(), None, "the client has them");
+        assert_eq!(
+            flow.take_achievement_changes(NOW),
+            None,
+            "the client has them"
+        );
         flow.achievements.set(NEW_BIT);
-        let Some(AchievementBits::Changes(changes)) =
-            flow.take_achievement_changes().and_then(|state| state.bits)
+        let Some(AchievementBits::Changes(changes)) = flow
+            .take_achievement_changes(NOW)
+            .and_then(|state| state.bits)
         else {
             panic!("a change");
         };
@@ -782,7 +865,7 @@ mod tests {
         flow.set_achievement(&tutorial(), INTRO_UNLOCK);
         flow.set_achievement(&tutorial(), INTRO_UNLOCK);
         flow.set_achievement(&tutorial(), "Nothing");
-        let changes = flow.take_achievement_changes().expect("intro unlock");
+        let changes = flow.take_achievement_changes(NOW).expect("intro unlock");
         assert_eq!(
             changes.bits,
             Some(AchievementBits::Changes(vec![ByteChange {
