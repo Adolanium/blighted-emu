@@ -970,25 +970,38 @@ pub(crate) fn resident_mb() -> Option<u64> {
     Some(kb / KB_PER_MB)
 }
 
+/// Writes the remote config gameplay values in two lines: the values the sim applies, and the
+/// values it only loads for systems that are not built yet. The house levels (the housing rules),
+/// the schedule overrides (the schedules) and the solo entry (the expedition, raid and trial
+/// gates) are applied.
 fn log_gameplay(gameplay: &GameplayConfig) {
+    let game_modes = &gameplay.game_modes;
     tracing::info!(
         character_xp = gameplay.xp.character,
         progression_xp = ?gameplay.xp.progression,
         disabled_item_classes = ?gameplay.disabled_item_classes,
         wallet_cap = ?gameplay.wallet_cap,
         datatable_overrides = gameplay.datatable_overrides.len(),
+        house_level_reqs = ?gameplay.house_level_reqs,
+        schedule_overrides = ?gameplay.schedule_overrides,
+        solo_dungeons = gameplay.solo_dungeons(),
         "remote config gameplay values applied"
     );
     tracing::info!(
         paid_loadouts = ?gameplay.paid_loadouts,
         territory_entry_requirement = ?gameplay.territory_entry_requirement,
         storage_search = ?gameplay.storage_search,
-        house_level_reqs = ?gameplay.house_level_reqs,
         transmog_own_all = ?gameplay.transmog_own_all,
         red_button = ?gameplay.red_button,
-        schedule_overrides = ?gameplay.schedule_overrides,
         seasons = ?gameplay.seasons,
-        game_modes = ?gameplay.game_modes,
+        dungeon_mutated_max_runs = ?game_modes.dungeon_mutated_max_runs,
+        group_trial_max_refresh_seconds = ?game_modes.group_trial_max_refresh_seconds,
+        mutations_seed_modifier = ?game_modes.mutations_seed_modifier,
+        mutations_force_refresh = ?game_modes.mutations_force_refresh,
+        scheduler_max = ?game_modes.scheduler_max,
+        scheduler_cadence_seconds = ?game_modes.scheduler_cadence_seconds,
+        activity_penalty_seconds = ?game_modes.activity_penalty_seconds,
+        matchmaking_modes = ?game_modes.matchmaking_modes,
         company_only_war_slots = ?gameplay.company_only_war_slots,
         twitch_system = ?gameplay.twitch_system,
         "remote config gameplay values loaded for systems not built yet"
@@ -1656,5 +1669,55 @@ mod tests {
             [spawns[1].clone(), spawns[2].clone(), spawns[4].clone()]
         );
         assert_eq!(kept_ai.len(), kept.len());
+    }
+
+    /// The house levels, the schedule overrides and the solo entry are on the line of the applied
+    /// values, not on the line of the systems that are not built yet (VM log of 2026-12-30
+    /// 00:26:57: `house_level_reqs=[15, 35, 55, 55, 55]` and the schedule overrides on the second
+    /// line, while `travel_rules` and the schedules read them).
+    #[test]
+    fn the_applied_remote_values_are_on_the_applied_line() {
+        use nw_content::gameplay_config::{GameModes, ScheduleOverride};
+
+        const APPLIED: &str = "message=remote config gameplay values applied";
+        const NOT_BUILT: &str =
+            "message=remote config gameplay values loaded for systems not built yet";
+        const APPLIED_FIELDS: [&str; 3] = [
+            "house_level_reqs=",
+            "schedule_overrides=",
+            "solo_dungeons=true",
+        ];
+        let gameplay = GameplayConfig {
+            house_level_reqs: vec![15, 35],
+            schedule_overrides: vec![ScheduleOverride {
+                id: "Mammoth".to_owned(),
+                start: "2026-02-17T17:00:00".to_owned(),
+                end: "2026-02-24T17:00:00".to_owned(),
+            }],
+            game_modes: GameModes {
+                easy_dungeon_testing: Some(true),
+                ..GameModes::default()
+            },
+            ..GameplayConfig::default()
+        };
+        let lines = Arc::new(crate::log_lines::Lines::default());
+        tracing::subscriber::with_default(Arc::clone(&lines), || log_gameplay(&gameplay));
+        let taken = lines.taken();
+        let line = |message: &str| {
+            taken
+                .iter()
+                .find(|line| line.contains(message))
+                .cloned()
+                .unwrap_or_else(|| panic!("no line {message}: {taken:?}"))
+        };
+        let (applied, not_built) = (line(APPLIED), line(NOT_BUILT));
+        for field in APPLIED_FIELDS {
+            assert!(applied.contains(field), "{field} applied: {applied}");
+            let name = field.split('=').next().expect("a name");
+            assert!(
+                !not_built.contains(&format!(" {name}=")),
+                "{name} not built: {not_built}"
+            );
+        }
     }
 }
