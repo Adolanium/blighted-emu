@@ -1721,6 +1721,9 @@ pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
             ) => {
                 earlier.merge(later);
             }
+            (MemberState::LootTracker(earlier), MemberState::LootTracker(later)) => {
+                earlier.merge(later);
+            }
             (MemberState::GlobalStorage(earlier), MemberState::GlobalStorage(later)) => {
                 earlier.merge(later);
             }

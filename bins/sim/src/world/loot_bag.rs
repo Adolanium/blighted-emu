@@ -938,6 +938,7 @@ impl PlayerLoot {
                     version: Some(version),
                     elements: self.tracked.clone(),
                 }),
+                scripts: None,
                 limits: rules.map(|rules| FullList {
                     version: Some(version),
                     elements: self

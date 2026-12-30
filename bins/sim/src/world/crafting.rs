@@ -987,8 +987,9 @@ impl SimWorld {
 
     /// The stacks `crafts` of `recipe` take from the items of player `entity`, with one of each
     /// of `perk_items` per craft, and `fee` coins from its wallet: for each ingredient, the item
-    /// the player picked that fits it, else the first carried one that fits. Refused away from
-    /// a station of the recipe, without the coins, or without an ingredient or perk item.
+    /// the player picked for its slot, else the first carried one that fits ([`held_stacks`]).
+    /// Refused away from a station of the recipe, without the coins, or without an ingredient or
+    /// perk item.
     /// Nothing is taken here ([`SimWorld::take_stacks`]).
     fn ingredients_of(
         &self,
@@ -1281,9 +1282,20 @@ impl SimWorld {
     }
 }
 
+/// The item id of a craft request's pick that names no item. Observed (445 retail
+/// `SetCraftingDetails` of 77 ledgers, 196 recipes): the pick of an `Azoth_Currency` slot.
+const NO_PICKED_ITEM: u32 = 0;
+
 /// The stacks of `gear`, of its bag and with `from_storage` of its storages, that `crafts` of
-/// `recipe` (of `recipes`) take: for each ingredient, the item of `picked` that fits it, else the
-/// first carried one that fits, else the first stored one; `None` when it lacks one.
+/// `recipe` take: for each ingredient, the item of the pick of the same slot of `picked`, else
+/// (no pick, or one that names no item) the first carried one that fits, else the first stored
+/// one; `None` when it lacks one, or when a pick names an item that it does not hold or that
+/// does not fit its slot. One slot's amount is reserved before the next: a food may fit two
+/// slots (`Procedural_HealthRecoveryT2`: `FoodIngredientT2` and `FoodIngredient`).
+/// Observed (445 retail `SetCraftingDetails` of 77 ledgers, 196 recipes): one pick per recipe
+/// slot, in the slot order of the recipe, every pick fitting its own slot (the playthrough part
+/// 20 capture sent `Procedural_ManaRecoveryT3` with onion, milk, mushroom and with onion,
+/// mushroom, milk).
 fn held_stacks(
     (gear, from_storage): (&Gear, bool),
     recipes: &Recipes,
@@ -1302,22 +1314,38 @@ fn held_stacks(
                 .flatten(),
         )
         .collect();
-    recipe
-        .ingredients
+    let by_crc: HashMap<_, _> = carried
         .iter()
-        .map(|ingredient| {
-            let needed = ingredient.quantity.saturating_mul(crafts);
-            let fits = |item: &&String| recipes.fits(ingredient, item);
-            let chosen = carried
+        .map(|item| (lowercase_crc32(item), item))
+        .collect();
+    let mut taken: Vec<Taken> = Vec::with_capacity(recipe.ingredients.len());
+    for (slot, ingredient) in recipe.ingredients.iter().enumerate() {
+        let needed = ingredient.quantity.checked_mul(crafts)?;
+        let enough = |item: &str| {
+            let reserved: u32 = taken
                 .iter()
-                .filter(fits)
-                .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)))
-                .or_else(|| carried.iter().find(fits))?;
-            let category = matches!(ingredient.kind, IngredientKind::Category(_));
-            (gear.held_count(chosen, from_storage) >= needed)
-                .then(|| (chosen.clone(), needed, category))
-        })
-        .collect()
+                .filter(|(id, _, _)| id.eq_ignore_ascii_case(item))
+                .map(|(_, quantity, _)| quantity)
+                .sum();
+            gear.held_count(item, from_storage).saturating_sub(reserved) >= needed
+        };
+        let pick = picked.get(slot).filter(|pick| {
+            pick.kind == nw_messages::facet::INGREDIENT_ITEM && pick.item != NO_PICKED_ITEM
+        });
+        let chosen = match pick {
+            // A pick that the player does not hold is no reason to spend another item.
+            Some(pick) => by_crc
+                .get(&pick.item)
+                .copied()
+                .filter(|item| recipes.fits(ingredient, item) && enough(item))?,
+            None => carried
+                .iter()
+                .find(|item| recipes.fits(ingredient, item) && enough(item))?,
+        };
+        let category = matches!(ingredient.kind, IngredientKind::Category(_));
+        taken.push((chosen.clone(), needed, category));
+    }
+    Some(taken)
 }
 
 /// Queues the crafting state of `player` with its recipe cooldown counts when `sent` calls for
@@ -1610,6 +1638,159 @@ mod tests {
             .get::<Player>(entity)
             .and_then(|player| player.gear.as_ref())
             .map_or(0, |gear| gear.bag_count(item))
+    }
+
+    /// The cooking station of the food recipes below.
+    const KITCHEN: &str = "cooking2";
+    /// What one craft of a food recipe below makes and takes from each of its slots.
+    const FOOD_MADE: u32 = 5;
+    const FOOD_PER_SLOT: u32 = 3;
+
+    /// A player at a kitchen with `held` of each of `foods` (item id and its categories), and
+    /// recipe `recipe` making `output` from [`FOOD_PER_SLOT`] of each category of `slots`.
+    fn at_the_kitchen(
+        recipe: &str,
+        output: &str,
+        slots: &[&str],
+        foods: &[(&str, &str)],
+        held: u32,
+    ) -> (SimWorld, Entity) {
+        let recipe = Recipe {
+            id: recipe.to_owned(),
+            item: output.to_owned(),
+            quantity: FOOD_MADE,
+            ingredients: slots
+                .iter()
+                .map(|category| Ingredient {
+                    kind: IngredientKind::Category((*category).to_owned()),
+                    quantity: FOOD_PER_SLOT,
+                })
+                .collect(),
+            stations: vec![KITCHEN.to_owned()],
+        };
+        let (mut world, entity) = at_the_smelter(1, COINS);
+        let kinds: Vec<(&str, &str)> = foods
+            .iter()
+            .map(|(food, _)| (*food, "Resource"))
+            .chain([(output, "Consumable")])
+            .collect();
+        world.content = Arc::new(PlayerContent {
+            kits: gear::tests::kits_with_resources(&kinds),
+            recipes: Recipes::build(
+                [recipe],
+                foods
+                    .iter()
+                    .map(|(food, categories)| ((*food).to_owned(), (*categories).to_owned())),
+            ),
+            ..PlayerContent::default()
+        });
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.station = Some(KITCHEN.to_owned());
+            let gear = player.gear.as_mut().expect("gear");
+            for (food, _) in foods {
+                assert!(gear.add(
+                    world.content.kits.item(food).expect("food"),
+                    held,
+                    ItemReason::GmGive
+                ));
+            }
+        }
+        (world, entity)
+    }
+
+    /// Player `entity` asks for `crafts` of `recipe` with one pick of each of `items`, in order.
+    fn craft_with_picks(
+        world: &mut SimWorld,
+        entity: Entity,
+        recipe: &str,
+        crafts: u32,
+        items: &[&str],
+    ) {
+        let picks: Vec<CraftIngredient> = items
+            .iter()
+            .map(|item| CraftIngredient {
+                kind: nw_messages::facet::INGREDIENT_ITEM,
+                quantity: 1,
+                item: lowercase_crc32(item),
+            })
+            .collect();
+        world.craft(
+            entity,
+            NUMBER,
+            lowercase_crc32(recipe),
+            crafts,
+            0,
+            &picks,
+            &CraftChoice::default(),
+            NOW,
+        );
+    }
+
+    #[test]
+    fn two_travel_rations_take_both_picks_even_when_each_fits_both_slots() {
+        const CORN: &str = "CornT1";
+        const CARROT: &str = "CarrotT1";
+        const OUTPUT: &str = "FoodHealthRecoveryT2";
+        const RECIPE: &str = "Procedural_HealthRecoveryT2";
+        const CRAFTS: u32 = 2;
+        const BOTH: &str = "FoodIngredient,FoodIngredientT2";
+        let held = FOOD_PER_SLOT * CRAFTS;
+        let (mut world, entity) = at_the_kitchen(
+            RECIPE,
+            OUTPUT,
+            &["FoodIngredientT2", "FoodIngredient"],
+            &[(CORN, BOTH), (CARROT, BOTH)],
+            held,
+        );
+        craft_with_picks(&mut world, entity, RECIPE, CRAFTS, &[CARROT, CARROT]);
+        assert!(
+            world.crafts.is_empty(),
+            "six carrots cannot fill both slots"
+        );
+        craft_with_picks(&mut world, entity, RECIPE, CRAFTS, &[CARROT, "BreadT1"]);
+        assert!(world.crafts.is_empty(), "no substitution for missing bread");
+        craft_with_picks(&mut world, entity, RECIPE, CRAFTS, &[CARROT, CORN]);
+        assert_eq!(world.crafts[0].taken[0].0, CARROT);
+        world.crafts_due(NOW + CRAFT_MS);
+        assert_eq!(bag_count(&world, entity, OUTPUT), FOOD_MADE * CRAFTS);
+        for item in [CORN, CARROT] {
+            assert_eq!(bag_count(&world, entity, item), 0);
+        }
+    }
+
+    /// Retail capture `Playthrough_Part_20` (ow captures): `SetCraftingDetails` of
+    /// `Procedural_ManaRecoveryT3` (slots `FoodIngredientT3`, `FoodIngredient`, `FoodIngredient`)
+    /// picked onion, milk, mushroom, and in another craft onion, mushroom, milk: one pick per
+    /// slot, in slot order, as in all 445 retail requests. A pick that does not fit its own slot
+    /// is refused, even when another slot would take it.
+    #[test]
+    fn each_pick_fills_its_own_recipe_slot() {
+        const ONION: &str = "OnionT1";
+        const MILK: &str = "MilkT1";
+        const MUSHROOM: &str = "MushroomT1";
+        const OUTPUT: &str = "FoodManaRecoveryT3";
+        const RECIPE: &str = "Procedural_ManaRecoveryT3";
+        let (mut world, entity) = at_the_kitchen(
+            RECIPE,
+            OUTPUT,
+            &["FoodIngredientT3", "FoodIngredient", "FoodIngredient"],
+            &[
+                (ONION, "FoodIngredient,FoodIngredientT3"),
+                (MILK, "FoodIngredient"),
+                (MUSHROOM, "FoodIngredient"),
+            ],
+            FOOD_PER_SLOT,
+        );
+        craft_with_picks(&mut world, entity, RECIPE, 1, &[MILK, ONION, MUSHROOM]);
+        assert!(world.crafts.is_empty(), "milk is no FoodIngredientT3");
+        craft_with_picks(&mut world, entity, RECIPE, 1, &[ONION, MILK, MUSHROOM]);
+        let taken: Vec<&str> = world.crafts[0]
+            .taken
+            .iter()
+            .map(|(item, _, _)| item.as_str())
+            .collect();
+        assert_eq!(taken, [ONION, MILK, MUSHROOM]);
     }
 
     #[test]

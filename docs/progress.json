@@ -92,7 +92,15 @@
               "proof": "tests"
             },
             {
-              "check": "A settlement well has no solid in the open world collision: not done. At the Prydwen well the server found a step-up onto a small box beside it and played the step-up over and over, so the client's well pull stopped (live 2026-12-08). Why the well's own slice brings no solid: Unknown.",
+              "check": "A settlement well is solid in the open world collision (2026-12-29, live): a tester confirmed it in the game after the collision rebuild. The Windsward well had taken the default chest shapes of its master slice; the collision builder now follows the slice that the well's variation row names for each spawner.",
+              "proof": "live"
+            },
+            {
+              "check": "All 14 open world wells hit their Settlement_Water collider before and after a player draws water (2026-12-29, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: at the Prydwen well the server found a step-up onto a small box beside it and played the step-up over and over, so the client's well pull stopped (live 2026-12-08). Not checked again after the well collision fix.",
               "proof": "none"
             },
             {
@@ -4821,6 +4829,18 @@
               "proof": "tests"
             },
             {
+              "check": "The Sirius jewel and the two rotating stones work in the game client (2026-12-29, live). A player placed the jewel, turned an aligned stone again and saw the glyphs light up when both stones aligned.",
+              "proof": "live"
+            },
+            {
+              "check": "The Mirador quest test keeps all three stones active at the map marker and requires their turns to finish the puzzle (2026-12-29, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: four more stone puzzles of the game data have the same map pin task beside their stones; there a walk to the pin may still end the puzzle. Not checked against retail.",
+              "proof": "none"
+            },
+            {
               "check": "Have-and-return items of quests drop as retail (2026-11-09, side quest captures): into the kill's loot bag, from containers at the task's chance, from quest objects, and go back at the turn-in.",
               "proof": "tests"
             },
@@ -5831,6 +5851,10 @@
             },
             {
               "check": "Crafting luck effects (refining and cooking perks, food, trophies) raise the bonus item chance (tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Each ingredient pick fills its own recipe slot (2026-12-29, tests): every retail craft request in the captures sends one pick per slot, in the recipe's order. A food that fits two slots is no longer counted twice, so two travel rations from six corn and six carrots work; a pick the player does not hold is refused, not replaced.",
               "proof": "tests"
             },
             {

@@ -896,6 +896,8 @@ pub struct ObjectiveTree {
     /// Each task's number on the wire: its place when the tree is walked children first
     /// (objectives-state note, section 4: the root is last).
     wire_index: Vec<u8>,
+    /// Cyclic stones and their parallel interact tags, sent while waiting for the first turn.
+    puzzle_controls: Vec<usize>,
 }
 
 /// The `ObjectiveTasks` fields one task needs.
@@ -971,6 +973,15 @@ pub struct TaskBook {
 
 /// The lowercase `Type` of a task that starts and tracks another objective (`TaskObjective`).
 const OBJECTIVE_TASK_KIND: &str = "taskobjective";
+/// The map pins of the stone puzzles that a walk to the pin must not solve: Mirador and Sirius
+/// (a tester played Sirius live). The same shape (a `_impossible_task` trigger area beside the
+/// stones of a partial container) is in four more quests of the game data
+/// (`1624_0303_d_03_02`, `99D_MSQ_07_PortalFight`, `09A_S7_Puzzle`,
+/// `99C_MSQ_03_AncientBridge`); not checked, so their pins work as before.
+const PUZZLE_PIN_TASKS: [&str; 2] = [
+    "06A_MSQ_13_ReturnMiradorJewel_impossible_task",
+    "06A_MSQ_18_ReturnSiriusJewel_impossible_task",
+];
 
 impl TaskBook {
     /// Whether a `TaskObjective` row names objective `objective` (any case): such a task
@@ -1640,6 +1651,7 @@ impl ObjectiveTree {
         let mut tree = Self {
             tasks: Vec::new(),
             wire_index: Vec::new(),
+            puzzle_controls: Vec::new(),
         };
         let mut path = Vec::new();
         tree.add(find, root, None, &mut path, volume_tags)?;
@@ -1689,6 +1701,39 @@ impl ObjectiveTree {
             .filter_map(|child| self.add(find, child, Some(index), path, volume_tags))
             .collect();
         path.pop();
+        if matches!(self.tasks[index].kind, TaskKind::CyclicState { .. }) {
+            self.puzzle_controls.push(index);
+        }
+        // A partial container accepts either branch. Mirador and Sirius put the interact
+        // tag for all stones on a parallel TaskTriggerArea with no trigger
+        // ([`PUZZLE_PIN_TASKS`]). Its optional OverrideLocation is the map pin: walking to it
+        // must not solve the puzzle.
+        if matches!(self.tasks[index].kind, TaskKind::Partial)
+            && self.tasks[index + 1..]
+                .iter()
+                .any(|task| matches!(task.kind, TaskKind::CyclicState { .. }))
+        {
+            for &child in &children {
+                let task = &mut self.tasks[child];
+                if matches!(
+                    task.kind,
+                    TaskKind::TriggerArea {
+                        leave: false,
+                        place: None,
+                        ..
+                    }
+                ) && task.interact_tag.is_some()
+                    && PUZZLE_PIN_TASKS
+                        .iter()
+                        .any(|pin| pin.eq_ignore_ascii_case(&task.id))
+                    && find(&task.id.to_lowercase())
+                        .is_some_and(|row| row.target_tag.as_deref().is_none_or(str::is_empty))
+                {
+                    task.kind = TaskKind::Never;
+                    self.puzzle_controls.push(child);
+                }
+            }
+        }
         self.tasks[index].children = children;
         Some(index)
     }
@@ -2234,6 +2279,27 @@ impl ObjectiveRun {
             })
     }
 
+    /// A StayActive stone in a parallel puzzle records its current alignment.
+    /// Once the group finishes, later steps must never reopen it. Sequential
+    /// rituals and tasks counting multiple gathers keep their earned progress.
+    fn can_realign(&self, index: usize) -> bool {
+        let task = &self.tree.tasks[index];
+        self.states[index] == TaskState::Done
+            && task.stay_active
+            && matches!(task.kind, TaskKind::CyclicState { count: 1, .. })
+            && task.parent.is_some_and(|parent| {
+                self.tree.tasks[parent].kind == TaskKind::Simple
+                    && matches!(self.states[parent], TaskState::Active { .. })
+            })
+    }
+
+    pub(crate) fn waits_for_turn(&self, name: &str) -> bool {
+        self.tree.puzzle_controls.iter().any(|&index| {
+            (matches!(self.states[index], TaskState::Active { .. }) || self.can_realign(index))
+                && matches!(&self.tree.tasks[index].kind, TaskKind::CyclicState { cyclic, .. } if cyclic.eq_ignore_ascii_case(name))
+        })
+    }
+
     /// The interact tag of the last done task (a container too) whose fight the player still
     /// owes: the task is done, so its object is closed to the player
     /// ([`Self::enables_interact`]), while a task of the same objective still waits for a kill,
@@ -2298,10 +2364,18 @@ impl ObjectiveRun {
             })
     }
 
-    /// The tasks the quest tracker shows, in the order they first had progress.
+    /// The tasks the quest tracker shows, in the order they first had progress. A cyclic
+    /// puzzle also needs its controls before the first successful turn. In ReturnSiriusJewel
+    /// both stones use the tag of a parallel trigger with no volume. That trigger never
+    /// earns progress of its own. Include the active controls on login and on stage changes,
+    /// without crediting a turn or changing the saved order.
     pub fn progress(&self) -> Vec<TaskProgress> {
+        let controls = self.tree.puzzle_controls.iter().filter(|&&index| {
+            matches!(self.states[index], TaskState::Active { .. }) && !self.listed.contains(&index)
+        });
         self.listed
             .iter()
+            .chain(controls)
             .map(|index| {
                 let task = &self.tree.tasks[*index];
                 // A listed task that is idle had progress, then its partial container stopped it.
@@ -2774,6 +2848,26 @@ impl ObjectiveRun {
         let mut effects = Vec::new();
         if let Event::GameModeEntered(mode) = event {
             self.game_mode = Some(mode.to_owned());
+        }
+        // Turning an aligned stone away must revoke its credit before a
+        // sibling can finish the group. A turn of another stone changes nothing.
+        if let Event::CyclicGathered { cyclic, state } = event {
+            for &index in &self.tree.puzzle_controls {
+                if self.can_realign(index)
+                    && let TaskKind::CyclicState {
+                        cyclic: own,
+                        state: target,
+                        ..
+                    } = &self.tree.tasks[index].kind
+                    && own.eq_ignore_ascii_case(cyclic)
+                    && *target != state
+                {
+                    self.states[index] = TaskState::Active {
+                        progress: 0,
+                        due_ms: None,
+                    };
+                }
+            }
         }
         // Only tasks waiting before the event take it: a task it starts does not.
         let waiting: Vec<usize> = (0..self.states.len())
@@ -4286,6 +4380,171 @@ pub(crate) mod tests {
         assert!(!run.finished(), "an ingot is not a box");
         run.event(Event::Crafted("armorboxt3"), 0);
         assert!(run.finished(), "two boxes");
+    }
+
+    #[test]
+    fn walking_to_a_puzzle_pin_does_not_solve_the_stones() {
+        let pin = PUZZLE_PIN_TASKS[0];
+        let rows = vec![
+            container("Puzzle", "PartialTaskContainer", &[pin, "Turn"]),
+            TaskRow {
+                override_location: Some("8559.10 2197.47 132.0".into()),
+                interact_tag: Some("TurnStone".into()),
+                ..row(pin, "TaskTriggerArea")
+            },
+            TaskRow {
+                item_drop_probability: Some(0),
+                ..with_item("Turn", "TaskGatherCyclicState", "Stone")
+            },
+        ];
+        let tree = Arc::new(TaskBook::new(rows).tree("Puzzle").expect("tree"));
+        let (mut run, _) = ObjectiveRun::start(tree, 0);
+        run.event(
+            Event::Moved(Position {
+                x: 8559.1,
+                y: 2197.47,
+                z: 132.0,
+            }),
+            0,
+        );
+        assert!(!run.finished());
+        assert!(run.enables_interact("TurnStone"));
+        assert_eq!(status_of(&run, pin), Some((0, TaskStatus::Running)));
+        assert_eq!(status_of(&run, "Turn"), Some((0, TaskStatus::Running)));
+        run.event(
+            Event::CyclicGathered {
+                cyclic: "Stone",
+                state: 0,
+            },
+            0,
+        );
+        assert!(run.finished());
+        assert!(!run.enables_interact("TurnStone"));
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn the_mirador_pin_keeps_the_three_stones_active_until_their_turns() {
+        const ROOT: &str = "06A_MSQ_13_ReturnMiradorJewel_partial_container";
+        const TAG: &str = "IO_06A_MSQ_puzzle1_stone1";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tree =
+            Arc::new(ObjectiveTree::build(&task_rows(&bundle.tables), ROOT).expect("Mirador"));
+        let (mut run, _) = ObjectiveRun::start(tree, 0);
+        // The player is already inside the map marker when the jewel unlocks this branch.
+        run.event(
+            Event::Moved(Position {
+                x: 8559.1,
+                y: 2197.47,
+                z: 132.0,
+            }),
+            0,
+        );
+        for (cyclic, target) in [
+            ("Cyclic_06A_MSQ_puzzle1_stone1", 0),
+            ("Cyclic_06A_MSQ_puzzle1_stone2", 2),
+            ("Cyclic_06A_MSQ_puzzle1_stone3", 1),
+        ] {
+            for state in 0..=target {
+                assert!(!run.finished());
+                assert!(run.enables_interact(TAG));
+                run.event(Event::CyclicGathered { cyclic, state }, 0);
+            }
+        }
+        assert!(run.finished());
+        assert!(!run.enables_interact(TAG));
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn the_sirius_puzzle_exposes_both_stones_before_the_first_turn_and_on_rejoin() {
+        const TAG: &str = "IO_06A_MSQ_puzzle2_stone1";
+        const ROOT: &str = "06A_MSQ_18_ReturnSiriusJewel_container";
+        const STONE1: &str = "Cyclic_06A_MSQ_puzzle2_stone1";
+        const STONE2: &str = "Cyclic_06A_MSQ_puzzle2_stone2";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tree =
+            Arc::new(ObjectiveTree::build(&task_rows(&bundle.tables), ROOT).expect("Sirius"));
+        let (mut run, _) = ObjectiveRun::start(Arc::clone(&tree), 0);
+        run.sync(
+            &Facts {
+                held: &[],
+                places: Some(&["ancient_ruins_40123"]),
+                achieved: None,
+                level: None,
+                territories: None,
+                of_family: None,
+                house_score: None,
+            },
+            0,
+        );
+        assert!(run.is_active("06A_MSQ_18_ReturnSiriusJewel_interact_jewel"));
+        assert!(!run.enables_interact(TAG));
+        let before = run.export(0);
+        let mut run = ObjectiveRun::resume(Arc::clone(&tree), &before, 0).expect("before jewel");
+        run.event(Event::GameEvent("IO_06A_MSQ_18_siriusJewel_interact"), 0);
+        assert!(run.enables_interact(TAG));
+        let saved = run.export(0);
+        let mut resumed = ObjectiveRun::resume(tree, &saved, 0).expect("before first turn");
+        for id in [
+            "06A_MSQ_18_ReturnSiriusJewel_impossible_task",
+            "06A_MSQ_18_ReturnSiriusJewel_interact_puzzle2_stone1",
+            "06A_MSQ_18_ReturnSiriusJewel_interact_puzzle2_stone2",
+        ] {
+            assert_eq!(status_of(&run, id), Some((0, TaskStatus::Running)), "{id}");
+            assert_eq!(status_of(&resumed, id), status_of(&run, id));
+        }
+        for (cyclic, state) in [(STONE1, 0), (STONE1, 1)] {
+            resumed.event(Event::CyclicGathered { cyclic, state }, 0);
+            assert!(resumed.enables_interact(TAG));
+        }
+        let effects = resumed.event(
+            Event::CyclicGathered {
+                cyclic: STONE2,
+                state: 0,
+            },
+            0,
+        );
+        assert!(effects.contains(&Effect::Achievement("SiriusPuzzleActivated".to_owned())));
+        assert!(!resumed.enables_interact(TAG));
+    }
+
+    #[test]
+    fn a_stay_active_stone_must_still_be_aligned_when_the_group_finishes() {
+        let stone = |id, stay_active| TaskRow {
+            item_drop_probability: Some(0),
+            stay_active,
+            ..with_item(id, "TaskGatherCyclicState", id)
+        };
+        let rows = vec![
+            container("Puzzle", "SimpleTaskContainer", &["Left", "Right", "Latch"]),
+            stone("Left", true),
+            stone("Right", true),
+            stone("Latch", false),
+        ];
+        let tree = Arc::new(TaskBook::new(rows).tree("Puzzle").expect("tree"));
+        let (mut run, _) = ObjectiveRun::start(Arc::clone(&tree), 0);
+        let turn = |cyclic, state| Event::CyclicGathered { cyclic, state };
+        run.event(turn("Latch", 0), 0);
+        assert!(!run.waits_for_turn("Latch"));
+        run.event(turn("Left", 0), 0);
+        assert_eq!(status_of(&run, "Left"), Some((1, TaskStatus::DoneActive)));
+        let mut run = ObjectiveRun::resume(tree, &run.export(0), 0).expect("partly aligned");
+        assert!(run.waits_for_turn("left"));
+        run.event(turn("LEFT", 1), 0);
+        assert_eq!(status_of(&run, "Left"), Some((0, TaskStatus::Running)));
+        run.event(turn("Right", 0), 0);
+        assert!(!run.finished());
+        assert!(run.waits_for_turn("Right"));
+        assert_eq!(status_of(&run, "Puzzle"), Some((2, TaskStatus::Running)));
+        run.event(turn("Left", 0), 0);
+        assert!(run.finished());
+        assert!(!run.waits_for_turn("Left"));
+        assert!(!run.waits_for_turn("Right"));
+        run.event(turn("Left", 1), 0);
+        assert_eq!(status_of(&run, "Left"), Some((1, TaskStatus::DoneActive)));
     }
 
     #[test]

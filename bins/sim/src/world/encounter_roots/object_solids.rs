@@ -177,7 +177,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::super::object_scripts::{
-        DOOR_SOLIDS_GO_MS, HOLDOUT_DOOR, KEG_EXPLODES_MS, KEG_GOES_MS, POWDER_KEG,
+        CAVE_IN, DOOR_SOLIDS_GO_MS, HOLDOUT_DOOR, KEG_EXPLODES_MS, KEG_GOES_MS, POWDER_KEG,
     };
     use super::super::tests::{BARREL_ASSET, BARREL_SLICE, barrel_table};
     use super::*;
@@ -414,6 +414,71 @@ mod tests {
         assert_eq!(solid_and_stands(KEG_EXPLODES_MS), (false, true));
         assert_eq!(solid_and_stands(KEG_GOES_MS), (false, true));
         assert_eq!(solid_and_stands(KEG_GOES_MS + TICK_MS), (false, false));
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content files in NW_CONTENT_DIR"]
+    fn scratchrock_opens_after_the_fuse_and_closes_on_the_next_spawn() {
+        const ASSET: &str = "f0841213e53e50dcba5fb51e41e85cfb";
+        // The test player stands this far east of the wall, in its encounter's reach.
+        const PLAYER_EAST_M: f32 = 5.0;
+        const NEAR_M: f32 = 50.0;
+        const RESPAWN_MS: u64 = 60_000;
+        // The wall stands by then.
+        const SPAWNED_MS: u64 = 30_000;
+        // Times after the gather: before the blast, after the body went, before the wall
+        // went, after it went, and after the next wall came.
+        const BEFORE_BLAST_MS: u64 = 5_000;
+        const OPEN_MS: u64 = 5_500;
+        const STILL_STANDING_MS: u64 = 20_000;
+        const GONE_MS: u64 = 35_000;
+        const NEXT_WALL_MS: u64 = 40_000;
+        let layout = repo_layout();
+        let props =
+            TownProps::load(&layout, nw_content::layout::ENCOUNTER_OBJECTS).expect("objects");
+        let mut world = world_of(ASSET, &props, false);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let mut at = player_at(&mut world);
+        at.x += PLAYER_EAST_M;
+        let mut cave = DungeonScripts::load(&layout)
+            .expect("scripts")
+            .game_mode(OPEN_WORLD_LEVEL)
+            .expect("open world")
+            .encounters
+            .iter()
+            .find(|e| e.name.ends_with("ScratchrockCaveIn"))
+            .expect("cave")
+            .clone();
+        // Move the encounter to the test player, retaining its stages, target and respawn rules.
+        cave.position = [at.x, at.y, at.z];
+        cave.detector = None;
+        world.world_events = Some(DungeonRun::of_open_world(
+            script_of_one(cave),
+            OpenWorldRules {
+                near_m: NEAR_M,
+                respawn_ms: RESPAWN_MS,
+            },
+            &|_| true,
+        ));
+        world.last_now_ms = NOW_MS;
+        play_to(&mut world, NOW_MS + SPAWNED_MS);
+        let start = world.last_now_ms;
+        let (first, solid) = object_and_body(&world, at);
+        assert!(solid);
+        let number = first.expect("wall");
+        assert_eq!(world.encounter_objects.slice_of(number), Some(CAVE_IN));
+        world.encounter_objects.gathered(number, start);
+        play_to(&mut world, start + BEFORE_BLAST_MS);
+        assert_eq!(object_and_body(&world, at), (first, true));
+        play_to(&mut world, start + OPEN_MS);
+        assert_eq!(object_and_body(&world, at), (first, false));
+        play_to(&mut world, start + STILL_STANDING_MS);
+        assert_eq!(object_and_body(&world, at), (first, false));
+        play_to(&mut world, start + GONE_MS);
+        assert_eq!(object_and_body(&world, at), (None, false));
+        play_to(&mut world, start + NEXT_WALL_MS);
+        let (next, solid) = object_and_body(&world, at);
+        assert!(solid && next.is_some() && next != first);
     }
 
     #[test]

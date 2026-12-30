@@ -101,6 +101,7 @@ mod control_points;
 mod conversation;
 mod crafting;
 mod cutscene_shield;
+pub(crate) mod cyclic;
 pub(crate) mod day_night;
 mod duel;
 mod dungeon_entrances;
@@ -1520,6 +1521,10 @@ struct Player {
     /// (retail `99c_msq_03_ancientbridge`: the first turn of a stone was its state 0, the third
     /// its state 2).
     cyclic_turns: HashMap<String, u32>,
+    /// In-flight turns of cyclic gatherables, by gatherable CRC.
+    stone_turns: HashMap<u32, cyclic::Turn>,
+    /// Last replicated interaction state of each private rotating stone face.
+    stone_faces: HashMap<usize, bool>,
     /// The version of each gather node its client has, by slot key.
     node_versions: HashMap<u64, u32>,
     /// The version of each encounter root its client has ([`encounter_roots`]).
@@ -4499,7 +4504,11 @@ impl SimWorld {
                 for effect in pending.drain(..) {
                     match effect {
                         Effect::Achievement(id) => {
-                            player.flow.set_achievement(&self.achievement_rules, &id);
+                            let visible_at =
+                                self.content.stones.activation_time(&player, &id, now_ms);
+                            player
+                                .flow
+                                .grant_achievement(&self.achievement_rules, &id, visible_at);
                             set.push(id);
                         }
                         Effect::LockAchievement(id) => {
@@ -6296,6 +6305,8 @@ impl SimWorld {
             encounter_objects: &self.encounter_objects,
             stations: (!self.is_tutorial()).then_some(&self.stations),
             quest_objects: &content.quest_objects,
+            stones: &content.stones,
+            quests: &self.quests,
             locked_doors: &content.locked_doors,
             view_radius_m: self.settings.interest_radius_m,
             bags: &self.bags,
@@ -6713,6 +6724,8 @@ impl SimWorld {
                         .iter()
                         .map(|(stone, turns)| (stone.clone(), *turns))
                         .collect(),
+                    stone_turns: HashMap::new(),
+                    stone_faces: HashMap::new(),
                     node_versions: HashMap::new(),
                     encounter_root_versions: HashMap::new(),
                     encounter_object_versions: HashMap::new(),
@@ -6852,14 +6865,6 @@ const CHEST_DISPLAY_NAME: &[u8] = b"@LootContainer_AncientSmall_DisplayName";
 /// The validation result of an accepted interaction.
 const INTERACTION_ACCEPTED: u8 = 1;
 
-/// The entity number whose facet entity is that of the static entity `target` (its first eight
-/// bytes reversed, as for a player).
-fn facet_number(target: &[u8; nw_messages::wire::RAW_ID_LEN]) -> u64 {
-    let mut first = [0; 8];
-    first.copy_from_slice(&target[..8]);
-    u64::from_be_bytes(first)
-}
-
 /// Whether an interaction request of kind `kind` (a gather or a water gather) opens before the
 /// records of its input run the player's lists ([`SimWorld::client_input`]): the client's
 /// `Gather` action picks its fragment entry in the record that asks, with the tag the
@@ -6909,17 +6914,23 @@ fn gather_end(number: u64, request: InteractionRequest) -> [ServerMessage; 2] {
         ServerMessage::InteractionEnded(InteractionEndedMsg {
             header: nw_messages::FacetHeader::of(nw_messages::facet::component::INTERACTOR, number),
         }),
-        gather_interrupted(request),
+        gather_interrupted(
+            request,
+            nw_messages::facet::component::CHEST_GATHERABLE_CONTROLLER,
+        ),
     ]
 }
 
 /// The gathering of the object of `request` stops (2724, to its gatherable controller).
-fn gather_interrupted(request: InteractionRequest) -> ServerMessage {
+fn gather_interrupted(request: InteractionRequest, component: u64) -> ServerMessage {
+    // The target already is a GdeRef. FacetHeader::of takes a server player
+    // number and would allocate a different entity id for this object.
+    let entity = nw_messages::facet_of_raw_id(&request.target);
     ServerMessage::GatheringInterrupted(GatheringInterruptedMsg {
-        header: nw_messages::FacetHeader::of(
-            nw_messages::facet::component::CHEST_GATHERABLE_CONTROLLER,
-            facet_number(&request.target),
-        ),
+        header: nw_messages::FacetHeader {
+            entity,
+            target: entity.wrapping_add(component),
+        },
     })
 }
 
@@ -7013,6 +7024,8 @@ struct Neighbourhood<'a> {
     stations: Option<&'a crafting::Stations>,
     /// The level's quest objects that the client knows by GDE id.
     quest_objects: &'a QuestObjects,
+    stones: &'a cyclic::Stones,
+    quests: &'a HashMap<u64, Vec<ActiveQuest>>,
     /// The doors of the level's locked plots.
     locked_doors: &'a locked_doors::LockedDoors,
     /// How near a player a node, station or loot bag is shown: the interest radius.
@@ -7127,6 +7140,8 @@ impl Neighbourhood<'_> {
                 if let Some(stations) = self.stations {
                     numbers.extend(stations.numbers_near(own_position, self.view_radius_m));
                 }
+                self.stones
+                    .add_visible(&mut numbers, own_position, self.view_radius_m);
                 numbers.extend(quest_objects::numbers_near(
                     self.quest_objects,
                     own_position,
@@ -7267,7 +7282,7 @@ impl Neighbourhood<'_> {
                 let achievements = if first {
                     Some(player.flow.first_achievements())
                 } else {
-                    player.flow.take_achievement_changes()
+                    player.flow.take_achievement_changes(self.now_ms)
                 };
                 let gear = player.gear.as_mut().and_then(|gear| {
                     if first {
@@ -7757,6 +7772,9 @@ impl Neighbourhood<'_> {
                     for member in player.extra_members.drain(..) {
                         put_member(&mut group.members, member);
                     }
+                    if let Some(member) = self.stones.take_tracker(player, first) {
+                        put_member(&mut group.members, member);
+                    }
                     if player.game_events.has_change() {
                         player.list_version += 1;
                         let version = player.list_version;
@@ -7942,6 +7960,19 @@ impl Neighbourhood<'_> {
                             number,
                             slot,
                             quest_objects::level_phase(player),
+                        )
+                    }));
+                    continue;
+                }
+                if number >= cyclic::FACE_BASE {
+                    kinds.at(BundleEntity::QuestObjects);
+                    groups.extend(player.slots.slot(number).and_then(|slot| {
+                        self.stones.group(
+                            number,
+                            slot,
+                            player,
+                            self.quests.get(&own).map_or(&[], Vec::as_slice),
+                            self.now_ms,
                         )
                     }));
                     continue;
@@ -11694,6 +11725,9 @@ pub(crate) mod tests {
         };
         let capital = nw_world::records::Capital {
             id: NODULE_CAPITAL.to_owned(),
+            // The placed slice supplies the damage receiver. A counted
+            // game event on its own also describes non-weapon interactions.
+            slice_name: "IO_Custom_MSQ_CorruptedNodule_A".to_owned(),
             position: nodule.position,
             variant_name: Some(NODULE_VARIANT.to_owned()),
             ..nw_world::records::Capital::default()

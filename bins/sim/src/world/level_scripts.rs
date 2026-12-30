@@ -17,7 +17,8 @@ use nw_content::dungeon_gates::{GateLevel, ObjectArea, ScriptOwner};
 use nw_content::level_scripts::LevelScripts;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::encounter_state::{STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED};
-use nw_messages::{BundleMember, InteractState, MemberState};
+use nw_messages::wire::Writer;
+use nw_messages::{BundleMember, FullList, InteractState, MemberState};
 use nw_sim_core::Position;
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::levels::{
@@ -123,6 +124,35 @@ const NO_STATE: u32 = 0;
 /// The first slot of a script's replicated state, and its child `curScriptStateId`.
 const STATE_SLOT: u8 = 1;
 const STATE_CHILD: u8 = 1;
+const SPAWNED_CHILD: u8 = 0x04;
+/// The version of a spawned list (Observed: 3 with the door in it on the locked plots, both
+/// worlds).
+const SPAWNED_VERSION: u64 = 3;
+
+/// The server-spawned children of a placed Slayer script. Retail locked
+/// plots use a full map at version 3, keyed by the spawner's name CRC.
+/// Values are facet entities, the low halves of the dynamic GDE references.
+pub(super) fn spawned_member(component: u64, children: Vec<(u32, u64)>) -> Option<BundleMember> {
+    let spawned = FullList {
+        version: Some(SPAWNED_VERSION),
+        elements: children,
+    };
+    let mut writer = Writer::new();
+    writer.u8(STATE_SLOT).u8(SPAWNED_CHILD);
+    spawned
+        .write(&mut writer, |writer, (spawner, entity)| {
+            writer.u32(*spawner).u64(*entity);
+            Ok(())
+        })
+        .ok()?;
+    Some(BundleMember {
+        component,
+        state: MemberState::Recorded {
+            class: SLAYER_SCRIPT_TYPE_INDEX,
+            body: writer.finish(),
+        },
+    })
+}
 
 /// The replicated state of a script in state `state` (Observed: a turn of a piece of the Empyrean
 /// Forge's dial puzzle sends the slot, the child and the state's number, one byte each).

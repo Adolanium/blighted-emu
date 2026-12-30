@@ -2377,7 +2377,8 @@ fn spawn_hazard(
         }));
 }
 
-/// Runs the top stages in order; a failed one resets the encounter.
+/// Runs the top stages in order. An area group must see a failed top stage before the
+/// encounter resets, so it can release the location and start the member's cooldown.
 fn run_tops(
     encounter: &Encounter,
     run: &mut EncounterRun,
@@ -2394,7 +2395,9 @@ fn run_tops(
         match step_stage(encounter, run, host, stage, now_ms) {
             StageStatus::Done => run.top += 1,
             StageStatus::Failed => {
-                reset(run, host);
+                if !run.open_world || encounter.area_choice.is_none() {
+                    reset(run, host);
+                }
                 return;
             }
             StageStatus::Pending | StageStatus::Running => return,
@@ -8823,6 +8826,100 @@ mod tests {
         assert!(!run.chosen(0));
         run.tick(&mut host, &view(&[PLACE]), &[], gone + COOLDOWN_MS);
         assert!(run.chosen(0));
+    }
+
+    /// Build 25810808: Enc_WorldEvent_LootGoblin_00 ends with an empty three-second
+    /// InvasionWave with succeed_on_timeout off. Its area spawner waits one to three hours.
+    const GOBLIN_CLEANUP_S: u32 = 3;
+    const GOBLIN_STARTUP_S: u64 = 5;
+    const GOBLIN_RESPAWN_S: [u16; 2] = [3_600, 10_800];
+
+    #[test]
+    fn a_failed_cleanup_releases_the_area_member_for_its_respawn_delay() {
+        let [respawn_min_s, respawn_max_s] = GOBLIN_RESPAWN_S.map(u64::from);
+        let mut encounter = hunt(PLACE);
+        encounter.spawner.as_mut().expect("area spawner").respawn_s =
+            GOBLIN_RESPAWN_S.map(f32::from);
+        encounter.stages.push(Stage {
+            objectives: vec![objective(
+                ObjectiveSpec::InvasionWave,
+                GOBLIN_CLEANUP_S,
+                false,
+            )],
+            ..Stage::default()
+        });
+        encounter.top_stages.push(1);
+        let mut run = DungeonRun::of_open_world(script(vec![encounter]), open_rules(), &|_| false);
+        let mut host = Host::default();
+        let here = view(&[PLACE]);
+        run.tick(&mut host, &here, &[], T0);
+        run.tick(&mut host, &here, &[], T0 + 1);
+        host.kill(SWARMER_DT1);
+        let killed = T0 + 2;
+        run.tick(&mut host, &here, &[], killed);
+        let timeout = killed + u64::from(GOBLIN_CLEANUP_S) * MS_PER_S;
+        for now in [
+            timeout,
+            timeout + 1,
+            timeout + GOBLIN_STARTUP_S * MS_PER_S,
+            timeout + respawn_min_s * MS_PER_S - 1,
+        ] {
+            let outcomes = run.tick(&mut host, &here, &[], now);
+            assert!(!outcomes.contains(&ScriptOutcome::EncounterDone(0)));
+        }
+        assert_eq!(host.spawned.len(), 2, "no second wave during cooldown");
+        assert!(!run.chosen(0));
+        run.tick(
+            &mut host,
+            &here,
+            &[],
+            timeout + (respawn_max_s + 1) * MS_PER_S,
+        );
+        assert!(run.chosen(0));
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content files in NW_CONTENT_DIR"]
+    fn windsward_rafflebones_does_not_restart_while_the_player_stays() {
+        let scripts =
+            nw_world::dungeon_scripts::DungeonScripts::load(&nw_content::layout::repo_layout())
+                .expect("scripts");
+        let choices: Vec<_> = scripts
+            .game_mode(nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
+            .expect("open world")
+            .encounters
+            .iter()
+            .filter(|e| e.name == "WorldEvent_LootGoblin_Spawner_06SW")
+            .cloned()
+            .collect();
+        let here = view(&[choices.first().expect("Windsward").position]);
+        let mut run = DungeonRun::of_open_world(script(choices), open_rules(), &|_| false);
+        let mut host = Host::default();
+        // The goblin stands after its startup; the player kills it a few seconds later.
+        const KILLED_S: u64 = 2 * GOBLIN_STARTUP_S;
+        // The cleanup fails a few ticks after the kill; watch it for some time.
+        const WATCHED_S: u64 = 4 * KILLED_S;
+        let [respawn_min_s, respawn_max_s] = GOBLIN_RESPAWN_S.map(u64::from);
+        // A tick after the latest respawn of the failed cleanup, then the next startup.
+        let picked_s = respawn_max_s + WATCHED_S;
+        let respawned_s = picked_s + GOBLIN_STARTUP_S + 1;
+        for second in 0..=KILLED_S {
+            run.tick(&mut host, &here, &[], T0 + second * MS_PER_S);
+        }
+        assert_eq!(host.spawned.len(), 1);
+        host.kill("Loot_Goblin");
+        for second in (KILLED_S + 1..=WATCHED_S).chain([
+            respawn_min_s,
+            picked_s,
+            respawned_s,
+            respawned_s + 1,
+        ]) {
+            run.tick(&mut host, &here, &[], T0 + second * MS_PER_S);
+            if second <= respawn_min_s {
+                assert_eq!(host.spawned.len(), 1);
+            }
+        }
+        assert_eq!(host.spawned.len(), 2);
     }
 
     /// The groups near players leave a breach's group as it was: the same choices at the same

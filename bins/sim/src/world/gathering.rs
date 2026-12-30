@@ -829,7 +829,18 @@ impl SimWorld {
         // or an encounter's start object) within reach of the player: a client cannot gather
         // from anywhere, nor a node out of its time of day ([`super::day_night`]).
         let phase = self.day_phase();
+        let stone = self.content.stones.owns(&request.target);
+        let valid_face = self.world.get::<Player>(entity).is_some_and(|player| {
+            self.content.stones.accepts(
+                &request,
+                player,
+                self.quests_of_player(number),
+                position,
+                now_ms,
+            )
+        });
         let point = match mob {
+            _ if !valid_face => None,
             None if object.is_some() => Some(None),
             Some(mob) => self
                 .corpse_place(mob)
@@ -847,7 +858,11 @@ impl SimWorld {
                             self.content.time_of_day.gather_point_shows(*point, phase)
                         })
                         .collect();
-                    self.nodes.point_for(&request.target, &near)
+                    if stone {
+                        near.first().copied()
+                    } else {
+                        self.nodes.point_for(&request.target, &near)
+                    }
                 })
                 .map(Some),
         };
@@ -862,7 +877,8 @@ impl SimWorld {
         // (5 of 5 fights) counted one gatherer
         let instanced = mob.is_none()
             && creature.is_none()
-            && (self.instanced_object(&request, node_at).is_some()
+            && (stone
+                || self.instanced_object(&request, node_at).is_some()
                 || self.run_container(&gatherable));
         // An instanced object stays locked for its gatherer until its tracker entry's reset.
         let opened = instanced
@@ -924,6 +940,9 @@ impl SimWorld {
                 }
             }
             (Some(mob), _) => self.start_skinning(mob, number).map(|()| SOLE_GATHERER),
+            // The face changes id on each turn, independently for each player.
+            // Shared gather nodes permanently bind a point to its first id.
+            (None, Some(_)) if stone => Ok(SOLE_GATHERER),
             (None, Some((point, at))) => self
                 .nodes
                 .join(
@@ -1911,6 +1930,11 @@ impl SimWorld {
             );
         }
         if let Some(crc) = gather.request.gatherable {
+            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                self.content
+                    .stones
+                    .turned(&gather.request.target, &mut player, now_ms);
+            }
             for (cyclic, state) in self.cyclic_gathers(entity, crc) {
                 self.quest_event(
                     gather.number,
@@ -2002,6 +2026,17 @@ impl SimWorld {
     /// object that is not instanced.
     fn lock_of(&mut self, gather: &OpenGather) -> Option<GatherLock> {
         if !gather.instanced || gather.mob.is_some() || gather.water {
+            return None;
+        }
+        // A rotating stone uses the same gatherable on successive faces. A quest loot
+        // lock on that id would suppress the next turn even though the node stays up.
+        if gather.request.gatherable.is_some_and(|crc| {
+            self.content
+                .cyclic_gatherables
+                .of(crc)
+                .iter()
+                .any(|shown| shown.state.is_none())
+        }) {
             return None;
         }
         let at = match gather.object {
@@ -2472,7 +2507,17 @@ impl SimWorld {
     /// Player `entity`'s client gets the 2724 of gather `request`.
     fn tell_interrupted(&mut self, entity: Entity, request: InteractionRequest) {
         if let Some(player) = self.world.get::<Player>(entity) {
-            let interrupted = gather_interrupted(request);
+            let controller = if self.content.stones.owns(&request.target)
+                || self
+                    .content
+                    .quest_gather_controllers
+                    .contains(&nw_messages::facet_of_raw_id(&request.target))
+            {
+                nw_messages::facet::component::NODULE_GATHERABLE_CONTROLLER
+            } else {
+                nw_messages::facet::component::CHEST_GATHERABLE_CONTROLLER
+            };
+            let interrupted = gather_interrupted(request, controller);
             send_now(
                 &mut self.combat_messages,
                 &player.connection,
@@ -3926,6 +3971,24 @@ pub(crate) mod tests {
             kind: nw_messages::client_input::GATHER_KIND,
             gatherable: Some(lowercase_crc32(gatherable)),
         }
+    }
+
+    #[test]
+    fn a_quest_gather_ends_on_the_objects_own_controller() {
+        let (mut world, entity) = admitted();
+        let mut jewel = request(1, 0, "IO_06A_MSQ_18_siriusJewel");
+        jewel.target[..8].copy_from_slice(&[0xd3, 0x44, 0xab, 0xfb, 0x97, 0x89, 0xc7, 0x73]);
+        let id = nw_messages::facet_of_raw_id(&jewel.target);
+        Arc::make_mut(&mut world.content)
+            .quest_gather_controllers
+            .insert(id);
+        world.tell_interrupted(entity, jewel);
+        let messages = crate::world::tests::messages_to(&world.combat_messages, NUMBER);
+        assert!(messages.iter().any(|msg| matches!(msg,
+            nw_messages::ServerMessage::GatheringInterrupted(stop)
+            if stop.header.entity == id
+                && stop.header.target == id.wrapping_add(nw_messages::facet::component::NODULE_GATHERABLE_CONTROLLER)
+        )));
     }
 
     fn mining(world: &SimWorld, entity: Entity) -> u32 {
@@ -5793,6 +5856,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cyclic_stone_turns_at_its_gather_and_can_be_gathered_again_at_once() {
+        for instanced in [false, true] {
+            turn_stone_twice(instanced);
+        }
+    }
+
+    fn turn_stone_twice(instanced: bool) {
         // Retail `06A_MSQ_18_ReturnSiriusJewel`: stone 1 gathered at 100.788 s and again at
         // 102.591 s, its respawn time 30 to 60 s.
         const STONE: &str = "Cyclic_06A_MSQ_puzzle2_stone1";
@@ -5801,12 +5870,19 @@ pub(crate) mod tests {
         content.gatherables = Gatherables::build([gatherable(STONE, true)]);
         content.cyclic_gatherables =
             CyclicGatherables::build([(STONE.to_owned(), vec![Some(STONE.to_owned()); 4])]);
+        content.instanced_gathers = instanced_objects(instanced);
+        with_resets(&mut content);
         world.content = Arc::new(content);
         place_nodes(&mut world, NUMBER, &[STONE]);
-        world.gather_open_world(entity, NUMBER, request(1, 0x16, STONE), &[], NOW);
+        let turn = |interaction| InteractionRequest {
+            target_entity: TEST_REQUESTS_OBJECT,
+            ..request(interaction, 0x16, STONE)
+        };
+        world.gather_open_world(entity, NUMBER, turn(1), &[], NOW);
         let end_ms = world.open_gathers.first().expect("the first turn").end_ms;
+        assert_eq!(world.open_gathers[0].instanced, instanced);
         world.gathers_due(end_ms);
-        world.gather_open_world(entity, NUMBER, request(2, 0x16, STONE), &[], end_ms + 1);
+        world.gather_open_world(entity, NUMBER, turn(2), &[], end_ms + 1);
         assert_eq!(
             world.open_gathers.len(),
             1,

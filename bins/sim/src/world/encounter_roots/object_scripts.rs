@@ -1,6 +1,5 @@
-//! The start objects that play a script of their own from their card on: retail sends their
-//! timelines and delayed events at fixed times after the card, with no player or stage action
-//! between. The object then goes after its last change, or stays until its stage ends it.
+//! Start objects that play timelines and delayed events from their card or a gather.
+//! The object then goes after its last change, or stays until its stage ends it.
 //!
 //! Observed (own capture of the Windsward Demon Storm quests, 2026-11-30, the storm priest
 //! `Damned_Cultist_Named_03`): each of his swarmer portals is the part
@@ -125,6 +124,49 @@ const KEG_VFX_MS: u64 = KEG_EXPLODES_MS + 1_000;
 /// When it goes, ms after its card.
 pub(super) const KEG_GOES_MS: u64 = KEG_EXPLODES_MS + 5_000;
 
+/// The cave-in wall of Scratchrock Mine (build 25810808, `InteractObject_CaveIn`). Its script
+/// starts at the end of a gather, not at its card. As read in its slice (PR 24): the move to
+/// gatherable state 8 triggers `Visual_Depleted`, whose six delays start together; event 8
+/// triggers `DestroyTimer` (14), event 5 activates `Galleon_Explosion`, which starts its own
+/// delay (13), and event 6 turns off `Visual_Healthy`, which holds the collider. Inferred: the
+/// order of changes due at the same time. No retail capture shows a gather of it.
+pub(super) const CAVE_IN: &str = "slices/interactobjects/interactobject_cavein.dynamicslice";
+/// Its delayed events.
+const CAVE_IN_EXPLOSION_ON: u64 = 5;
+const CAVE_IN_HEALTHY_OFF: u64 = 6;
+/// The second event of 5.1 s; what it triggers is not named here.
+const CAVE_IN_LATE_EVENT: u64 = 7;
+const CAVE_IN_DESTROY_TRIGGER: u64 = 8;
+const CAVE_IN_FUSE_OFF: u64 = 9;
+const CAVE_IN_FUSE_ON: u64 = 10;
+const CAVE_IN_EXPLOSION_DELAY: u64 = 13;
+const CAVE_IN_DESTROY_TIMER: u64 = 14;
+/// Their delays.
+const CAVE_IN_FUSE_S: f32 = 0.1;
+const CAVE_IN_BLAST_S: f32 = 5.0;
+const CAVE_IN_HEALTHY_OFF_S: f32 = 5.1;
+const CAVE_IN_EXPLOSION_DELAY_S: f32 = 0.2;
+const CAVE_IN_DESTROY_S: f32 = 20.0;
+/// When its script starts: at the gather's end.
+const CAVE_IN_GATHERED_MS: u64 = 0;
+/// When they end, ms after the gather.
+const CAVE_IN_FUSE_MS: u64 = 100;
+const CAVE_IN_BLAST_MS: u64 = 5_000;
+/// When its body goes, ms after the gather: [`CAVE_IN_HEALTHY_OFF_S`].
+pub(super) const CAVE_IN_OPENS_MS: u64 = 5_100;
+const CAVE_IN_EXPLOSION_MS: u64 = CAVE_IN_BLAST_MS + 200;
+/// When it goes, ms after the gather.
+pub(super) const CAVE_IN_GOES_MS: u64 = CAVE_IN_FUSE_MS + 20_000;
+
+/// What starts the script of an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScriptStart {
+    /// The object's card goes out.
+    Card,
+    /// A player's gather of the object ends.
+    Gather,
+}
+
 /// One change of a scripted object's state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ScriptChange {
@@ -173,7 +215,7 @@ impl ScriptChange {
     }
 }
 
-/// The changes a scripted object sends `at_ms` after its card.
+/// The changes a scripted object sends `at_ms` after its script starts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ScriptStep {
     at_ms: u64,
@@ -184,6 +226,7 @@ struct ScriptStep {
 #[derive(Debug, PartialEq)]
 pub(super) struct ObjectScript {
     slice: &'static str,
+    starts: ScriptStart,
     /// Whether the object goes in the tick after its last change.
     goes_at_end: bool,
     /// In time order.
@@ -212,9 +255,10 @@ impl ObjectScript {
 }
 
 /// The scripted start objects.
-const OBJECT_SCRIPTS: [ObjectScript; 5] = [
+const OBJECT_SCRIPTS: [ObjectScript; 6] = [
     ObjectScript {
         slice: CHAPLAIN_PORTAL,
+        starts: ScriptStart::Card,
         goes_at_end: true,
         steps: &[
             ScriptStep {
@@ -283,6 +327,7 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     },
     ObjectScript {
         slice: HOLDOUT_DOOR,
+        starts: ScriptStart::Card,
         goes_at_end: false,
         steps: &[
             ScriptStep {
@@ -323,6 +368,7 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     },
     ObjectScript {
         slice: SMALL_CONTAINER,
+        starts: ScriptStart::Card,
         goes_at_end: true,
         steps: &[
             ScriptStep {
@@ -340,6 +386,7 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     },
     ObjectScript {
         slice: LARGE_CONTAINER,
+        starts: ScriptStart::Card,
         goes_at_end: true,
         steps: &[
             ScriptStep {
@@ -357,6 +404,7 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     },
     ObjectScript {
         slice: POWDER_KEG,
+        starts: ScriptStart::Card,
         goes_at_end: true,
         steps: &[
             ScriptStep {
@@ -402,25 +450,117 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
             },
         ],
     },
+    ObjectScript {
+        slice: CAVE_IN,
+        starts: ScriptStart::Gather,
+        goes_at_end: true,
+        steps: &[
+            ScriptStep {
+                at_ms: CAVE_IN_GATHERED_MS,
+                changes: &[
+                    ScriptChange::EventStarts {
+                        component: CAVE_IN_EXPLOSION_ON,
+                        delay_s: CAVE_IN_BLAST_S,
+                    },
+                    ScriptChange::EventStarts {
+                        component: CAVE_IN_HEALTHY_OFF,
+                        delay_s: CAVE_IN_HEALTHY_OFF_S,
+                    },
+                    ScriptChange::EventStarts {
+                        component: CAVE_IN_LATE_EVENT,
+                        delay_s: CAVE_IN_HEALTHY_OFF_S,
+                    },
+                    ScriptChange::EventStarts {
+                        component: CAVE_IN_DESTROY_TRIGGER,
+                        delay_s: CAVE_IN_FUSE_S,
+                    },
+                    ScriptChange::EventStarts {
+                        component: CAVE_IN_FUSE_OFF,
+                        delay_s: CAVE_IN_BLAST_S,
+                    },
+                    ScriptChange::EventStarts {
+                        component: CAVE_IN_FUSE_ON,
+                        delay_s: CAVE_IN_FUSE_S,
+                    },
+                ],
+            },
+            ScriptStep {
+                at_ms: CAVE_IN_FUSE_MS,
+                changes: &[
+                    ScriptChange::EventDone {
+                        component: CAVE_IN_DESTROY_TRIGGER,
+                    },
+                    ScriptChange::EventDone {
+                        component: CAVE_IN_FUSE_ON,
+                    },
+                    ScriptChange::EventStarts {
+                        component: CAVE_IN_DESTROY_TIMER,
+                        delay_s: CAVE_IN_DESTROY_S,
+                    },
+                ],
+            },
+            ScriptStep {
+                at_ms: CAVE_IN_BLAST_MS,
+                changes: &[
+                    ScriptChange::EventDone {
+                        component: CAVE_IN_EXPLOSION_ON,
+                    },
+                    ScriptChange::EventDone {
+                        component: CAVE_IN_FUSE_OFF,
+                    },
+                    ScriptChange::EventStarts {
+                        component: CAVE_IN_EXPLOSION_DELAY,
+                        delay_s: CAVE_IN_EXPLOSION_DELAY_S,
+                    },
+                ],
+            },
+            ScriptStep {
+                at_ms: CAVE_IN_OPENS_MS,
+                changes: &[
+                    ScriptChange::EventDone {
+                        component: CAVE_IN_HEALTHY_OFF,
+                    },
+                    ScriptChange::EventDone {
+                        component: CAVE_IN_LATE_EVENT,
+                    },
+                    ScriptChange::SolidsGo,
+                ],
+            },
+            ScriptStep {
+                at_ms: CAVE_IN_EXPLOSION_MS,
+                changes: &[ScriptChange::EventDone {
+                    component: CAVE_IN_EXPLOSION_DELAY,
+                }],
+            },
+            ScriptStep {
+                at_ms: CAVE_IN_GOES_MS,
+                changes: &[ScriptChange::EventDone {
+                    component: CAVE_IN_DESTROY_TIMER,
+                }],
+            },
+        ],
+    },
 ];
 
-/// The script of the start objects of slice `slice`, when they have one.
-pub(super) fn script_of(slice: &str) -> Option<&'static ObjectScript> {
-    OBJECT_SCRIPTS.iter().find(|script| script.slice == slice)
+/// The script of the start objects of slice `slice` that `starts` starts, when they have one.
+pub(super) fn script_of(slice: &str, starts: ScriptStart) -> Option<&'static ObjectScript> {
+    OBJECT_SCRIPTS
+        .iter()
+        .find(|script| script.slice == slice && script.starts == starts)
 }
 
 /// Where one scripted start object is in its script.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ScriptRun {
     script: &'static ObjectScript,
-    /// When its card went out (sim ms).
+    /// When the script started (sim ms).
     started_ms: u64,
     /// Its next step.
     next: usize,
 }
 
 impl ScriptRun {
-    /// Script `script` of an object whose card goes out at `started_ms`.
+    /// Script `script` of an object, started at `started_ms`.
     pub(super) fn new(script: &'static ObjectScript, started_ms: u64) -> Self {
         Self {
             script,
@@ -443,6 +583,11 @@ impl ScriptRun {
             self.next += 1;
         }
         members
+    }
+
+    /// Whether a gather started it ([`ScriptStart::Gather`]).
+    pub(super) fn started_by_gather(&self) -> bool {
+        self.script.starts == ScriptStart::Gather
     }
 
     /// Every step of its script went out.
@@ -524,7 +669,7 @@ mod tests {
     fn played(slice: &str) -> (Vec<(u64, u64, MemberState)>, Option<u64>) {
         const START_MS: u64 = 1_000_000;
         const STEP_MS: u64 = 10;
-        let script = script_of(slice).expect("the object's script");
+        let script = script_of(slice, ScriptStart::Card).expect("the object's script");
         let mut run = ScriptRun::new(script, START_MS);
         let mut sent = Vec::new();
         let mut solids_went = None;
@@ -634,7 +779,11 @@ mod tests {
     #[test]
     fn a_slice_without_a_script_has_none() {
         assert!(
-            script_of("slices/encounters/msq/damned_cultist_chaplain_glyph.dynamicslice").is_none()
+            script_of(
+                "slices/encounters/msq/damned_cultist_chaplain_glyph.dynamicslice",
+                ScriptStart::Card
+            )
+            .is_none()
         );
     }
 }
