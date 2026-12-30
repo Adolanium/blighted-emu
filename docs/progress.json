@@ -92,8 +92,8 @@
               "proof": "tests"
             },
             {
-              "check": "Settlement wells use the solid of Settlement_Water both before and after collecting water (2026-12-30, tests). The Windsward well used the default chest geometry. The rebuilt open world has one well collider at each of the 14 placements. A live retest of the Prydwen step-up is still open.",
-              "proof": "tests"
+              "check": "A player confirmed settlement well collision in the game after the rebuild (2026-12-30, live). The old Windsward placement used the default chest geometry. Tests of all 14 open world wells now hit the Settlement_Water collider both before and after drawing water.",
+              "proof": "live"
             },
             {
               "check": "Placed card slices stand where the client shows them (2026-12-09, tests): house plots, crafting station buildings, the settlement station tiers and lights had no solid at their card place; the sim now moves and turns each card's slice to it, as for the trading post.",
