@@ -214,6 +214,8 @@ const VARIATION_DATA_TYPE: &str = "VariationData";
 const VARIANT_ID_COLUMN: &str = "VariantID";
 /// Variation actions that change a solid entity (the names the build's slices bind).
 const CHANGE_MESH: &str = "Change Mesh";
+const CHANGE_SPAWN: &str = "Change Prefab Spawner Slice";
+const CHANGE_SPAWN_VARIANT: &str = "Change Prefab Spawner Variant";
 const SET_COLLISION_ASSET: &str = "Set Collision Asset Override";
 const SET_STATIC_COLLISION: &str = "Set Should Have Static Collision";
 /// `Change Transform Scale Multiplier X` and the translation actions, by axis letter.
@@ -603,11 +605,61 @@ enum ShapeSource {
 
 /// One spawner of a slice: where it places the slice, the slice, and whether it spawns when the
 /// level loads (else later: an encounter, an event).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Spawn {
+    entity: Option<u64>,
     place: Affine,
     slice: AssetKey,
+    variant: Option<Arc<str>>,
     on_initialize: bool,
+}
+
+impl SliceSolids {
+    /// Apply the row to the spawner it names before computing the spawned entity's id.
+    /// Observed in 25810808: Master_LootContainer binds both Visual_Chest
+    /// and Visual_Loot to Settlement_Water.dynamicslice for Settlement_Water.
+    /// The two initial placements coincide. Keep one copy of the solid.
+    fn spawns_for(
+        &self,
+        row: Option<&HashMap<String, String>>,
+        slices: &HashMap<String, AssetKey>,
+    ) -> Cow<'_, [Spawn]> {
+        let (Some(variation), Some(row)) = (&self.variation, row) else {
+            return Cow::Borrowed(&self.spawns);
+        };
+        let mut resolved: Vec<Spawn> = Vec::with_capacity(self.spawns.len());
+        for mut spawn in self.spawns.iter().cloned() {
+            for binding in &variation.bindings {
+                if spawn.entity != Some(binding.entity) {
+                    continue;
+                }
+                let Some(value) = row.get(&binding.column).filter(|value| !value.is_empty()) else {
+                    continue;
+                };
+                match binding.action.as_str() {
+                    CHANGE_SPAWN => {
+                        if let Some(slice) = slice_key_of(slices, value) {
+                            spawn.slice = slice;
+                        }
+                    }
+                    CHANGE_SPAWN_VARIANT => spawn.variant = Some(Arc::from(value.as_str())),
+                    _ => {}
+                }
+            }
+            if spawn.on_initialize
+                && resolved.iter().any(|other| {
+                    other.on_initialize
+                        && other.slice == spawn.slice
+                        && other.place == spawn.place
+                        && other.variant == spawn.variant
+                })
+            {
+                continue;
+            }
+            resolved.push(spawn);
+        }
+        Cow::Owned(resolved)
+    }
 }
 
 /// One solid entity of a slice.
@@ -748,6 +800,7 @@ struct SliceEntity {
     /// Its mesh waits for a script: `Load Mesh On Activate` is off.
     mesh_waits: bool,
     spawn: Option<(AssetKey, bool)>,
+    spawn_variant: Option<Arc<str>>,
     variation: Option<Variation>,
     /// Its `ObjectiveDetectionVolumeComponent`'s `m_targetTag`.
     volume_tag: Option<String>,
@@ -850,6 +903,7 @@ struct Names {
     static_mesh: u32,
     load_mesh: u32,
     slice_asset: u32,
+    slice_variant: u32,
     spawn_on_initialize: u32,
     is_runtime_active: u32,
     id: u32,
@@ -890,6 +944,7 @@ impl Names {
             static_mesh: lowercase_crc32("Static Mesh"),
             load_mesh: lowercase_crc32("Load Mesh On Activate"),
             slice_asset: lowercase_crc32("m_sliceAsset"),
+            slice_variant: lowercase_crc32("m_sliceVariant"),
             spawn_on_initialize: lowercase_crc32("m_spawnOnInitialize"),
             is_runtime_active: lowercase_crc32("IsRuntimeActive"),
             id: lowercase_crc32("Id"),
@@ -1163,6 +1218,10 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .child(names.slice_asset)
                 .and_then(asset_key)
                 .map(|slice| (slice, on_initialize));
+            entity.spawn_variant = descendant(component, names.slice_variant)
+                .and_then(|variant| variant.as_string().ok())
+                .filter(|variant| !variant.is_empty())
+                .map(Arc::from);
         }
         types::STATIC_PHYSICS => {
             let enabled = descendant(component, names.enabled_initially)
@@ -1358,8 +1417,10 @@ impl SolidFilters {
 /// entity is active then.
 fn spawn_of(entity: &SliceEntity, place: Affine) -> Option<Spawn> {
     entity.spawn.map(|(slice, on_initialize)| Spawn {
+        entity: entity.id,
         place,
         slice,
+        variant: entity.spawn_variant.clone(),
         on_initialize: on_initialize && !entity.inactive,
     })
 }
@@ -2902,6 +2963,7 @@ fn collide(
         ai: collision_filters.blocking(AI_FILTER)?,
     };
     let variation_tables = variation_tables(index)?;
+    let slice_assets = slice_assets_in(catalog, SLICES_FOLDER)?;
     let mut solids_by_slice: HashMap<AssetKey, SliceSolids> = HashMap::new();
     let mut layers_by_timeline: HashMap<Arc<str>, Vec<TimelineLayer>> = HashMap::new();
     let mut teleports_by_slice: HashMap<AssetKey, Vec<(TeleportRead, [f32; 2])>> = HashMap::new();
@@ -3060,26 +3122,22 @@ fn collide(
             if pending.depth >= MAX_SPAWN_DEPTH {
                 continue;
             }
-            for spawn in &solids.spawns {
+            for spawn in solids.spawns_for(row.flatten(), &slice_assets).iter() {
                 let place = compose(&pending.place, &spawn.place);
+                let slice = spawn.slice;
                 let deferred = if spawn.on_initialize {
                     pending.deferred
                 } else {
-                    deferred_slices.push((
-                        spawn.slice,
-                        [place[0][AXES], place[1][AXES], place[2][AXES]],
-                    ));
+                    deferred_slices.push((slice, [place[0][AXES], place[1][AXES], place[2][AXES]]));
                     Some(deferred_slices.len() - 1)
                 };
-                let entity = deferred
-                    .is_none()
-                    .then(|| spawned_entity(&place, &spawn.slice));
+                let entity = deferred.is_none().then(|| spawned_entity(&place, &slice));
                 to_read.push(Pending {
-                    slice: spawn.slice,
+                    slice,
                     place,
                     depth: pending.depth + 1,
                     deferred,
-                    variant: None,
+                    variant: spawn.variant.clone(),
                     meta: None,
                     entity,
                     kind: PlacementKind::Spawned { by: placement },
@@ -4110,6 +4168,7 @@ mod tests {
             Vec::new(),
             vec![
                 asset("m_sliceAsset", 9, 2),
+                string("m_sliceVariant", "Settlement_Water"),
                 element("m_spawnOnInitialize", [0; 16], vec![1], Vec::new()),
             ],
         );
@@ -4603,10 +4662,69 @@ mod tests {
         assert_eq!([place[0][3], place[1][3], place[2][3]], [0.0, 0.0, 1.0]);
         assert_eq!(solids.spawns.len(), 1);
         assert_eq!(solids.spawns[0].slice, ([9; GUID_LEN], 2));
+        assert_eq!(
+            solids.spawns[0].variant.as_deref(),
+            Some("Settlement_Water")
+        );
         assert_eq!(solids.spawns[0].place[1][3], 5.0);
         assert!(solids.spawns[0].on_initialize);
         let none = slice_solids(&slice("Empty"), &names, &filters);
         assert!(none.bodies.is_empty(), "a filter that does not block");
+    }
+
+    #[test]
+    fn a_loot_container_spawns_its_variant_prefab_only_at_the_bound_spawner() {
+        let mut solids = slice_solids(
+            &slice("Structure"),
+            &Names::new(),
+            &player_filters("Structure"),
+        );
+        solids.spawns[0].entity = Some(11);
+        let mut other = solids.spawns[0].clone();
+        other.entity = Some(12);
+        solids.spawns.push(other);
+        solids.variation = Some(Variation {
+            table: "Gatherable_LootContainers".into(),
+            bindings: vec![VariationBinding {
+                entity: 11,
+                action: CHANGE_SPAWN.into(),
+                column: "Visual_Chest".into(),
+            }],
+        });
+        let well = ([3; GUID_LEN], 2);
+        let slices = HashMap::from([("slices/pois/settlement_water.dynamicslice".into(), well)]);
+        let row = HashMap::from([(
+            "Visual_Chest".into(),
+            r"slices\POIs\Settlement_Water.dynamicslice".into(),
+        )]);
+        let shown = solids.spawns_for(Some(&row), &slices);
+        assert_eq!(shown[0].slice, well);
+        assert_eq!(shown[1], solids.spawns[1]);
+        assert_eq!(solids.spawns_for(None, &slices).len(), 2);
+        assert_eq!(
+            solids.spawns_for(Some(&row), &HashMap::new())[0].slice,
+            solids.spawns[0].slice
+        );
+        solids.spawns[1].slice = well;
+        assert_eq!(solids.spawns_for(Some(&row), &slices).len(), 1);
+        solids.spawns[1].on_initialize = false;
+        assert_eq!(solids.spawns_for(Some(&row), &slices).len(), 2);
+
+        // Distinct variants of the same slice may have different collision.
+        solids.spawns[1].on_initialize = true;
+        solids.spawns[1].variant = Some(Arc::from("default"));
+        let variation = solids.variation.as_mut().expect("variation");
+        variation.bindings.push(VariationBinding {
+            entity: 11,
+            action: CHANGE_SPAWN_VARIANT.into(),
+            column: "ChildVariant".into(),
+        });
+        let mut row = row;
+        row.insert("ChildVariant".into(), "well".into());
+        let shown = solids.spawns_for(Some(&row), &slices);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].variant.as_deref(), Some("well"));
+        assert_eq!(shown[1].variant.as_deref(), Some("default"));
     }
 
     #[test]

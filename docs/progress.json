@@ -92,8 +92,8 @@
               "proof": "tests"
             },
             {
-              "check": "A settlement well has no solid in the open world collision: not done. At the Prydwen well the server found a step-up onto a small box beside it and played the step-up over and over, so the client's well pull stopped (live 2026-12-08). Why the well's own slice brings no solid: Unknown.",
-              "proof": "none"
+              "check": "A player confirmed settlement well collision in the game after the rebuild (2026-12-30, live). The old Windsward placement used the default chest geometry. Tests of all 14 open world wells now hit the Settlement_Water collider both before and after drawing water.",
+              "proof": "live"
             },
             {
               "check": "Placed card slices stand where the client shows them (2026-12-09, tests): house plots, crafting station buildings, the settlement station tiers and lights had no solid at their card place; the sim now moves and turns each card's slice to it, as for the trading post.",
