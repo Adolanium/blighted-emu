@@ -1672,18 +1672,26 @@ impl SimWorld {
         self.send_loot_limits(killer, LimitsSent::Changed);
     }
 
-    /// The client of player `entity` asks for the items of storage `storage` (387): a bag of
-    /// its loot tracker gets its items into the player's global storage. Another storage is not
-    /// known here.
+    /// The client of player `entity` asks for the items of storage `storage` (387) that is not
+    /// one of its own storages with items: a bag of its loot tracker gets its items into the
+    /// player's global storage. A storage that is no bag gets the item map whole and empty
+    /// (Observed: retail `Playthrough_Part_12` answered each of its 12 asks for 8-byte storage
+    /// ids, 546.364 s to 1907.615 s, with `storages` whole at a new version and no element). The
+    /// bag of another player is not answered (retail Unknown).
     pub(super) fn show_bag_items(&mut self, entity: Entity, storage: &[u8; RAW_ID_LEN]) {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
         };
         let Some(bag) = self.bags.takeable(storage, number) else {
-            tracing::debug!(
-                player = number,
-                "items of a storage that is not a bag of its own"
-            );
+            if self.bags.holds_bag(storage) {
+                tracing::debug!(player = number, "items of the bag of another player");
+            } else if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                player.list_version += 1;
+                let version = player.list_version;
+                player
+                    .extra_members
+                    .push(storage_member(Vec::new(), version));
+            }
             return;
         };
         let content = Arc::clone(&self.content);
@@ -1931,6 +1939,55 @@ mod tests {
             world.territory_loot_tags(PLAYER),
             ["Monarchs"],
             "the zone named last"
+        );
+    }
+
+    /// Retail `Playthrough_Part_12` 546.364 s: a 387 for a storage with no items is answered
+    /// with the item map whole and empty, at a new version.
+    #[test]
+    fn an_ask_for_a_storage_with_no_items_gets_the_empty_item_map() {
+        use crate::world::tests::{NOW as WORLD_NOW, SERVER_TIME, admit_at, world_with_spawns};
+        const PLAYER: u64 = 1;
+        /// A town storage id of 8 bytes (retail form), zero padded.
+        const EMPTY_STORAGE: [u8; RAW_ID_LEN] = [
+            0x93, 0x31, 0xab, 0xf7, 0xda, 0xe5, 0x4c, 0x77, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 100.0, true), WORLD_NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        assert!(!world.show_stored_items(entity, &EMPTY_STORAGE), "not held");
+        let before = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .list_version;
+        world.show_bag_items(entity, &EMPTY_STORAGE);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.list_version, before + 1);
+        assert_eq!(
+            player.extra_members.last(),
+            Some(&storage_member(Vec::new(), before + 1))
+        );
+        let (bags, bag) = bags_with(pork());
+        world.bags = bags;
+        let sent = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .extra_members
+            .len();
+        world.show_bag_items(entity, &bag);
+        assert_eq!(
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .extra_members
+                .len(),
+            sent,
+            "the bag of another player gets no answer"
         );
     }
 
