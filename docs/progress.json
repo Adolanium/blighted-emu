@@ -892,6 +892,26 @@
             {
               "check": "The item list shows the items with a name in the game first, and an icon path with a space before `.png` finds its icon (2026-12-28, tests).",
               "proof": "tests"
+            },
+            {
+              "check": "Time of day from the admin site (2026-12-29, tests only): a \"Time of day\" section on the GM page sets the hour and minute, or day or night, at a sim, as `!time` does, and reads it back after the world database stored it.",
+              "proof": "tests"
+            },
+            {
+              "check": "`!unlock <quest id|achievement id> [player]` and its admin twin (2026-12-29, tests only): a quest id gives the achievements its requirement needs; an achievement id ends the quests before it in order with their rewards, so the Azoth staff quests also give the staff levels.",
+              "proof": "tests"
+            },
+            {
+              "check": "`!mastery` counts a weapon rank from 1, as the client shows it, and every other progression from 0, as the data counts it (2026-12-29, tests only). Bug: `!mastery AzothStaff 5` set staff level 4.",
+              "proof": "tests"
+            },
+            {
+              "check": "A wrong quest or achievement id names up to 5 close ids (2026-12-29, tests only). Before, the answer was only \"no such quest\".",
+              "proof": "tests"
+            },
+            {
+              "check": "The client's GM permissions call (1623) at login is read and checked against the GM rank, with a log line and an audit row (2026-12-29, tests only). Before, it was ignored. What retail does with it is unknown: no retail capture has a GM client.",
+              "proof": "tests"
             }
           ]
         },
@@ -3604,6 +3624,10 @@
             {
               "check": "A revive answer names no object (2026-12-20, tests only; retail 134 of 134 empty), and every arena player, the dead one too, gets the death recap (4977).",
               "proof": "tests"
+            },
+            {
+              "check": "A respawn after a death sets the respawn cooldown back to -1, as retail does at each respawn of two give ups in one session (2026-12-29, tests only). Bug: after a second death the client opened no respawn screen and the player stayed dead. A revive at death's door sends no such change, as on retail.",
+              "proof": "tests"
             }
           ]
         },
@@ -5560,6 +5584,10 @@
             {
               "check": "A perk swap looks up its old perk in an index built once with the table; every real item gets the same perks as a full walk.",
               "proof": "tests"
+            },
+            {
+              "check": "A dropped item rolls each perk slot on its own chance, up to the most perks its gear score allows (2026-12-29, tests only; 162 retail drops, tier 5 drops at gear score 600 to 625 had 2 to 5 perks). Bug: every tier 5 drop at that gear score was legendary. Crafted items roll as before.",
+              "proof": "tests"
             }
           ]
         },
@@ -5737,6 +5765,22 @@
             },
             {
               "check": "A used beast glyph lock turns off and its lore page appears beside it until the lock grows back (2026-12-27, tests, not played).",
+              "proof": "tests"
+            },
+            {
+              "check": "An Azoth staff gather (glyph locks, glyph chests, portals, seals; 264 data rows checked) needs the staff worn in its slot and the staff level the data asks (2026-12-29, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "A glyph lock whose level object has no variant gets no tags of the other glyph variants, and its unseal brings its lore page, which goes after 10 s as on retail (2026-12-29, tests only; retail glyph recordings). Bug: a Brimstone glyph's unseal ran but gave no page and opened no chest lid.",
+              "proof": "tests"
+            },
+            {
+              "check": "A glyph lock that needs a tool is not a target for weapon hits (2026-12-29, tests only). Bug: a fire staff hit counted as the glyph use.",
+              "proof": "tests"
+            },
+            {
+              "check": "A refused gather plays the gather move that the client picked, so the client keeps its own (2026-12-29, tests only; patched client trace). Before, a locked chest made the server play its plain crouch gather and the client was corrected.",
               "proof": "tests"
             }
           ]
@@ -6169,6 +6213,10 @@
             {
               "check": "After a fast travel channel the server sends the stand-up of the travel animation with the move itself, as the retail recording `unstuck-0fc7d2f4f5c14d81` does (2026-12-28, tests). Before, the client kept the kneel for about 5 s after the arrival and was taken over again and again.",
               "proof": "tests"
+            },
+            {
+              "check": "A tunnel teleporter channel plays no unstuck kneel (2026-12-29, tests only; patched client trace). Before, the server played the kneel and the client was corrected.",
+              "proof": "tests"
             }
           ]
         },
@@ -6324,6 +6372,10 @@
             },
             {
               "check": "A horse jumps, dashes and goes over low fences, curbs, crates and rocks as the client's own horse does (2026-12-23, tests against the client's records). Before, the server's horse jumped 1.0 m high in place of 1.8 m, stood before a low solid that the client went over (up to 1.1 m apart), and began and ended its dash a record early (0.11 m apart). Not done: at an edge under 0.4 m the client's horse loses a part of its speed for a moment, the server's does not.",
+              "proof": "tests"
+            },
+            {
+              "check": "A horse rides up a stair ramp as the client's own horse (2026-12-29, tests against the client's records). Bug: at the top of town stairs the horse stopped three times and pulled the rider back.",
               "proof": "tests"
             }
           ]
@@ -6506,6 +6558,10 @@
             },
             {
               "check": "The voice room list holds about 3 rooms, as on retail (2026-12-27, tests, not played); before, it held 4.",
+              "proof": "tests"
+            },
+            {
+              "check": "A voice channel the client was given stays joinable for one token lifetime after a teleport, and a refused voice join writes a log line (2026-12-29, tests only). Bug: \"VoIP failed to join\" every minute after a teleport.",
               "proof": "tests"
             }
           ]
@@ -8071,6 +8127,8 @@
     }
   ],
   "nextSteps": [
+    "**Play run fixes (2026-12-29):** a live check: unseal a Brimstone glyph with the Azoth staff and read its page, then open its Elite chest; die, give up twice and respawn each time; ride a horse up the town stairs; teleport and join voice; set day and night from the admin site; kill a tier 5 elite a few times and see the perk counts change.",
+    "**Capture list from the play of 2026-12-29 (no proof yet, no change made):** the skill bar shows no cooldown timer (a client trace of the cooldown total and the trigger is ready); the horse falls off stair sides later than the client's; the flail Blast moves the server body while the client stands; a fast travel channel starts two records apart; a mob hits through a catacomb wall (mob line of sight is not checked).",
     "**Titles, rewards and fishing (2026-12-28):** a live check: earn a title in play and see its unlock note, claim a reward and open the achievements window again, finish the fishing quest steps and read the journal counts, choose a bait and see the window stay closed.",
     "**Start beach pick (2026-12-28):** a live check with two players: a new character must land on the beach of its friend, and the Windsward beach must have no \"You cannot access this area\" message. The Steam part needs a Steam web key for the social service. A capture of the client message that sends its Steam friends (6657, never recorded) would show whether retail gets the list from the client.",
     "**Capture list from the play of 2026-12-28 (no proof yet, no change made):** the client leaves the ice gauntlet Ice Storm aim, a sprint start with the ice gauntlet and a longsword attack end one or more records before the server; the client does not move itself in a flail Blast right after Defensive Strike or in the sword leap near a mob. A client trace that writes the values the script reads for each record is needed. The upper body flinch take-overs after mob hits are the client's own (`FUN_14486c3b0`).",
@@ -8113,6 +8171,7 @@
     "**Target lock pick on retail:** our first lock takes the nearest mob inside a small circle around the crosshair, as the client code does (`FUN_142c8b350`). Check it on retail: stand near 2 mobs close together, aim at the farther one, lock."
   ],
   "done": [
+    "**Play run fixes (2026-12-29):** Brimstone glyphs with the Azoth staff, the respawn screen after a second death, legendary drops, the horse on stair ramps, voice after a teleport, refused gathers and tunnel teleports without corrections, and new admin tools (time of day, unlock, close ids). Tests only.",
     "**Titles, rewards and fishing (2026-12-28):** a title earned in play now goes to the right player, a reward clear gets an empty reward list back as on retail, a done fishing step keeps its full count in the journal, and choosing a bait no longer opens the bait window again. Tests only.",
     "**Start beach pick (2026-12-28):** a new character now leaves the tutorial onto the beach with the most of its friends (Steam and in-game), else the one with fewer players, as the retail client code does; the level change names the Windsward area at Windsward. Tests only.",
     "**Fix batch and input time (2026-12-27):** fixes for damage of mobs at high level, lions and gorillas, hammer damage numbers, cooldown timers, the splitting grenade, the mount quest, the hunt reward, a glyph page and rollbacks; a player state now takes the time at which the input arrived. Tests only; not played live yet.",
@@ -8524,5 +8583,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-29",
-  "lastCommit": "eeb5ac8c"
+  "lastCommit": "085f70d3"
 }
