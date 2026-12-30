@@ -583,23 +583,37 @@ pub(super) fn script_gather(
         .iter()
         .filter(|other| other.group && other.request.target == gather.request.target)
         .count();
-    Some(ScriptGather {
-        tool_slot: tool_slot(&gather.gatherable),
-        work: GatheringWork {
-            action_tag: gather.gatherable.action_tag(),
-            kind: gather
-                .gatherable
-                .gathering_type
-                .as_deref()
-                .map_or(0, lowercase_crc32),
-            restriction: gatherables.restriction(&gather.gatherable),
-        },
-        tag: gatherables.gathering_tag(
-            lowercase_crc32(&gather.gatherable.id),
-            u32::try_from(together).unwrap_or(u32::MAX),
-        ),
-        place: gather.place,
-    })
+    Some(ScriptGather::of(
+        &gather.gatherable,
+        gatherables,
+        u32::try_from(together).unwrap_or(u32::MAX),
+        gather.place,
+    ))
+}
+
+impl ScriptGather {
+    /// What the script reads of a gather of `gatherable` (a row of `gatherables`) by
+    /// `together` gatherers, its gatherer going to `place`.
+    fn of(
+        gatherable: &Gatherable,
+        gatherables: &nw_content::gathering::Gatherables,
+        together: u32,
+        place: Option<InteractionPlace>,
+    ) -> Self {
+        Self {
+            tool_slot: tool_slot(gatherable),
+            work: GatheringWork {
+                action_tag: gatherable.action_tag(),
+                kind: gatherable
+                    .gathering_type
+                    .as_deref()
+                    .map_or(0, lowercase_crc32),
+                restriction: gatherables.restriction(gatherable),
+            },
+            tag: gatherables.gathering_tag(lowercase_crc32(&gatherable.id), together),
+            place,
+        }
+    }
 }
 
 /// The lock an instanced object's gather leaves for its gatherer ([`SimWorld::lock_of`],
@@ -748,6 +762,29 @@ impl SimWorld {
     /// else gathers is accepted (3743, the running gather in the own states) and ends after its
     /// gather time ([`SimWorld::gathers_due`]); a busy one is refused (3743 status 2).
     /// [`SimWorld::interact`] passes each interaction once.
+    /// Refuses the gather `request` of `gatherable` that player `entity` asked for in its input
+    /// now. Its client plays the gather's entry of the gatherable's tag from the record that asks
+    /// until the refusal comes, as for a gather that starts, so the script reads that gather for
+    /// the records of this input ([`super::script_step::PlayerScript::asked_gather`]). Observed
+    /// (patched client trace 2026-12-29 01:15:16, a locked elite chest): the client started its
+    /// `Handcrafting` entry in the record that asked (18558) and its plain idle in the record that
+    /// got the refusal (18559); ours played the crouching default `Gather` entry and then the
+    /// stand-up from the crouch, and the client took both over (83 take-overs at the chest and
+    /// at a glyph lock).
+    fn refuse_gather(
+        &mut self,
+        entity: Entity,
+        request: InteractionRequest,
+        gatherable: &Gatherable,
+    ) {
+        let asked = ScriptGather::of(gatherable, &self.content.gatherables, ONE_GATHERER, None);
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.script.asked_gather = Some(asked);
+            let refusal = gather_answer(player.number, request, GATHER_BUSY, NO_NAME);
+            send_now(&mut self.combat_messages, &player.connection, &[refusal]);
+        }
+    }
+
     pub(super) fn gather_open_world(
         &mut self,
         entity: Entity,
@@ -816,10 +853,7 @@ impl SimWorld {
         };
         let Some(point) = point else {
             tracing::debug!(player = number, gatherable = %gatherable.id, "gather out of reach of any such node");
-            if let Some(player) = self.world.get::<Player>(entity) {
-                let refusal = gather_answer(number, request, GATHER_BUSY, NO_NAME);
-                send_now(&mut self.combat_messages, &player.connection, &[refusal]);
-            }
+            self.refuse_gather(entity, request, &gatherable);
             return;
         };
         let table = self.gather_table(&gatherable, request, name);
@@ -851,10 +885,7 @@ impl SimWorld {
         };
         if let Err(refusal) = allowed {
             tracing::debug!(player = number, gatherable = %gatherable.id, ?refusal, "gather refused");
-            if let Some(player) = self.world.get::<Player>(entity) {
-                let refusal = gather_answer(number, request, GATHER_BUSY, NO_NAME);
-                send_now(&mut self.combat_messages, &player.connection, &[refusal]);
-            }
+            self.refuse_gather(entity, request, &gatherable);
             return;
         }
         let tool_efficiency =
@@ -907,12 +938,11 @@ impl SimWorld {
                 .map_err(|busy| tracing::debug!(player = number, ?busy, "gather refused")),
             (None, None) => Err(()),
         };
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+        let Ok(gatherers) = started else {
+            self.refuse_gather(entity, request, &gatherable);
             return;
         };
-        let Ok(gatherers) = started else {
-            let refusal = gather_answer(number, request, GATHER_BUSY, NO_NAME);
-            send_now(&mut self.combat_messages, &player.connection, &[refusal]);
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
         let gatherers = if instanced { NO_GATHERERS } else { gatherers };
@@ -4155,6 +4185,46 @@ pub(crate) mod tests {
         world.gathers_due(end_ms);
         world.gather_open_world(entity, NUMBER, chest, &[], end_ms);
         assert_eq!(world.open_gathers.len(), 1, "the chest is free");
+    }
+
+    /// A refused gather still plays its gatherable's entry for the records of the input that asked,
+    /// as the client's does until the refusal comes (patched client trace 2026-12-29 01:15:16, a
+    /// locked elite chest: `Handcrafting` in record 18558, the idle in 18559); the input's end
+    /// drops it.
+    #[test]
+    fn a_refused_gather_plays_its_entry_in_the_records_that_asked() {
+        const CHEST: &str = "LootLargeT3ElitePOI";
+        const HANDCRAFTING: &str = "Handcrafting";
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            loot_container: true,
+            action: Some(HANDCRAFTING.to_owned()),
+            ..gatherable(CHEST, true)
+        }]);
+        world.content = Arc::new(content);
+        // no node of the chest is near: the gather is refused
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, CHEST), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "refused");
+        let facts = world.script_world(entity).expect("the player");
+        assert_eq!(
+            facts.interaction,
+            nw_sim_core::slayer_script::buses::Interaction::Entity,
+            "it waits for the answer"
+        );
+        assert_eq!(facts.gathering.action_tag, HANDCRAFTING);
+        let _ = world.client_input(
+            &connection(NUMBER),
+            &nw_messages::ClientInputMsg::default(),
+            NOW,
+        );
+        let facts = world.script_world(entity).expect("the player");
+        assert_eq!(
+            facts.interaction,
+            nw_sim_core::slayer_script::buses::Interaction::None,
+            "the input ended"
+        );
+        assert_eq!(facts.gathering, GatheringWork::default());
     }
 
     /// `javelindata_questgatherables` `16BS_AncientGlyph_Backup`: `GatheringType` AzothStaff,

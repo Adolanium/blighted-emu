@@ -311,6 +311,11 @@ impl SimWorld {
         now_ms: u64,
         parts: &mut PartClock,
     ) {
+        if let Some(entity) = self.by_connection.get(connection)
+            && let Some(mut player) = self.world.get_mut::<Player>(*entity)
+        {
+            player.script.asked_gather = None;
+        }
         match opened.request {
             Some(request) => self.interact_from_input(connection, request, input, now_ms),
             None if opened.ended => self.interaction_over(connection, now_ms),
