@@ -182,6 +182,32 @@ export function questRequest(entity, objectiveText) {
   return objective === '' ? { error: 'Name an objective id.' } : { request: { entity, objective } };
 }
 
+/** The unlock request for a player and a quest or achievement id text, or an error text. */
+export function unlockRequest(entity, idText) {
+  const id = String(idText).trim();
+  return id === '' ? { error: 'Name a quest id or an achievement id.' } : { request: { entity, id } };
+}
+
+/** Hours of a day and minutes of an hour, as `!time` takes them. */
+const HOURS_PER_DAY = 24;
+const MINUTES_PER_HOUR = 60;
+/** The time-of-day read request: no time to set. */
+export const TIME_OF_DAY_READ = Object.freeze({ set: null });
+/** The time of day the Day and Night buttons set: noon and midnight. */
+export const DAY_TIME = '12:00';
+export const NIGHT_TIME = '0:00';
+
+/** The time-of-day set request for an `hh:mm` text (0:00 to 23:59), or an error text. */
+export function timeOfDayRequest(timeText) {
+  const parts = String(timeText).trim().split(':');
+  const [hour, minute] = parts.length === 2
+    ? [wholeNumber(parts[0], 0, HOURS_PER_DAY - 1), wholeNumber(parts[1], 0, MINUTES_PER_HOUR - 1)]
+    : [null, null];
+  return hour === null || minute === null
+    ? { error: 'The time is hh:mm, from 0:00 to 23:59.' }
+    : { request: { set: { hour, minute } } };
+}
+
 /** The event start request for an event id, the point field texts and a layer, or an error text. */
 export function eventStartRequest(eventText, xText, yText, zText, layer) {
   const event = String(eventText).trim();

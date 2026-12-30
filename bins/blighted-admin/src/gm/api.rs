@@ -14,8 +14,8 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use nw_bus::{
-    AdminAction, AdminCommand, AdminReply, BusId, LayerId, Point, RunningEvent, STACK_CHANGED,
-    StackTake,
+    AdminAction, AdminCommand, AdminReply, BusId, ClockTime, LayerId, Point, RunningEvent,
+    STACK_CHANGED, StackTake,
 };
 use nw_db::AdminRank;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,11 @@ pub const STOP_EVENT_ROUTE: &str = "/api/gm/stop-event";
 pub const EVENTS_ROUTE: &str = "/api/gm/events";
 /// `POST`: starts a quest for a player.
 pub const START_QUEST_ROUTE: &str = "/api/gm/start-quest";
+/// `POST`: gives a player the unlocks of a quest or an achievement ([`UnlockRequest`], the
+/// twin of `!unlock`).
+pub const UNLOCK_ROUTE: &str = "/api/gm/unlock";
+/// `POST`: reads the world's time of day, or sets it ([`TimeOfDayRequest`], the twin of `!time`).
+pub const TIME_OF_DAY_ROUTE: &str = "/api/gm/time-of-day";
 /// `POST`: takes an item from a player ([`TakeRequest`]).
 pub const TAKE_ITEM_ROUTE: &str = "/api/gm/take-item";
 /// `POST`: spawns GM mobs at a point.
@@ -109,6 +114,8 @@ pub fn gm_routes() -> Router<AppState> {
         .route(GOD_ROUTE, post(god))
         .route(GIVE_ITEM_ROUTE, post(give_item))
         .route(START_QUEST_ROUTE, post(start_quest))
+        .route(UNLOCK_ROUTE, post(unlock))
+        .route(TIME_OF_DAY_ROUTE, post(time_of_day))
         .route(START_EVENT_ROUTE, post(start_event))
         .route(STOP_EVENT_ROUTE, post(stop_event))
         .route(EVENTS_ROUTE, get(events))
@@ -230,6 +237,23 @@ pub struct QuestRequest {
     pub entity: u64,
     /// The objective id.
     pub objective: String,
+}
+
+/// The unlocks of a quest or an achievement for a player.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnlockRequest {
+    /// The player.
+    pub entity: u64,
+    /// A quest id or an achievement id.
+    pub id: String,
+}
+
+/// The world's time of day: `None` reads it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TimeOfDayRequest {
+    /// The new time of day.
+    #[serde(default)]
+    pub set: Option<ClockTime>,
 }
 
 /// Items for a player.
@@ -839,6 +863,55 @@ async fn start_quest(
         },
     )
     .await
+}
+
+async fn unlock(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<UnlockRequest>,
+) -> Response {
+    let gm = gm(&state, &actor, "unlock", player(request.entity), &request);
+    if let Some(refused) = gm.refused(GM_RANK).await {
+        return refused;
+    }
+    gm.send(
+        Owner::Player(request.entity),
+        AdminAction::Unlock {
+            entity: request.entity,
+            id: request.id.clone(),
+        },
+    )
+    .await
+}
+
+/// Reads or sets the time of day at one sim: the world clock is one for the world (the world
+/// database keeps its anchor), and every other sim reads the new anchor at its next read.
+async fn time_of_day(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<TimeOfDayRequest>,
+) -> Response {
+    let gm = gm(
+        &state,
+        &actor,
+        "time_of_day",
+        "the world".to_owned(),
+        request,
+    );
+    if let Some(refused) = gm.refused(GM_RANK).await {
+        return refused;
+    }
+    let Some(commands) = &state.commands else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(sim) = all_sims(&state).into_iter().next() else {
+        gm.audit("not_found").await;
+        return (StatusCode::NOT_FOUND, "no sim runs").into_response();
+    };
+    let action = AdminAction::TimeOfDay { set: request.set };
+    let (status, result) = answer(gm.send_to(commands, &sim, action).await);
+    gm.audit(&result).await;
+    (status, result).into_response()
 }
 
 async fn start_event(
@@ -1593,6 +1666,63 @@ pub(crate) mod tests {
             &sent(&fixture)[..],
             [AdminAction::StartQuest { entity: PLAYER, objective }] if objective == "12_GetOffBeach"
         ));
+    }
+
+    #[tokio::test]
+    async fn an_unlock_goes_to_the_players_sim_and_gives_its_lines() {
+        const QUEST: &str = "16_Side_01_Glyphs";
+        let fixture = fixture();
+        let lines = vec!["unlock 16_Side_01_Glyphs: 6 quests ended, 6 achievements set".to_owned()];
+        answer_next(
+            &fixture,
+            Some(AdminReply::Lines {
+                lines: lines.clone(),
+            }),
+        );
+        let body = serde_json::json!({ "entity": PLAYER, "id": QUEST });
+        let request = post(UNLOCK_ROUTE, &body);
+        assert_eq!(status(&fixture, request).await, StatusCode::OK);
+        assert!(matches!(
+            &sent(&fixture)[..],
+            [AdminAction::Unlock { entity: PLAYER, id }] if id == QUEST
+        ));
+        assert_eq!(results(&fixture), lines);
+    }
+
+    #[tokio::test]
+    async fn the_time_of_day_is_read_and_set_at_a_sim() {
+        const NIGHT: u8 = 0;
+        let fixture = fixture();
+        let line = "game time 12:00 (day)".to_owned();
+        answer_next(
+            &fixture,
+            Some(AdminReply::Lines {
+                lines: vec![line.clone()],
+            }),
+        );
+        answer_next(
+            &fixture,
+            Some(AdminReply::Lines {
+                lines: vec![line.clone()],
+            }),
+        );
+        let read = post(TIME_OF_DAY_ROUTE, &serde_json::json!({}));
+        assert_eq!(status(&fixture, read).await, StatusCode::OK);
+        let night = serde_json::json!({ "set": { "hour": NIGHT, "minute": 0 } });
+        assert_eq!(
+            status(&fixture, post(TIME_OF_DAY_ROUTE, &night)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            sent(&fixture),
+            [
+                AdminAction::TimeOfDay { set: None },
+                AdminAction::TimeOfDay {
+                    set: ClockTime::new(NIGHT, 0)
+                },
+            ]
+        );
+        assert_eq!(results(&fixture), [line.clone(), line]);
     }
 
     #[tokio::test]

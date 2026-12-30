@@ -20,8 +20,8 @@ pub mod subject;
 pub mod test_support;
 
 pub use admin::{
-    AdminAction, AdminCommand, AdminReply, ITEM_INDEX_PREFIX, RunningEvent, STACK_CHANGED,
-    ScriptLog, ScriptLogLine, StackTake,
+    AdminAction, AdminCommand, AdminReply, ClockTime, ITEM_INDEX_PREFIX, RunningEvent,
+    STACK_CHANGED, ScriptLog, ScriptLogLine, StackTake,
 };
 pub use client::{Bus, BusError, Incoming, Subscription};
 pub use ghost_parts::{GhostAssembly, ghost_parts};

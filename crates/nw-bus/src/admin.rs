@@ -12,6 +12,36 @@ use crate::message::{CarriedItem, ItemPlace, Point, StaffHolds};
 /// Before a number in [`AdminAction::WearItem`]'s item: the number is a client item index.
 pub const ITEM_INDEX_PREFIX: char = '#';
 
+/// The hours of a game day ([`ClockTime`]).
+pub const HOURS_PER_DAY: u8 = 24;
+/// The minutes of a game hour ([`ClockTime`]).
+pub const MINUTES_PER_HOUR: u8 = 60;
+
+/// A time of the game day, hour and minute (`!time`, [`AdminAction::TimeOfDay`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockTime {
+    /// The hour, 0 to 23.
+    pub hour: u8,
+    /// The minute, 0 to 59.
+    pub minute: u8,
+}
+
+impl ClockTime {
+    /// The time `hour:minute`; `None` outside the day.
+    #[must_use]
+    pub fn new(hour: u8, minute: u8) -> Option<Self> {
+        Self { hour, minute }
+            .in_day()
+            .then_some(Self { hour, minute })
+    }
+
+    /// Whether the hour and the minute name a time of the day (a deserialized one may not).
+    #[must_use]
+    pub fn in_day(self) -> bool {
+        self.hour < HOURS_PER_DAY && self.minute < MINUTES_PER_HOUR
+    }
+}
+
 /// One GM command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminCommand {
@@ -153,6 +183,23 @@ pub enum AdminAction {
     },
     /// The events running on the sim.
     ListEvents,
+    /// The world's time of day ([`AdminReply::Lines`]: the game time and the phase, as `!time`
+    /// answers); with `set`, first a new time of day: the sim stores it in the world database
+    /// and answers once the database took it, and every sim of the world follows it.
+    TimeOfDay {
+        /// The new time; `None` only reads it.
+        set: Option<ClockTime>,
+    },
+    /// Gives the player progression unlocks as the game data gives them (`!unlock`,
+    /// [`AdminReply::Lines`]: what it gave): for a quest id, every quest and achievement the
+    /// quest's requirement needs; for an achievement id, the achievement with the quests before
+    /// it and the quest whose end sets it.
+    Unlock {
+        /// The player.
+        entity: u64,
+        /// The objective id (`Objectives` `ObjectiveID`) or the achievement id.
+        id: String,
+    },
     /// Adds experience points to the player; its level follows them.
     GiveExperience {
         /// The player.
@@ -375,6 +422,26 @@ mod tests {
     use crate::message::{ItemState, decode, encode};
 
     #[test]
+    fn a_clock_time_is_a_time_of_the_day() {
+        assert_eq!(
+            ClockTime::new(23, 59),
+            Some(ClockTime {
+                hour: 23,
+                minute: 59
+            })
+        );
+        assert_eq!(ClockTime::new(HOURS_PER_DAY, 0), None);
+        assert_eq!(ClockTime::new(0, MINUTES_PER_HOUR), None);
+        assert!(
+            !ClockTime {
+                hour: 25,
+                minute: 0
+            }
+            .in_day()
+        );
+    }
+
+    #[test]
     fn commands_and_replies_round_trip() {
         let command = AdminCommand {
             request: Uuid::from_u128(1),
@@ -441,6 +508,14 @@ mod tests {
                 items: vec![("OreT1".to_owned(), 4)],
             },
             AdminAction::StartMaintenance { countdown_s: 300 },
+            AdminAction::TimeOfDay { set: None },
+            AdminAction::TimeOfDay {
+                set: ClockTime::new(22, 0),
+            },
+            AdminAction::Unlock {
+                entity: 7,
+                id: "16_Side_01_Glyphs".to_owned(),
+            },
             AdminAction::CancelMaintenance,
             AdminAction::ListItems { entity: 7 },
             AdminAction::TakeItem {

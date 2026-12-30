@@ -9,14 +9,17 @@
 //! move to another layer ([`super::layer_switch`]).
 //!
 //! A command acts on its sender, or on the player named by one more word at its end: here, or on
-//! the sim that has it ([`super::gm_elsewhere`]). Levels and ranks are as the client shows them (1 is the first); coins are as the admin
-//! site takes them.
+//! the sim that has it ([`super::gm_elsewhere`]). Levels and weapon mastery ranks are as the
+//! client shows them (1 is the first); the rank of any other categorical progression is its level
+//! as its rank table counts it (0 is the first, [`first_typed_rank`]); coins are as the admin site
+//! takes them.
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{
-    AdminAction, AdminReply, ConnectionRef, LayerId, Point, RunningEvent, SocialDelivery,
-    SocialFacetKind, SocialHeader,
+    AdminAction, AdminReply, ClockTime, ConnectionRef, LayerId, Point, RunningEvent,
+    SocialDelivery, SocialFacetKind, SocialHeader,
 };
+use nw_content::progression::MasteryKind;
 use nw_messages::CLAIM_KEYS;
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialCall, SocialPush};
 use nw_protocol::gm_text::{
@@ -26,6 +29,7 @@ use nw_protocol::gm_text::{
 use uuid::Uuid;
 
 use super::anti_cheat::{ACCEPTED, NOT_READ, Suspect};
+use super::day_night::ClockAsker;
 use super::land_claims::{NO_SUCH_CLAIM, OwnerChange};
 use super::{Body, Player, SimWorld};
 
@@ -50,9 +54,6 @@ const ATTACKER: &str = "attacker";
 const DEFENDER: &str = "defender";
 /// The separator of `!time`'s hour and minute.
 const TIME_SEPARATOR: char = ':';
-/// The hours of a day and the minutes of an hour (`!time`).
-const HOURS_PER_DAY: u64 = 24;
-const MINUTES_PER_HOUR: u64 = 60;
 /// Milliseconds per minute (`!war`'s start).
 const MS_PER_MINUTE: u64 = 60_000;
 /// The answer when the named player is on no sim.
@@ -91,8 +92,31 @@ struct Verb {
     read: fn(&[&str]) -> Option<Command>,
 }
 
+/// The number a game master types for the first rank of a progression of kind `kind`
+/// (`!mastery`): a weapon mastery's rank as the client shows it, 1 (its rank table counts it
+/// from 0); any other progression's level as its rank table counts it, 0
+/// (`javelindata_tradeskillazothstaff`: levels 0 to 5, and the glyph locks of Brimstone Sands
+/// ask for `RequiredTradeskillLevel` 5 of that count). Live 2026-12-30 01:48:35: `!mastery
+/// AzothStaff 5` took 1 off as for a weapon, set level 4, and every glyph gather was refused.
+pub(super) const fn first_typed_rank(kind: MasteryKind) -> u16 {
+    match kind {
+        MasteryKind::Weapon => FIRST_SHOWN_WEAPON_RANK,
+        MasteryKind::Tradeskill
+        | MasteryKind::Ranked
+        | MasteryKind::Currency
+        | MasteryKind::Reputation => FIRST_DATA_RANK,
+    }
+}
+
+/// The first rank of a weapon mastery as the client shows it.
+const FIRST_SHOWN_WEAPON_RANK: u16 = 1;
+/// The first rank of a rank table.
+const FIRST_DATA_RANK: u16 = 0;
+/// The answer to a weapon mastery rank below the first one.
+const WEAPON_RANK_FROM_ONE: &str = "A weapon mastery's rank starts at 1, as the client shows it.";
+
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 38] = [
+const VERBS: [Verb; 39] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -161,12 +185,12 @@ const VERBS: [Verb; 38] = [
     },
     Verb {
         name: "mastery",
-        usage: "!mastery <progression id|0x wire id|all> <rank> [player]",
+        usage: "!mastery <progression id|0x wire id|all> <rank> [player] (rank: a weapon's as the client shows it, from 1; any other progression's level as its data counts it, from 0)",
         read: |words| {
             let (words, target) = target(words, 2)?;
             let mastery =
                 (!words[0].eq_ignore_ascii_case(EVERY_MASTERY)).then(|| words[0].to_owned());
-            let rank = number::<u16>(words[1])?.checked_sub(1)?;
+            let rank = number::<u16>(words[1])?;
             Some(Command::Change {
                 target,
                 change: Change::MasteryRank { mastery, rank },
@@ -307,6 +331,19 @@ const VERBS: [Verb; 38] = [
                 target,
                 change: Change::Quest {
                     objective: words[0].to_owned(),
+                },
+            })
+        },
+    },
+    Verb {
+        name: "unlock",
+        usage: "!unlock <quest id|achievement id> [player] (a quest: every quest and achievement its requirement needs; an achievement: it, with the quests before it and the quest whose end sets it, and their rewards)",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::Change {
+                target,
+                change: Change::Unlock {
+                    id: words[0].to_owned(),
                 },
             })
         },
@@ -495,10 +532,8 @@ const VERBS: [Verb; 38] = [
             [] => Some(Command::Time { set: None }),
             [clock] => {
                 let (hour, minute) = clock.split_once(TIME_SEPARATOR)?;
-                let (hour, minute) = (number::<u64>(hour)?, number::<u64>(minute)?);
-                (hour < HOURS_PER_DAY && minute < MINUTES_PER_HOUR).then_some(Command::Time {
-                    set: Some((hour, minute)),
-                })
+                let time = ClockTime::new(number(hour)?, number(minute)?)?;
+                Some(Command::Time { set: Some(time) })
             }
             _ => None,
         },
@@ -619,10 +654,10 @@ pub(super) enum Command {
         territory: u16,
         change: super::invasions::InvasionCommand,
     },
-    /// The world's time of day ([`super::day_night`]); a set `(hour, minute)` is answered once
-    /// the world database took it, and every sim follows it.
+    /// The world's time of day ([`super::day_night`]); a set time is answered once the world
+    /// database took it, and every sim follows it.
     Time {
-        set: Option<(u64, u64)>,
+        set: Option<ClockTime>,
     },
     /// A game data schedule is open on this sim for so many hours from now; 0 takes the game
     /// master's opening back ([`super::schedule_gate`]).
@@ -677,7 +712,8 @@ pub(super) enum Change {
     Azoth(u32),
     /// Marks of Fortune added to the account's wallet (a negative amount takes them).
     Marks(i64),
-    /// `None` is every weapon mastery; the rank is zero-based.
+    /// `None` is every weapon mastery; the rank is as the game master typed it
+    /// ([`first_typed_rank`]).
     MasteryRank {
         mastery: Option<String>,
         rank: u16,
@@ -711,6 +747,9 @@ pub(super) enum Change {
     },
     ResetQuest {
         objective: String,
+    },
+    Unlock {
+        id: String,
     },
 }
 
@@ -759,6 +798,7 @@ impl Change {
             Self::TakeOff { slot } => AdminAction::TakeOff { entity, slot },
             Self::Quest { objective } => AdminAction::StartQuest { entity, objective },
             Self::ResetQuest { objective } => AdminAction::ResetQuest { entity, objective },
+            Self::Unlock { id } => AdminAction::Unlock { entity, id },
         }
     }
 }
@@ -1254,7 +1294,10 @@ impl SimWorld {
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::Change { target, change } => match self.gm_target(&target, number) {
-                Some(entity) => self.answer_of(&change.action(entity), now_ms),
+                Some(entity) => match self.counted_from_data(change) {
+                    Ok(change) => self.answer_of(&change.action(entity), now_ms),
+                    Err(line) => vec![line],
+                },
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::Teleport { target, to } => match self.gm_target(&target, number) {
@@ -1388,9 +1431,7 @@ impl SimWorld {
                 vec![self.open_schedule(&schedule, hours, self.unix_now_ms())]
             }
             Command::Stats(command) => self.stats_command(sender, command, now_ms),
-            Command::Time {
-                set: Some((hour, minute)),
-            } => {
+            Command::Time { set: Some(time) } => {
                 let Some(connection) = self
                     .world
                     .get::<Player>(sender)
@@ -1398,7 +1439,7 @@ impl SimWorld {
                 else {
                     return Outcome::Lines(vec![NOT_HERE.to_owned()]);
                 };
-                self.ask_time(hour, minute, connection);
+                self.ask_time(time, ClockAsker::Chat(connection));
                 Vec::new()
             }
             Command::War { territory, change } => {
@@ -1448,6 +1489,30 @@ impl SimWorld {
             }
         };
         Outcome::Lines(lines)
+    }
+
+    /// `change` with its rank as its rank table counts it: a typed rank of `!mastery` less
+    /// [`first_typed_rank`] of its progression's kind (every weapon mastery for `all`); an id
+    /// the content does not know keeps the typed rank, and its admin action names the unknown id.
+    fn counted_from_data(&self, change: Change) -> Result<Change, String> {
+        let Change::MasteryRank { mastery, rank } = change else {
+            return Ok(change);
+        };
+        let kind = match mastery.as_deref() {
+            None => Some(MasteryKind::Weapon),
+            Some(id) => self
+                .content
+                .progression
+                .categorical_by_word(id)
+                .map(|known| known.kind),
+        };
+        let Some(kind) = kind else {
+            return Ok(Change::MasteryRank { mastery, rank });
+        };
+        let rank = rank
+            .checked_sub(first_typed_rank(kind))
+            .ok_or_else(|| WEAPON_RANK_FROM_ONE.to_owned())?;
+        Ok(Change::MasteryRank { mastery, rank })
     }
 
     /// Carries out `action` and gives its answer lines.
@@ -1701,7 +1766,16 @@ pub(super) mod tests {
                 target: Target::Sender,
                 change: Change::MasteryRank {
                     mastery: None,
-                    rank: 19,
+                    rank: 20,
+                },
+            }))
+        );
+        assert_eq!(
+            read("!unlock 16_Side_01_Glyphs Bob"),
+            Some(Ok(Command::Change {
+                target: Target::Named("Bob".to_owned()),
+                change: Change::Unlock {
+                    id: "16_Side_01_Glyphs".to_owned(),
                 },
             }))
         );
@@ -1915,6 +1989,12 @@ pub(super) mod tests {
         });
         chat(&mut world, GM, "!queststate q_state");
         assert_eq!(answers(&mut world, GM)[0].body, "not taken q_state");
+        // Live 2026-12-30 01:38:03: a wrong id said only "no such quest".
+        chat(&mut world, GM, "!quest q_stat");
+        assert_eq!(
+            answers(&mut world, GM)[0].body,
+            "no such quest; close ids: q_state"
+        );
         chat(&mut world, GM, "!queststate q_later");
         assert_eq!(
             answers(&mut world, GM)[0].body,
@@ -1975,6 +2055,51 @@ pub(super) mod tests {
         );
     }
 
+    /// Live 2026-12-30 01:48:35 to 01:50:08: `!mastery AzothStaff 5` set level 4 of
+    /// `javelindata_tradeskillazothstaff` (levels 0 to 5) and the glyph gathers were refused
+    /// (`Rank`); `!mastery AzothStaff 6` set level 5. A weapon's rank stays as the client shows
+    /// it.
+    #[test]
+    fn mastery_takes_a_weapon_rank_as_shown_and_another_level_as_the_data_counts_it() {
+        const AZOTH_STAFF: &str = "AzothStaff";
+        /// `javelindata_tradeskillazothstaff`: levels 0 to 5, one point each below the top.
+        const AZOTH_STAFF_TOP: i64 = 5;
+        const AZOTH_STAFF_LEVEL_POINTS: i64 = 1;
+        let mut world = world();
+        world.content = Arc::new(PlayerContent {
+            progression: Progression::build([(0, 0), (1, 150)], [(0, 10), (1, 50)], [(SWORD, 2)])
+                .with_progressions([nw_content::progression::ProgressionSource {
+                    id: AZOTH_STAFF.to_owned(),
+                    max_level: AZOTH_STAFF_TOP,
+                    auto_rank_up: true,
+                    ranks: (0..=AZOTH_STAFF_TOP)
+                        .map(|level| (level, AZOTH_STAFF_LEVEL_POINTS))
+                        .collect(),
+                }]),
+            ..PlayerContent::default()
+        });
+        chat(
+            &mut world,
+            GM,
+            &format!("!mastery {AZOTH_STAFF} {AZOTH_STAFF_TOP}"),
+        );
+        chat(&mut world, GM, &format!("!mastery {SWORD} 2"));
+        answers(&mut world, GM);
+        chat(&mut world, GM, &format!("!mastery {SWORD} 0"));
+        assert_eq!(answers(&mut world, GM)[0].body, WEAPON_RANK_FROM_ONE);
+        chat(&mut world, GM, "!sheet");
+        let masteries = answers(&mut world, GM)
+            .into_iter()
+            .map(|line| line.body)
+            .find(|line| line.starts_with(&format!("{SHEET_LINE} {SHEET_MASTERIES}")))
+            .expect("masteries");
+        assert_eq!(
+            masteries,
+            format!("sheet masteries {AZOTH_STAFF}:{AZOTH_STAFF_TOP},{SWORD}:10"),
+            "level 5 of the staff, rank 2 of the sword (its rank 1 starts at 10)"
+        );
+    }
+
     #[test]
     fn where_gives_the_senders_place() {
         let mut world = world();
@@ -2012,7 +2137,7 @@ pub(super) mod tests {
         assert_eq!(
             read("!time 21:30"),
             Some(Ok(Command::Time {
-                set: Some((21, 30))
+                set: ClockTime::new(21, 30)
             }))
         );
         let usage = Some(Err("Usage: !time [<hour>:<minute>]".to_owned()));

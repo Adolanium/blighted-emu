@@ -44,14 +44,15 @@
 //! carried and never in force.
 //!
 //! Every sim reads the anchor again each [`CLOCK_READ_MS`] (Player's design choice: the
-//! interval of the claim owners), so a game master's `!time` on one sim reaches the others. A
+//! interval of the claim owners), so a game master's `!time` on one sim, or the admin panel's
+//! time of day ([`nw_bus::AdminAction::TimeOfDay`]), reaches the others. A
 //! changed anchor goes to each client as the answer to its time request does, 4246 then 4247
 //! (Inferred: no retail capture holds a time change by a game master).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy_ecs::entity::Entity;
-use nw_bus::ConnectionRef;
+use nw_bus::{AdminReply, ClockTime, ConnectionRef};
 use nw_messages::{DAY_PHASE, DayCycle, FacetHeader, ServerMessage};
 use nw_world::records::{VitalsSpawn, WorldFile};
 use nw_world::time_of_day::TimeOfDay;
@@ -187,8 +188,20 @@ pub(crate) struct WorldClock {
     next_read_ms: u64,
     /// A job runs.
     running: bool,
-    /// A game master's set that waits for its job, with who asked.
-    asked: Option<(u64, ConnectionRef)>,
+    /// The admin command of the running job, when it is the admin panel's set.
+    running_admin: Option<u64>,
+    /// The game masters' sets that wait for their jobs, in order, each with who asked.
+    asked: VecDeque<(u64, ClockAsker)>,
+}
+
+/// Who asked for a time of day: the answer goes back to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClockAsker {
+    /// A game master's `!time` in chat: it gets the answer as a chat line.
+    Chat(ConnectionRef),
+    /// The admin panel's command of this number ([`nw_bus::AdminAction::TimeOfDay`]): the
+    /// server loop holds the command and answers it.
+    Admin(u64),
 }
 
 /// A world clock job for the server loop.
@@ -197,17 +210,14 @@ pub(crate) enum ClockJob {
     /// Read the anchor; `current_ns` is kept when the table is empty.
     Read { current_ns: u64 },
     /// Store a game master's anchor, then read it.
-    Set {
-        anchor_ns: u64,
-        asker: ConnectionRef,
-    },
+    Set { anchor_ns: u64, asker: ClockAsker },
 }
 
 /// The result of a [`ClockJob`].
 #[derive(Debug)]
 pub(crate) struct ClockDone {
     anchor_ns: Result<u64, nw_db::DbError>,
-    asker: Option<ConnectionRef>,
+    asker: Option<ClockAsker>,
 }
 
 impl ClockJob {
@@ -345,9 +355,14 @@ impl SimWorld {
         if self.world_clock.running {
             return None;
         }
-        let job = if let Some((anchor_ns, asker)) = self.world_clock.asked.take() {
+        let job = if let Some((anchor_ns, asker)) = self.world_clock.asked.pop_front() {
+            self.world_clock.running_admin = match asker {
+                ClockAsker::Admin(command) => Some(command),
+                ClockAsker::Chat(_) => None,
+            };
             ClockJob::Set { anchor_ns, asker }
         } else if now_ms >= self.world_clock.next_read_ms {
+            self.world_clock.running_admin = None;
             ClockJob::Read {
                 current_ns: self.ids.time_change_time,
             }
@@ -359,29 +374,42 @@ impl SimWorld {
         Some(job)
     }
 
-    /// Takes the result of a world clock job.
-    pub(crate) fn clock_done(&mut self, done: ClockDone) {
+    /// Takes the result of a world clock job: a chat asker gets its answer line; the answer to
+    /// an admin panel's set is given back with the number of its command.
+    pub(crate) fn clock_done(&mut self, done: ClockDone) -> Option<(u64, AdminReply)> {
         self.world_clock.running = false;
-        match done.anchor_ns {
+        self.world_clock.running_admin = None;
+        let answer = match done.anchor_ns {
             Ok(anchor_ns) => {
                 self.set_anchor(anchor_ns);
-                if let Some(asker) = done.asker {
-                    let line = self.time_line();
-                    self.answer_gm_chat(&asker, vec![line]);
-                }
+                Ok(self.time_line())
             }
             Err(error) => {
                 tracing::error!(%error, "world clock not read or set");
-                if let Some(asker) = done.asker {
-                    self.answer_gm_chat(&asker, vec![error.to_string()]);
-                }
+                Err(error.to_string())
             }
+        };
+        match done.asker? {
+            ClockAsker::Chat(connection) => {
+                let line = answer.unwrap_or_else(|error| error);
+                self.answer_gm_chat(&connection, vec![line]);
+                None
+            }
+            ClockAsker::Admin(command) => Some((
+                command,
+                match answer {
+                    Ok(line) => AdminReply::Lines { lines: vec![line] },
+                    Err(reason) => AdminReply::Failed { reason },
+                },
+            )),
         }
     }
 
-    /// A world clock job whose task failed: the next read comes at its time.
-    pub(crate) fn clock_job_lost(&mut self) {
+    /// A world clock job whose task failed: the next read comes at its time. The number of the
+    /// admin panel's command whose set it ran, which gets no answer of the job.
+    pub(crate) fn clock_job_lost(&mut self) -> Option<u64> {
         self.world_clock.running = false;
+        self.world_clock.running_admin.take()
     }
 
     /// The `!time` line: the game time of day and the phase.
@@ -399,12 +427,12 @@ impl SimWorld {
         )
     }
 
-    /// A game master sets the time of day to `hour:minute`; the answer comes once the world
+    /// A game master sets the time of day to `time`; the answer goes to `asker` once the world
     /// database took it.
-    pub(super) fn ask_time(&mut self, hour: u64, minute: u64, asker: ConnectionRef) {
-        let game_s = hour * GAME_HOUR_S + minute * GAME_MINUTE_S;
+    pub(crate) fn ask_time(&mut self, time: ClockTime, asker: ClockAsker) {
+        let game_s = u64::from(time.hour) * GAME_HOUR_S + u64::from(time.minute) * GAME_MINUTE_S;
         let anchor_ns = DayCycle::retail().anchor_for(game_s, self.server_ms);
-        self.world_clock.asked = Some((anchor_ns, asker));
+        self.world_clock.asked.push_back((anchor_ns, asker));
     }
 }
 
@@ -553,21 +581,35 @@ pub(crate) mod tests {
         );
     }
 
+    /// The start of the game day.
+    const MIDNIGHT: ClockTime = ClockTime { hour: 0, minute: 0 };
+    /// A time of the game day's day phase (dawn 05:55, dusk 18:05: the client's 21,300 s and
+    /// 65,100 s of `SyncTimeChange`).
+    const NOON: ClockTime = ClockTime {
+        hour: 12,
+        minute: 0,
+    };
+    /// The number of an admin panel's command.
+    const ADMIN_COMMAND: u64 = 7;
+
     #[test]
     fn a_game_master_s_time_is_stored_then_sent_to_every_client_again() {
-        const MIDNIGHT: (u64, u64) = (0, 0);
         let mut world = world_at(DAY_MS);
         ask_time(&mut world);
         time_messages(&mut world);
-        world.ask_time(MIDNIGHT.0, MIDNIGHT.1, connection(PLAYER));
+        world.ask_time(MIDNIGHT, ClockAsker::Chat(connection(PLAYER)));
         let Some(ClockJob::Set { anchor_ns, asker }) = world.take_clock_jobs(NOW) else {
             panic!("the set goes first");
         };
         assert!(world.take_clock_jobs(NOW).is_none(), "one job at a time");
-        world.clock_done(ClockDone {
-            anchor_ns: Ok(anchor_ns),
-            asker: Some(asker),
-        });
+        assert_eq!(
+            world.clock_done(ClockDone {
+                anchor_ns: Ok(anchor_ns),
+                asker: Some(asker),
+            }),
+            None,
+            "a chat asker gets a chat line"
+        );
         assert_eq!(world.ids.time_change_time, anchor_ns);
         let again = time_messages(&mut world);
         assert!(
@@ -578,6 +620,61 @@ pub(crate) mod tests {
             world.time_line().starts_with("00:0"),
             "{}",
             world.time_line()
+        );
+    }
+
+    /// Owner ask 2026-12-29 20:40 Eastern: the admin panel sets the day-night cycle on the path
+    /// of `!time`. A set from the panel and one from chat wait in order; the panel's answer is
+    /// the `!time` line, with the number of its command.
+    #[test]
+    fn the_admin_panel_s_time_waits_in_turn_and_gets_the_time_line() {
+        let mut world = world_at(NIGHT_MS);
+        world.ask_time(NOON, ClockAsker::Admin(ADMIN_COMMAND));
+        world.ask_time(MIDNIGHT, ClockAsker::Chat(connection(PLAYER)));
+        let Some(ClockJob::Set { anchor_ns, asker }) = world.take_clock_jobs(NOW) else {
+            panic!("the panel's set goes first");
+        };
+        assert_eq!(asker, ClockAsker::Admin(ADMIN_COMMAND));
+        let answer = world.clock_done(ClockDone {
+            anchor_ns: Ok(anchor_ns),
+            asker: Some(asker),
+        });
+        assert_eq!(
+            answer,
+            Some((
+                ADMIN_COMMAND,
+                AdminReply::Lines {
+                    lines: vec![world.time_line()]
+                }
+            ))
+        );
+        assert!(
+            world.time_line().starts_with("12:0"),
+            "{}",
+            world.time_line()
+        );
+        assert_eq!(world.day_phase(), DAY_PHASE);
+        assert!(
+            matches!(
+                world.take_clock_jobs(NOW),
+                Some(ClockJob::Set {
+                    asker: ClockAsker::Chat(_),
+                    ..
+                })
+            ),
+            "the chat set waited its turn"
+        );
+        assert_eq!(
+            world.clock_job_lost(),
+            None,
+            "a lost chat set names no command"
+        );
+        world.ask_time(NOON, ClockAsker::Admin(ADMIN_COMMAND));
+        assert!(world.take_clock_jobs(NOW).is_some());
+        assert_eq!(
+            world.clock_job_lost(),
+            Some(ADMIN_COMMAND),
+            "a lost panel set names its command"
         );
     }
 

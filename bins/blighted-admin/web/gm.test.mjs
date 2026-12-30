@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {
   MAX_SPAWN, PLACE_KINDS, bringAllRequests, coinsRequest, eventStartRequest, eventStopRequest, experienceRequest, itemRequest, layerMoveRequest, levelRequest, maintenanceRequest, masteryName,
   mapDistance, masteryRankRequest, masteryRequest, moveBlockRequest, placeGroups, placeKindCounts, placeTeleportRequest, questRequest,
-  spawnRequest, teleportRequest,
+  DAY_TIME, NIGHT_TIME, spawnRequest, teleportRequest, timeOfDayRequest, unlockRequest,
 } from './gm.js';
 
 const PLACES = [
@@ -61,6 +61,20 @@ test('an event start needs an event and a point', () => {
 test('a quest start names its objective', () => {
   assert.deepEqual(questRequest(41, ' 12_GetOffBeach '), { request: { entity: 41, objective: '12_GetOffBeach' } });
   assert.ok(questRequest(41, ' ').error);
+});
+
+test('an id makes an unlock request', () => {
+  assert.deepEqual(unlockRequest(41, ' 16_Side_01_Glyphs '), { request: { entity: 41, id: '16_Side_01_Glyphs' } });
+  assert.ok(unlockRequest(41, '').error);
+});
+
+test('an hh:mm text makes a time-of-day request', () => {
+  assert.deepEqual(timeOfDayRequest(DAY_TIME), { request: { set: { hour: 12, minute: 0 } } });
+  assert.deepEqual(timeOfDayRequest(NIGHT_TIME), { request: { set: { hour: 0, minute: 0 } } });
+  assert.deepEqual(timeOfDayRequest(' 21:30 '), { request: { set: { hour: 21, minute: 30 } } });
+  for (const bad of ['', '24:00', '12:60', '12', '12:5:0', 'noon', '-1:00']) {
+    assert.ok(timeOfDayRequest(bad).error, bad);
+  }
 });
 
 test('numbers make a teleport request', () => {

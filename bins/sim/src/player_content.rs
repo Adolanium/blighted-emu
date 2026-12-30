@@ -490,6 +490,25 @@ impl QuestBook {
         self
     }
 
+    /// Every objective id, as the data writes it.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.objectives.values().map(|row| row.id.as_str())
+    }
+
+    /// The id of the objective whose end sets achievement `achievement` (any case,
+    /// `AchievementId`); of several, the first by id.
+    pub fn ending_with(&self, achievement: &str) -> Option<&str> {
+        self.objectives
+            .values()
+            .filter(|row| {
+                row.achievement
+                    .as_deref()
+                    .is_some_and(|set| set.eq_ignore_ascii_case(achievement))
+            })
+            .map(|row| row.id.as_str())
+            .min()
+    }
+
     /// Mission `id` (any case).
     pub fn mission(&self, id: &str) -> Option<&MissionRow> {
         self.missions.get(&id.to_lowercase())
@@ -703,34 +722,119 @@ fn tokens(expression: &str) -> Option<Vec<Token<'_>>> {
     Some(tokens)
 }
 
+/// What a part of an achievement expression is for a player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reading<'a> {
+    /// It holds now.
+    holds: bool,
+    /// The names whose achievements would make it hold, no more than its first way needs
+    /// (empty when it holds); `None` when no new achievement makes it hold (a `!` before a
+    /// name the player has: an unlock never clears one).
+    to_give: Option<Vec<&'a str>>,
+}
+
+impl<'a> Reading<'a> {
+    /// A part that holds.
+    const HOLDS: Self = Self {
+        holds: true,
+        to_give: Some(Vec::new()),
+    };
+
+    /// Name `name`, which the player has when `has` says so.
+    fn name(name: &'a str, has: bool) -> Self {
+        if has {
+            Self::HOLDS
+        } else {
+            Self {
+                holds: false,
+                to_give: Some(vec![name]),
+            }
+        }
+    }
+
+    /// `!` before this part.
+    fn not(self) -> Self {
+        if self.holds {
+            Self {
+                holds: false,
+                to_give: None,
+            }
+        } else {
+            Self::HOLDS
+        }
+    }
+
+    /// This part `&&` `other`: both need theirs.
+    fn and(self, other: Self) -> Self {
+        let to_give = match (self.to_give, other.to_give) {
+            (Some(mut mine), Some(theirs)) => {
+                for name in theirs {
+                    if !mine.contains(&name) {
+                        mine.push(name);
+                    }
+                }
+                Some(mine)
+            }
+            _ => None,
+        };
+        Self {
+            holds: self.holds && other.holds,
+            to_give,
+        }
+    }
+
+    /// This part `||` `other`: the first way that can hold.
+    fn or(self, other: Self) -> Self {
+        if self.holds || other.holds {
+            return Self::HOLDS;
+        }
+        Self {
+            holds: false,
+            to_give: self.to_give.or(other.to_give),
+        }
+    }
+}
+
 /// Reads an expression of `tokens` from `at`: terms joined by `||`.
-fn any_of(tokens: &[Token<'_>], at: &mut usize, has: &dyn Fn(&str) -> bool) -> Option<bool> {
+fn any_of<'a>(
+    tokens: &[Token<'a>],
+    at: &mut usize,
+    has: &dyn Fn(&str) -> bool,
+) -> Option<Reading<'a>> {
     let mut value = all_of(tokens, at, has)?;
     while tokens.get(*at) == Some(&Token::Or) {
         *at += 1;
         // Every term is read, so a bad one later fails the whole expression.
-        value |= all_of(tokens, at, has)?;
+        value = value.or(all_of(tokens, at, has)?);
     }
     Some(value)
 }
 
 /// Reads a term: factors joined by `&&`.
-fn all_of(tokens: &[Token<'_>], at: &mut usize, has: &dyn Fn(&str) -> bool) -> Option<bool> {
+fn all_of<'a>(
+    tokens: &[Token<'a>],
+    at: &mut usize,
+    has: &dyn Fn(&str) -> bool,
+) -> Option<Reading<'a>> {
     let mut value = factor(tokens, at, has)?;
     while tokens.get(*at) == Some(&Token::And) {
         *at += 1;
-        value &= factor(tokens, at, has)?;
+        value = value.and(factor(tokens, at, has)?);
     }
     Some(value)
 }
 
 /// Reads a factor: a name, a `!` factor or a bracketed expression.
-fn factor(tokens: &[Token<'_>], at: &mut usize, has: &dyn Fn(&str) -> bool) -> Option<bool> {
+fn factor<'a>(
+    tokens: &[Token<'a>],
+    at: &mut usize,
+    has: &dyn Fn(&str) -> bool,
+) -> Option<Reading<'a>> {
     let token = *tokens.get(*at)?;
     *at += 1;
     match token {
-        Token::Name(name) => Some(has(name)),
-        Token::Not => factor(tokens, at, has).map(|value| !value),
+        Token::Name(name) => Some(Reading::name(name, has(name))),
+        Token::Not => factor(tokens, at, has).map(Reading::not),
         Token::Open => {
             let value = any_of(tokens, at, has)?;
             (tokens.get(*at) == Some(&Token::Close)).then(|| {
@@ -742,18 +846,32 @@ fn factor(tokens: &[Token<'_>], at: &mut usize, has: &dyn Fn(&str) -> bool) -> O
     }
 }
 
+/// The reading of the whole achievement expression `expression` for a player who has the
+/// achievements that `has` names; `None` when it does not read.
+fn read_requirement<'a>(expression: &'a str, has: &dyn Fn(&str) -> bool) -> Option<Reading<'a>> {
+    let tokens = tokens(expression)?;
+    if tokens.is_empty() {
+        return Some(Reading::HOLDS);
+    }
+    let mut at = 0;
+    any_of(&tokens, &mut at, has).filter(|_| at == tokens.len())
+}
+
 /// Whether the achievement expression `expression` (`RequiredAchievementID`: names joined by
 /// `&&` and `||`, `!` before a name or a bracket) holds for a player who has the achievements
 /// that `has` names. An expression this cannot read does not hold.
 pub fn requirement_met(expression: &str, has: impl Fn(&str) -> bool) -> bool {
-    let Some(tokens) = tokens(expression) else {
-        return false;
-    };
-    if tokens.is_empty() {
-        return true;
-    }
-    let mut at = 0;
-    any_of(&tokens, &mut at, &has).is_some_and(|value| value && at == tokens.len())
+    read_requirement(expression, &has).is_some_and(|reading| reading.holds)
+}
+
+/// The achievements that make the achievement expression `expression` hold for a player who has
+/// the achievements that `has` names, in expression order: of `||` ways, the first that can
+/// hold. Empty when it holds; `None` when it does not read, or when only a cleared achievement
+/// would make it hold (a `!` before a name the player has).
+pub fn requirement_to_meet(expression: &str, has: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    read_requirement(expression, &has)?
+        .to_give
+        .map(|names| names.into_iter().map(str::to_owned).collect())
 }
 
 /// What a client needs to show one mob prefab (mob-cards note, section 2).
@@ -3110,6 +3228,43 @@ mod tests {
         assert!(!requirement_met("A &&", |_| true), "a cut expression");
         assert!(!requirement_met("(A", |_| true));
         assert!(!requirement_met("A = B", |_| true));
+    }
+
+    #[test]
+    fn a_requirement_names_the_achievements_that_meet_it() {
+        // Retail `16_Side_01_Glyphs` (content bundle 25810808) requires `16_BSMSQ_06`.
+        const GLYPHS: &str = "16_BSMSQ_06";
+        let nobody = |_: &str| false;
+        let owned = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+        assert_eq!(requirement_to_meet(GLYPHS, nobody), owned(&[GLYPHS]));
+        assert_eq!(
+            requirement_to_meet(GLYPHS, |name| name == GLYPHS),
+            owned(&[])
+        );
+        assert_eq!(
+            requirement_to_meet("(A || B) && C && A", nobody),
+            owned(&["A", "C"]),
+            "the first way of an or, each name once"
+        );
+        assert_eq!(
+            requirement_to_meet("(A || B) && C", |name| name == "B"),
+            owned(&["C"]),
+            "a way that holds needs nothing"
+        );
+        assert_eq!(
+            requirement_to_meet("S_skinningknife_mb && !Archetype_Mercenary", nobody),
+            owned(&["S_skinningknife_mb"])
+        );
+        assert_eq!(
+            requirement_to_meet("A && !B", |name| name == "B"),
+            None,
+            "an unlock clears no achievement"
+        );
+        assert_eq!(
+            requirement_to_meet("A &&", nobody),
+            None,
+            "a cut expression"
+        );
     }
 
     #[test]

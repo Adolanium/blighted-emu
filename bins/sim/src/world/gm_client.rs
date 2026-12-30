@@ -53,7 +53,11 @@ impl SimWorld {
 
     fn gm_reply(&mut self, number: u64, call: GmClientMsg, now_ms: u64) -> AdminReply {
         match call {
-            GmClientMsg::RequestGmPermissions { .. } => AdminReply::Done,
+            // The rank check above is the whole answer: no client facet message answers either
+            // one (the client tables have no `*ClientFacet*Gm*` answer).
+            GmClientMsg::RequestGmPermissions { .. } | GmClientMsg::SetChatGmPermissions { .. } => {
+                AdminReply::Done
+            }
             GmClientMsg::SetPlayerLevel { level, .. } => self.set_level(number, level),
             GmClientMsg::SetCurrency { amount, .. } => self.set_coins(number, amount),
             GmClientMsg::ModifyProgression {

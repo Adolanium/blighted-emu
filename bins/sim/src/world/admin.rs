@@ -19,6 +19,7 @@ use nw_messages::paperdoll::slot;
 use nw_world::records::VitalsSpawn;
 
 use super::attack::Vitals;
+use super::close_ids::with_close_ids;
 use super::gear::{ANY_BAG_SLOT, EquipRefusal, Gear, ItemReason, unix_ns};
 use super::rolled_loot::rolled_values;
 use super::{Placement, Player, QuestRefusal, SimWorld};
@@ -42,6 +43,10 @@ pub const NO_WAY_BACK: &str = "the player has no place to go back to";
 
 /// The answer for a player whose character has no bag (no starter kit row for it).
 pub const NO_BAG: &str = "the player has no bag (its character has no starter kit)";
+
+/// The answer for a time of day outside the day.
+pub const NOT_A_TIME_OF_DAY: &str =
+    "the time of day is an hour from 0 to 23 and a minute from 0 to 59";
 
 /// A player that takes no damage (GM god mode).
 #[derive(Component, Debug, Clone, Copy)]
@@ -89,23 +94,24 @@ impl SimWorld {
             } => self.wear_item(*entity, item, *slot, *gear_score),
             AdminAction::TakeOff { entity, slot } => self.take_off(*entity, *slot),
             AdminAction::StartQuest { entity, objective } => {
-                match self.start_quest(*entity, objective, now_ms) {
-                    Ok(()) => AdminReply::Done,
-                    Err(QuestRefusal::NoPlayer) => AdminReply::NotMine,
-                    Err(refusal) => AdminReply::Failed {
-                        reason: refusal.to_string(),
-                    },
-                }
+                let result = self.start_quest(*entity, objective, now_ms);
+                self.quest_answer(objective, result)
             }
             AdminAction::ResetQuest { entity, objective } => {
-                match self.reset_quest(*entity, objective) {
-                    Ok(()) => AdminReply::Done,
-                    Err(QuestRefusal::NoPlayer) => AdminReply::NotMine,
-                    Err(refusal) => AdminReply::Failed {
-                        reason: refusal.to_string(),
-                    },
-                }
+                let result = self.reset_quest(*entity, objective);
+                self.quest_answer(objective, result)
             }
+            AdminAction::Unlock { entity, id } => self.gm_unlock(*entity, id, now_ms),
+            AdminAction::TimeOfDay { set: None } => AdminReply::Lines {
+                lines: vec![self.time_line()],
+            },
+            AdminAction::TimeOfDay { set: Some(time) } if !time.in_day() => AdminReply::Failed {
+                reason: NOT_A_TIME_OF_DAY.to_owned(),
+            },
+            AdminAction::TimeOfDay { set: Some(_) } => AdminReply::Failed {
+                reason: "a time of day set waits for the world database in the server loop"
+                    .to_owned(),
+            },
             AdminAction::SpawnMobs {
                 vitals,
                 level,
@@ -162,6 +168,25 @@ impl SimWorld {
                     reason: "a maintenance is the director's".to_owned(),
                 }
             }
+        }
+    }
+
+    /// The answer to a GM start or reset of quest `objective` that gave `result`: an id the
+    /// content does not have names the close ones ([`super::close_ids`]).
+    fn quest_answer(&self, objective: &str, result: Result<(), QuestRefusal>) -> AdminReply {
+        match result {
+            Ok(()) => AdminReply::Done,
+            Err(QuestRefusal::NoPlayer) => AdminReply::NotMine,
+            Err(QuestRefusal::NoQuest) => AdminReply::Failed {
+                reason: with_close_ids(
+                    &QuestRefusal::NoQuest.to_string(),
+                    objective,
+                    self.content.quests.ids(),
+                ),
+            },
+            Err(refusal) => AdminReply::Failed {
+                reason: refusal.to_string(),
+            },
         }
     }
 

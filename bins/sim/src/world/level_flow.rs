@@ -69,6 +69,11 @@ impl AchievementRules {
         self.indexes.index(id)
     }
 
+    /// Every achievement id, in lower case.
+    pub(super) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.indexes.ids()
+    }
+
     /// The bits of `indexes`, with the achievement of each archetype pick in `archetype_unlocks`
     /// (backstory id, achievement id); an achievement the content does not have is left out.
     pub fn of(indexes: &AchievementIndexes, archetype_unlocks: &[(String, String)]) -> Self {

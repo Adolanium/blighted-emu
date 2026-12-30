@@ -81,6 +81,11 @@ impl AchievementIndexes {
     pub fn index(&self, id: &str) -> Option<u32> {
         self.by_id.get(&id.to_ascii_lowercase()).copied()
     }
+
+    /// Every achievement id, in lower case.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.by_id.keys().map(String::as_str)
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +112,9 @@ mod tests {
             "a task names an achievement in another case"
         );
         assert_eq!(indexes.index("Last"), Some(LAST));
+        let mut ids: Vec<&str> = indexes.ids().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["ftue_intro2_cinematic_unlock", "last"]);
         let with_event = indexes.with_game_events([(
             "Lore_unlock_Weavers_Title_01_01".to_owned(),
             "Read_LoreItem".to_owned(),

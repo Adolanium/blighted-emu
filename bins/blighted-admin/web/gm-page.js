@@ -3,7 +3,9 @@
 // admin) and the audit log.
 
 import { playerEntity, selectionRows } from '/web/entity.js';
-import { RANK_NAMES, maintenanceRequest, sendGmAndSay } from '/web/gm.js';
+import {
+  DAY_TIME, NIGHT_TIME, RANK_NAMES, TIME_OF_DAY_READ, maintenanceRequest, sendGmAndSay, timeOfDayRequest,
+} from '/web/gm.js';
 import { mountPlayerControls } from '/web/gm-player.js';
 import { layerNumbers } from '/web/layers.js';
 
@@ -176,6 +178,23 @@ document.getElementById('maintenance').addEventListener('submit', (event) => {
   }
 });
 document.getElementById('maintenance-cancel').addEventListener('click', () => run('maintenance-cancel', {}));
+
+/** Sets the time of day of `timeText`, or shows its error. */
+function setTimeOfDay(timeText) {
+  const { request, error } = timeOfDayRequest(timeText);
+  if (error) {
+    say(error);
+  } else {
+    run('time-of-day', request);
+  }
+}
+document.getElementById('time-of-day').addEventListener('submit', (event) => {
+  event.preventDefault();
+  setTimeOfDay(document.getElementById('time-of-day-time').value);
+});
+document.getElementById('time-of-day-day').addEventListener('click', () => setTimeOfDay(DAY_TIME));
+document.getElementById('time-of-day-night').addEventListener('click', () => setTimeOfDay(NIGHT_TIME));
+document.getElementById('time-of-day-read').addEventListener('click', () => run('time-of-day', TIME_OF_DAY_READ));
 
 document.getElementById('rank').addEventListener('submit', (event) => {
   event.preventDefault();

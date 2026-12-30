@@ -93,6 +93,7 @@ mod capture_the_flag;
 mod catacombs;
 mod charms;
 mod claim_entities;
+mod close_ids;
 mod combat_status;
 mod community_goals;
 mod company_looks;
@@ -126,6 +127,7 @@ mod gear;
 mod gm_chat;
 mod gm_client;
 mod gm_elsewhere;
+mod gm_unlock;
 mod governance;
 mod health_floors;
 mod hit_reaction;
@@ -2033,6 +2035,24 @@ struct ActiveQuest {
     run: ObjectiveRun,
     /// A mission's take.
     take: Option<MissionTake>,
+}
+
+/// What the run of a quest leaves for its end ([`SimWorld::end_quest`]).
+#[derive(Debug, Clone, Default)]
+struct QuestEnding {
+    /// The achievements of its temporary unlock steps, cleared at the end.
+    temporary_unlocks: Vec<String>,
+    /// A mission's take.
+    take: Option<MissionTake>,
+    /// The turn-in takes back the items its steps had the player bring: false for a quest that
+    /// never ran (a game master's unlock, [`gm_unlock`]), whose player brought nothing.
+    takes_back_items: bool,
+}
+
+/// A quest at its end.
+struct EndedQuest {
+    def: QuestDef,
+    ending: QuestEnding,
 }
 
 /// The journal record of quest `def`, taken as `take` when it is a mission.
@@ -4197,6 +4217,18 @@ impl SimWorld {
         if quests.is_empty() {
             self.quests.remove(&number);
         }
+        let ending = QuestEnding {
+            temporary_unlocks: quest.run.temporary_unlocks(),
+            take: quest.take,
+            takes_back_items: true,
+        };
+        self.end_quest(number, quest.def, ending);
+    }
+
+    /// Ends quest `def` of player `number` as [`Self::complete_quest`] does, with what its run
+    /// left in `ending`.
+    fn end_quest(&mut self, number: u64, def: QuestDef, ending: QuestEnding) {
+        let quest = EndedQuest { def, ending };
         let reward = quest
             .def
             .success_event
@@ -4238,10 +4270,10 @@ impl SimWorld {
                     .flow
                     .set_achievement(&self.achievement_rules, achievement);
             }
-            for achievement in quest.run.temporary_unlocks() {
+            for achievement in &quest.ending.temporary_unlocks {
                 player
                     .flow
-                    .clear_achievement(&self.achievement_rules, &achievement);
+                    .clear_achievement(&self.achievement_rules, achievement);
             }
             quest_objects::grant(
                 &mut player,
@@ -4250,7 +4282,9 @@ impl SimWorld {
             );
             // The turn-in takes back the items the quest had the player bring: the count each
             // task asks for, not every stack of the item.
-            if let Some(gear) = player.gear.as_mut() {
+            if quest.ending.takes_back_items
+                && let Some(gear) = player.gear.as_mut()
+            {
                 for (item, count) in quest.def.tree.returned_items() {
                     remove_quest_item(gear, &item, count, unix_ns(self.server_ms));
                 }
@@ -4268,7 +4302,7 @@ impl SimWorld {
             self.give_progression_reward(number, &quest.def.id, reward);
         }
         if quest.def.mission.is_some() {
-            self.gain_project_points(number, &quest.def.id, quest.take);
+            self.gain_project_points(number, &quest.def.id, quest.ending.take);
         }
         let items: Vec<(String, u32)> = quest.def.reward.into_iter().chain(reward.item).collect();
         self.give_loot(number, items, ItemReason::Quest, self.last_now_ms);

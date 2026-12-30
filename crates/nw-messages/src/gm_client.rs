@@ -13,6 +13,12 @@ use crate::wire::{MessageError, Reader, Writer};
 /// `PlayerComponentServerFacet_RequestGmPermissions`: no body; the local player sends it at its
 /// start when the client is a GM client.
 pub const REQUEST_GM_PERMISSIONS_TYPE_INDEX: u64 = 3956;
+/// `ChatComponentServerFacet_SetGmPermissions`: no body (the client tables: only the facet
+/// header). The GM client sends it at its start next to 3956 (Observed, sim-1 log 2026-12-30
+/// 01:04:56 and 01:49:34: 11 ms and 950 ms after 3956 of the same client; the capture index has
+/// 1623 only in the two ledgers that also hold 3956). What retail's server does with it is
+/// Unknown: no retail capture has a GM client.
+pub const SET_CHAT_GM_PERMISSIONS_TYPE_INDEX: u64 = 1623;
 /// `ProgressionComponentServerFacet_Debug_SetPlayerLevel`: a `u32` level.
 pub const DEBUG_SET_PLAYER_LEVEL_TYPE_INDEX: u64 = 3342;
 /// `CurrencyComponentServerFacet_GmSetCurrency`: a `u64` amount.
@@ -34,6 +40,11 @@ pub const DEBUG_TELEPORT_PLAYER_GM_TYPE_INDEX: u64 = 1033;
 pub enum GmClientMsg {
     /// 3956: the client is in GM mode.
     RequestGmPermissions {
+        /// The header.
+        header: FacetHeader,
+    },
+    /// 1623: the client's chat is in GM mode.
+    SetChatGmPermissions {
         /// The header.
         header: FacetHeader,
     },
@@ -99,6 +110,9 @@ impl GmClientMsg {
             REQUEST_GM_PERMISSIONS_TYPE_INDEX => {
                 read(|header, _| Ok(Self::RequestGmPermissions { header }))
             }
+            SET_CHAT_GM_PERMISSIONS_TYPE_INDEX => {
+                read(|header, _| Ok(Self::SetChatGmPermissions { header }))
+            }
             DEBUG_SET_PLAYER_LEVEL_TYPE_INDEX => read(|header, reader| {
                 Ok(Self::SetPlayerLevel {
                     header,
@@ -145,6 +159,7 @@ impl GmClientMsg {
     pub const fn type_index(&self) -> u64 {
         match self {
             Self::RequestGmPermissions { .. } => REQUEST_GM_PERMISSIONS_TYPE_INDEX,
+            Self::SetChatGmPermissions { .. } => SET_CHAT_GM_PERMISSIONS_TYPE_INDEX,
             Self::SetPlayerLevel { .. } => DEBUG_SET_PLAYER_LEVEL_TYPE_INDEX,
             Self::SetCurrency { .. } => GM_SET_CURRENCY_TYPE_INDEX,
             Self::ModifyProgression { .. } => DEBUG_MODIFY_PROGRESSION_TYPE_INDEX,
@@ -157,7 +172,9 @@ impl GmClientMsg {
     pub fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new();
         match self {
-            Self::RequestGmPermissions { header } => header.write(&mut writer),
+            Self::RequestGmPermissions { header } | Self::SetChatGmPermissions { header } => {
+                header.write(&mut writer);
+            }
             Self::SetPlayerLevel { header, level } => {
                 header.write(&mut writer);
                 writer.u32(*level);
@@ -213,6 +230,7 @@ mod tests {
     fn every_call_round_trips_and_a_wrong_length_is_refused() {
         let calls = [
             GmClientMsg::RequestGmPermissions { header: HEADER },
+            GmClientMsg::SetChatGmPermissions { header: HEADER },
             GmClientMsg::SetPlayerLevel {
                 header: HEADER,
                 level: 59,

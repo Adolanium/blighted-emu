@@ -45,6 +45,17 @@
             <button type="button" id="maintenance-cancel">Cancel</button>
           </form>
         </section>
+        <section class="game-panel" aria-label="Time of day">
+          <h2>Time of day</h2>
+          <p class="hint">The world's game time, as <code>!time</code> reads and sets it. A set is stored in the world database, then every client gets the new time; the other sims take it at their next clock read (30 seconds).</p>
+          <form class="gm" id="time-of-day">
+            <input type="text" id="time-of-day-time" aria-label="time hh:mm" placeholder="hh:mm">
+            <button type="submit">Set</button>
+            <button type="button" id="time-of-day-day">Day</button>
+            <button type="button" id="time-of-day-night">Night</button>
+            <button type="button" id="time-of-day-read">Read</button>
+          </form>
+        </section>
         <section class="game-panel" aria-label="Ranks" id="ranks-block" hidden>
           <h2>Admin ranks</h2>
           <p class="hint">Who may open this site. A CSR is a moderator: it may kick, and on the Staff page see the reports, warn and mute. A game master may also move, heal, give, set levels, jail and ban. A head admin is an admin: it may also set ranks and roll back coins and items.</p>

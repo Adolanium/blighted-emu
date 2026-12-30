@@ -9,7 +9,7 @@
 //! receiver (split at [`nw_bus::MAX_BATCH_BYTES`]).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use nw_common::logging::PLAY_TARGET;
 
 use crate::wire_counts::Way;
-use crate::world::day_night::ClockDone;
+use crate::world::day_night::{ClockAsker, ClockDone};
 use crate::world::land_claims::TerritoryDone;
 use crate::world::store_purchase::{GrantAnswer, StoreGrant};
 use crate::world::transmog::SkinJob;
@@ -624,6 +624,11 @@ struct Loop {
     territory_jobs: JoinSet<TerritoryDone>,
     /// The world clock anchor reads and sets that run (day and night module).
     clock_jobs: JoinSet<ClockDone>,
+    /// The admin panel's time of day sets that wait for their world clock job, by the number
+    /// their [`ClockAsker::Admin`] carries.
+    clock_admin_asks: HashMap<u64, Incoming<AdminCommand>>,
+    /// The number of the next admin panel's time of day set.
+    next_clock_admin_ask: u64,
     /// The world map sync job ([`crate::world::world_map`]).
     map_jobs: JoinSet<MapDone>,
     /// The company reads of the capture the flag participants that run.
@@ -734,6 +739,8 @@ pub async fn serve(
         store_grants: JoinSet::new(),
         territory_jobs: JoinSet::new(),
         clock_jobs: JoinSet::new(),
+        clock_admin_asks: HashMap::new(),
+        next_clock_admin_ask: 0,
         map_jobs: JoinSet::new(),
         company_reads: JoinSet::new(),
         start_beach_asks: JoinSet::new(),
@@ -877,13 +884,7 @@ pub async fn serve(
             Some(done) = state.economy_jobs.join_next() => times.time(LoopPart::Jobs, || state.economy_done(done)),
             Some(done) = state.skin_jobs.join_next() => times.time(LoopPart::Jobs, || state.skins_done(done)),
             Some(done) = state.store_grants.join_next() => times.time(LoopPart::Jobs, || state.store_granted(done)),
-            Some(done) = state.clock_jobs.join_next() => times.time(LoopPart::Jobs, || match done {
-                Ok(done) => state.world.clock_done(done),
-                Err(error) => {
-                    tracing::error!(%error, "world clock job task failed");
-                    state.world.clock_job_lost();
-                }
-            }),
+            Some(done) = state.clock_jobs.join_next() => times.time(LoopPart::Jobs, || state.clock_done(done)),
             Some(done) = state.map_jobs.join_next() => times.time(LoopPart::Jobs, || match done {
                 Ok(done) => state.world.map_done(done),
                 Err(error) => {
@@ -1098,10 +1099,39 @@ impl Loop {
         let reply = match &command.message.action {
             AdminAction::Kick { entity } => self.kick(*entity),
             AdminAction::KickAccount { account } => self.kick_account(*account),
+            AdminAction::TimeOfDay { set: Some(time) } if time.in_day() => {
+                let ask = self.next_clock_admin_ask;
+                self.next_clock_admin_ask = ask.wrapping_add(1);
+                self.world.ask_time(*time, ClockAsker::Admin(ask));
+                tracing::info!(request = %command.message.request, ?time, "admin time of day waits for the world database");
+                self.clock_admin_asks.insert(ask, command);
+                return;
+            }
             _ => self.world.admin(&command.message, self.now_ms()),
         };
         tracing::info!(request = %command.message.request, ?reply, "admin command");
         self.reply(command, reply);
+    }
+
+    /// Takes the end of a world clock job: the admin panel's set it ran gets its answer.
+    fn clock_done(&mut self, done: Result<ClockDone, tokio::task::JoinError>) {
+        let answered = match done {
+            Ok(done) => self.world.clock_done(done),
+            Err(error) => {
+                tracing::error!(%error, "world clock job task failed");
+                self.world.clock_job_lost().map(|ask| {
+                    let reason = format!("the world clock job failed: {error}");
+                    (ask, AdminReply::Failed { reason })
+                })
+            }
+        };
+        let Some((ask, reply)) = answered else {
+            return;
+        };
+        if let Some(command) = self.clock_admin_asks.remove(&ask) {
+            tracing::info!(request = %command.message.request, ?reply, "admin command");
+            self.reply(command, reply);
+        }
     }
 
     /// A GM chat line of another sim: runs here when the player it names is here, else another

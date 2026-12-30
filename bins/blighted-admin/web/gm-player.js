@@ -6,7 +6,7 @@
 import {
   PLACE_KINDS, bringAllRequests, coinsRequest, experienceRequest, itemRequest, layerMoveRequest, levelRequest, mapDistance, masteryName,
   masteryRankRequest, masteryRequest, placeGroups, placeKindCounts, placeTeleportRequest, questRequest, sendGmAndSay,
-  teleportRequest,
+  teleportRequest, unlockRequest,
 } from './gm.js';
 
 const PROGRESSION_URL = '/api/gm/progression';
@@ -76,6 +76,10 @@ const MARKUP = `
   <form class="gm" data-form="quest">
     <input type="text" name="objective" aria-label="objective id" placeholder="objective id" class="wide">
     <button type="submit">Start quest</button>
+  </form>
+  <form class="gm" data-form="unlock" title="As !unlock: a quest id gives every quest and achievement its requirement needs; an achievement id gives it, with the quests before it and the quest whose end sets it, and their rewards">
+    <input type="text" name="id" aria-label="quest or achievement id" placeholder="quest or achievement id" class="wide">
+    <button type="submit">Unlock</button>
   </form>
   <form class="gm" data-form="level">
     <strong>Level</strong>
@@ -312,6 +316,7 @@ export function mountPlayerControls(box, { entity, players = () => [], layers = 
     }
   });
   onSubmit('quest', () => sendBuilt('start-quest', (player) => questRequest(player, field('quest', 'objective').value)));
+  onSubmit('unlock', () => sendBuilt('unlock', (player) => unlockRequest(player, field('unlock', 'id').value)));
   onSubmit('level', () => sendBuilt('set-level', (player) => levelRequest(player, field('level', 'level').value, tops.maxLevel)));
   box.querySelector('[data-action="give-xp"]').addEventListener('click', () =>
     sendBuilt('give-experience', (player) => experienceRequest(player, field('level', 'xp').value)));
