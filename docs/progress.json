@@ -1216,7 +1216,7 @@
           "checks": [
             {
               "check": "No more rubber banding (6d508fc).",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "Every movement packet and note reviewed (findings/2026-12-24-client-body-solver.md).",
@@ -1224,7 +1224,7 @@
             },
             {
               "check": "Attack windows (2026-11-21, tests): light, heavy and charged attacks now move the server's body by their root motion, along the camera's forward and not the move keys (retail: 11 of 13 swings with a held key other than forward went 4 to 23 degrees from the camera's forward). Key-only body over 1 s, median/90th percentile: tutorial moving attacks 1.25/3.68 to 0.76/2.29 m, open world 0.56/1.61 to 0.49/1.32 m. Held-key attack chains (the client chains attacks while the key is held 2 to 7 s) start no motion yet, and near a mob retail stops about 0.78 m from its capsule, ours at 0.41 m (cause Unknown).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Ship fights 0.94 m (to-do t1).",
@@ -1232,31 +1232,31 @@
             },
             {
               "check": "A player that stands still gets the retail AFK warning with the seconds left (the rule of its game mode, or the 24 hour default of the open world), the warning ends at a move, and the server removes a player that stays still with the rejection 1630 reason 13, the client's \"kicked for being away too long\" error (was the anti-cheat kick 271 reason 5).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A game pad's left stick moves the server's body (tests only, 2026-11-17): the client sends a pad's move in the input record's scaled bytes (left stick right and forward, 128 at rest), not as key bits. The body goes along the stick's own angle from the camera yaw, and a small tilt goes slower (the posture's `MinSpeed` at a tilt of 0.2 or less, the full speed at 0.8 or more). Live before the fix, a pad player's server body stayed 10 to 20 m from the client's place: swings missed, mobs near the player did not wake, and other players saw the body at the old place. Not built: the stick's speed for a mount (Unknown).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A side dodge moves by the left or right roll, not the forward roll (2026-11-21, tests): retail side dodges went 0.89 to 0.90 of the forward roll at 0.5 s (283 dodges); our side dodges over 0.5 s 1.25/3.30 to 1.08/3.03 m, median/90th percentile, 533 dodges.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A moving jump lifts in the fourth record after the press and runs on the floor until then, as retail (2026-11-21, tests: median 133 ms in 1,867 retail jumps). The jump's length is still off: before the jump our body often sprints where retail runs, and retail slows on a sprint landing (`Land_Sprint`, 0.8), which the server does not play.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A start or a stop moves each record at the speed of the record before, as retail (2026-11-21, tests: 33 clean retail starts; a sprint stop slides 0.67 m, retail median 0.71 m); a block stop does not drift; a body that slides into a corner goes as far as is free.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A camera that comes down to the floor (the player looks up) gives the server's body nothing (2026-11-21, tests): live 2026-11-22 01:46:40 UTC a controller player stood still after a musket aim, the camera came from 7.54 to 1.88 m of the body at 0.18 m over the floor, and the server moved the body 4.4 m for the other player. That player's camera met the floor in 2,220 of 9,553 records, a keyboard player's in 16 of 20,147.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The key physics measure (2026-11-21): the fresh-start replay tool now takes the equip load from retail's own dodges, gives abilities their own class, puts the mobs in the way and warms up 4 s. Over 1 s windows the key-only body is 0.01/0.79 m (open world) and 0.06/1.23 m (tutorial) from retail. No retail ledger has controller input, so the pad numbers use a stick made from keys.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Physics leads the body and the camera only corrects small error: not done (2026-11-21). Open: attack chains, the 25 percent of retail dodge presses that start late or not at all (1,657 of 6,507; attack lock or stamina, not proven), the sprint before a jump and the landing, and walls our collision has where retail walks by.",
@@ -1264,39 +1264,39 @@
             },
             {
               "check": "A held attack key chains the next combo step's charged attack, as retail does (2026-11-29, tests only; keyboard and pad). Retail held chains of 284 ledgers line up with it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A dodge pressed outside an attack's cancel windows waits up to 700 ms after the key is let go and rolls at the next window, in the server's rule and in the body (2026-11-29, tests only; 947 of 1,070 late retail rolls came after the release).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A moving jump keeps its direction and speed in the air, and no jump starts in a dodge (2026-11-29, tests only).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The step-up, vault and mantle play their animations and the body climbs with them (2026-12-08, tests): the server answers the game's obstacle test with the client's own detection limits, so the game's climb actions start, and the body follows the action. Bug: before, the server never answered that test, so no climb animation played, and the body climbed on its own rule. Open: at one spot of a replayed live play the server saw a 0.4 m step where the client walked a slope and played the automatic step-up (9 records).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A running jump lands with the jump's sprint landing `Land_SprintV2`, as the retail client does, with keyboard and controller (2026-12-14, tests). Bug: the server sent `Land_Sprint`, the landing of a fall, and the client was pulled back at each running jump's landing (live 2026-12-14, keys and mouse). In 1,183 retail key ledgers the sprint landing after a jump played `Land_SprintV2` 3,903 times and `Land_Sprint` never; after a fall it played `Land_Sprint` 957 times and `Land_SprintV2` never. The landing keeps the timing of `Land_Sprint`: the server holds it 4 records, as retail does in 3,737 of 4,064 landings.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A running jump falls and lands on the client jump's own times (`JumpV2`: land from 500 ms, fall from 833 ms): the forward roll at the landing is gone (live 2026-12-14, keys and controller).",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "After a running jump lands, the keys move the body at the sprint's speed, with keyboard and controller (2026-12-14, tests). Bug: the server body still ran an old copy of the `Land_Sprint` clip for 23 records after each landing, so its speed fell from 5.5 to 2.9 m/s in one record (6.3 to 2.9 on a road) and swung for 0.8 s; the client was corrected after each running jump (live 2026-12-14, keys and mouse). In the game data the jump's landing hands over to `Sprint` at 133 ms, before that clip's motion starts at 433 ms. In 776 retail sprint landings after a jump the median speed never went under 4.3 m/s. Over 25 records the server's gap to retail goes from 0.67 m to 0.22 m (1.24 m to 0.25 m on a road).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A running jump onto a higher floor (a rail top) lands with the sprint landing of its keys at the client jump's `AllowLand` (500 ms), straight and diagonal, and runs on, with keyboard and controller (2026-12-14, tests). Bug: the server's `Jump` row opens the diagonal landing only at 933 ms, so it held the jump to 800 ms, its body stood still on the rail, and the client was taken back into the jump 5 times (live 2026-12-14, keys and mouse, a jump over a stair railing). The sprint landings' clips have no root that moves, and the server stood the body in them; in 1,183 retail key ledgers the body ran on through them (679 `Land_SprintV2` starts at 5.25 m/s, slowest 4.26; 48 diagonal starts slowest 3.80).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A replay of the live rail jump (2026-12-14, a jump over a stair railing; 47 records of the client's keys, view and camera) lands with the sprint landing by the record the client landed and never goes back into the jump, with retail's correction limits (2026-12-15, tests). The test fails on the build before the fix (the body stood still on the rail in the jump and landed 9 records after the client, with no sprint landing) and passes on the fix.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-14): falling off a rail edge, the client touches the edge and plays `Land_Soft` (it brakes), then falls again; the server never touches the edge and falls at full speed. The gap grows to 0.8 m in the air and snaps back at the landing roll (up to 1.0 m). Retail does the same touch at edges (79 of 979 `Land_Soft` starts from a fall). Why the server's body misses the edge is **Unknown** (the client's capsule and edge rule).",
@@ -1320,7 +1320,7 @@
             },
             {
               "check": "A jump into a ledge finds the climb along the keys, as the client does (2026-12-09, tests, also on the real level). The client looks for the climb along the way the keys ask for, takes the top 1 m ahead and the edge at that top. The server looked along its slide down the wall, so it missed the climb and the client was pulled back. Of the client's air climbs in a live play, the server now finds most at its own place; the rest come from a place gap before the climb.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Not done: the zero lunges of some held great sword chains (no body or mob in the way).",
@@ -1328,99 +1328,99 @@
             },
             {
               "check": "A body no longer walks into the terrain at a rise higher than the automatic step-up (2026-11-30, tests only). Bug: it took the step's ground-plane move at its old height, so a player on a steep slope stood under the terrain (test server 2026-11-30 05:46:18: 1.05 m under it at 8213.9 4979.8). A structure that low is still passed as before (the beach rocks of the retail captures). The real-level walk up that slope did not repeat the finding, so the fix is Inferred from the code and a test of a terrain step.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The server alone places the player body: by the keys, the actions' motion and the level floors, with no step toward the place the client camera gives (2026-12-01, tests). The option that switched it was removed on 2026-12-09: the server alone places the body now. Not done: on 2026-12-01 the body was more than 0.5 m from retail's place in 16 to 25 of 100 one-second windows of the retail replays (9 to 14 with the camera), most in attacks, jumps and dodges. Each case where a client would be pulled is a log line.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The client and the server's body stay together (2026-12-01, tests; live play open). The server alone places the body. A first way, played live: the server numbered a player's own states with the client's input record, as retail does, so the client corrected itself; the body stayed within 0.01 to 0.13 m, but the client played its newest inputs again at each own state (a cast, the sheathe, the loot window and the idle pose started over). So the numbering is as before, and each time the body comes to rest after a move the server gives the client the body's place. Not done: the own states must match retail's in every part before the retail numbering can come back.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player whose attack plays on the upper body (a staff's or a gauntlet's cast) goes at the combat walk with no sprint, as the client does (2026-12-01, tests). Seen in a client trace: the client went 3.3 m/s through its casts where the server's body sprinted at 5.5 m/s.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The frame time of an input record is cut to the longest frame of the input, and a client whose frame times run ahead of the server's clock is written to the log (2026-12-01, tests). The server does not act on that line yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The player's own client gets the time into each upper-body animation while it plays, as retail (2026-12-01, tests): retail sent it in 8,404 own states of one capture, with the start of a cast, a draw, a sheathe or an aim, then in each state with a new time, and with the end. Before, the own client got it only with the start; other players' clients already got it. This is one of the differences between retail's own states and ours that a field-by-field compare of a retail capture found; the movement accuracy, the stamina segments and two flag fields that retail also sends to the own client are not sent yet. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The server alone places the player's body: the camera gives it no place (config, 2026-12-01; since 2026-12-09 the sim has no camera body at all, and the old config key `player_body_from_camera` makes it refuse to start). Played live once without the camera body: standing still the client made no correction; sprint, crouch and crawl speeds were the same on server and client, starts and stops within about 5 cm, the largest gap in a fight 0.2 to 0.4 m. Open, seen in the same play: the animation states of some actions differ from the client's own and show as flips (a crouch with a drawn weapon, a kneeling ability, abilities whose later steps the server does not send).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The sheathe key, a weapon key and the swap key start their sheathe or draw in the key's own input record (2026-12-02, tests). A client trace showed the client playing them at once and dropping them 60 ms later, because the server's state of that record did not hold them yet: the weapon came out again after a sheathe, and a draw played twice. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An action the client names goes back to it with its animation state when that state is not the one the server sent last (2026-12-02, tests). A third traced live play showed the cause of the banding after attacks: the server sent the stand or the run that follows an attack with no state, the client kept the server's copy in the attack's state, and with each server state it played the attack again, at rest for 2 s and through the run after an attack. In 1,214 retail captures 44,440 of 44,869 such starts carried the state, and 33,058 of 33,845 starts in the same state carried none. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The flail's sheathe of a standing player ends 400 ms after its start (2026-12-02, tests; the time is inferred from one client trace). Before, the server ended it at 534 ms: the client's own play was over by then, it took the server's state, played the sheathe again from the middle, and the weapon stayed in the hand. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A move the client names after an attack runs on as a move (2026-12-02, tests). A traced live play showed the server treating the named sprint start as an attack: 34 input records later it sent the strafe as the move after the attack, and the run and the strafe flipped until the stop. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The reload of an aimed shot plays on when the aim is let go, and the second slot ends after it (2026-12-02, tests; the end time is the hip shot's, inferred). Before, the server ended the slot at the release; the client played its reload on, and started it again with each server state for as long as the player stood there (a musket, live: stuck in the reload for 8 minutes). In 1,214 retail captures 1,033 of 1,249 musket reloads went on to their second step. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "While a shot or its reload plays with no aim, the player moves in the weapon's strafe at the combat walk pace (2026-12-02, tests). Retail sent the musket's strafe with its reload; the server sent the sprint start, and the client flipped between the two. The staffs' casts take the pace but not yet the strafe. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The steps of a shot (the reload, its second step, the aim again, the end) go out in the server state nearest their time (2026-12-02, tests). Before, each went out one state late, 33 ms: the client had started its reload, took the late server state, and played the shot a second time with its sound (a musket, traced live). The slow strafe under a shot now ends when the reload is over, not at the later end of the slot. The timed steps of abilities still go out the old way. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "After a gun's reload with no aim the server tells the client that the weapon is loaded (2026-12-02, tests): it clears the slayer marker about 1.2 s after the reload's start, as retail does (seen in 1,214 retail captures). Before, the server never sent it without the aim; the client kept its \"reload needed\" mark, and every server state it took after a musket shot started the reload again (803 of 963 take-overs in one traced live play). A reload cut by a dodge, a jump or an ability still leaves the mark set. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The steps of a shot count the client's own input records, not the server's clock (2026-12-02, tests). The client plays a server state of input record N against its own animation of record N; a step timed on the server's clock could fall one record late, and the client then played the shot a second time (a musket, traced live). Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A move whose start an attack or a full-body ability held back starts with its start, not with the strafe, and the flail's back dodge plays its own animation (2026-12-02, tests). A rule of the same day that made a side key alone strafe with a drawn weapon was wrong and is removed: the client plays the strafe only as the short restart and then the sprint start, as the server's restart already did (a traced live play showed 56 corrections from that rule). When the inventory opens, a move or a stop that played ends in the stand at once; before, the server kept the stop for as long as the inventory was open (102 corrections in one traced play). The gap between two aimed shots counts the client's input records; before, the server counted from its own state, about 70 ms late, and the client played a fast second shot twice. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The server takes the animation number of a player's stand, start, run, strafe and stops from the game's own data, as the client does (2026-12-02, tests on the real tables): the client's player script is compiled into the game program, its 5,059 animation recipes were read out of it, and a rule over the animation databases, the tag priorities and the recipes gives the number for an animation name and a tag state. Each recipe also carries the exact tags it is for (one bit per tag in its code), so the rule is an exact match: of the animations of a name whose tags the player's state all holds, the one with the highest tag priorities and the most tags. In 49 of 49 cases taken from traced live plays the rule gives the number the client played (the flail with a shield, the musket, the bow, the void gauntlet, no weapon; standing, crouching, prone). The moves also take the tags a running ability sets (Shooter's Stance kneels). Every other animation the server sends (attacks, aim, shots, reload, draw and sheathe, dodge, ability steps) is still chosen by the capture-made table, but its number is now re-picked for the player's own state: the same animation name with the weapon, shield and posture the player has. Which animation plays when is still the server's own logic, not the game's script files. Not yet played live. This describes the code before players ran the client's compiled Slayer script.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The inventory's pose stays while the inventory is open (2026-12-02, tests): the weapon the open inventory puts away plays no sheathe in the inventory's slot. Before, that sheathe made the client leave and open the inventory again, six times in three seconds in one live play. Open: the sheathed stand still goes one state after the inventory's pose. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A crouching or prone player with a drawn weapon plays the weapon's own animations (2026-12-02, tests): the server now knows what 4,357 of the client's 5,059 animation numbers play (a fragment of the animation data and its tags) and takes the weapon's own option for a crouch, a crawl and the change of posture. Before, it sent the ones of no weapon, and the client flipped between the two. Open: a flail with a shield and 702 numbers that are not named yet; the standing and moving sets of a drawn weapon still come from the mined table. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A crouch or prone toggle shows in the state of its own input record, and a crouched back move plays the crouch's strafe (2026-12-02, tests). A second traced live play showed the night's fixes holding for a musket's sheathe and draw, a flail's draw and the inventory (no revert), and these two left over. Open, seen in the same play: after attacks and abilities with a drawn weapon the client moves in its combat mode (strafe animations) and the server sends the run; when that mode starts and ends is not known yet. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player who moves while a staff's or a gauntlet's cast plays moves in the strafe animation until the cast ends, as the client does (2026-12-02, tests). Before, the server sent the sprint start and the client pulled back to it at each server state.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A stand-up from prone while crawling plays the game's moving posture change, and so do prone to a crouch and a crouch to prone while moving (2026-12-02, tests). The game's own scripts pick that change when the player sprints, and the crawl counts as a sprint; before, the server sent the still stand-up and the client pulled back to it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Going prone puts a drawn weapon away (a rifle stays out), and standing up draws it again, only by the game's own action lists (2026-12-06, tests): the prone actions put it away, and `Unsheathe_MainHand_<n>_UB` draws it after the stand-up. The server's own put-away for prone is gone.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Players run the client's compiled Slayer script on the server (the CAGE action lists are for mobs and NPCs only). Proven in play (2026-12-23): movement got much better with the switch.",
@@ -1428,27 +1428,27 @@
             },
             {
               "check": "A standing player gets the client's stand and then its run when a move key is held.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A walk stop ends on the stop's own exit mark, a held move key keeps the run going without a restart, and the walk, run and sprint tags change while moving, as the game's lists do.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The move stick and the move keys are read as the lists test them (direction and strength), and the player's own settings (strafe lock, attack facing) come from the client's settings message.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The action-list runner starts actions in passes, as the client's controller does (2026-12-03, tests and an offline replay of a live try): an action that lost the body to another in the same record tries again over it, up to five passes. Seen in a client trace: at the first record of a move key with the weapon away, the client plays the sprint start, not the walk start. Replay of that try: the runner holds 189 of 699 of the client's own first-layer plays (172 before).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "In the runner, a weapon that the game's own scripts put away (an interaction, a move to prone) stays away until the server's drawn state changes (2026-12-03, tests). Before, it came back at the next record, so the script's own draw never ran, and its tag ended the block at every record.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An upgraded ability plays its upgrade animation (for example the great axe upgrades).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Live check of the player's animations against the client: rollbacks while running, the stop, the sheathe and each weapon's attacks and abilities. The first try (2026-12-03, before the Slayer script) was worse than the capture-made rules.",
@@ -1456,47 +1456,47 @@
             },
             {
               "check": "The server's body follows the client where the playtest of 2026-12-03 pulled it back (tests only): a key held through a light charges the next combo step at the link, and a charge the client names starts its charged attack in the next record with its root motion, as the retail server answers it; a dodge drops a buffered attack (the game's `Dodge` clears the attack inputs), so a back dodge no longer lunges forward; no body roll while the stamina refuses the dodge.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Fire staff: with the attack key held after a cast the next charge starts at once, as the client does, so the held heavy no longer flickers (2026-12-03, tests and the replay).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A hatchet heavy held while Berserk lasts holds the body in its charge, then plays its own lunge (2026-12-08, tests and the offline replay). Before, the body slid about 5.5 m/s forward through the whole heavy: Berserk's cooldown action counted as an ability that owned the attack key, so the server dropped the attack keys. An ability action that plays no animation no longer owns the attack key.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Fire staff block: the block stands and walks in the staff's blocking animations, as the client plays them (2026-12-03, tests and the replay).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A drawn weapon's back move ends in the short stop the client plays, and a move under an ability that holds the strafe (Flame Thrower) stands at once, so the flame's end shows at once (2026-12-03, tests and the replay).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Bow Q (Penetrating Shot): its aim walks in the aim's own strafe and stand at walk speed, also with the right mouse held (2026-12-03, tests and the replay).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Bow R (Splinter Shot) without the right mouse sends no aim layer, so the client keeps its own (2026-12-03, tests and the replay).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Ice gauntlet: a press during a cast counts for the next cast only inside the cast's buffer window, and quick taps cast one light per window, as the client does: no double shot (2026-12-03, tests and the replay).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Fire staff F (Burnout): the dash and the stop are sent as retail sent them, and the ability ends on retail's time, so the client no longer dashes on (2026-12-03, tests and the replay).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Hatchet: without its aim point the right mouse blocks as the client does; with it the aimed throw throws a hatchet that hits; a tap inside a light starts no new light; a move key takes the body from a full-body ability at its transition mark (2026-12-03, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Other players see an attacking player face where it lunges, and a stick barely off its rest turns nothing (2026-12-03, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Live check of the 2026-12-03 animation fixes with the client trace (fire staff, bow, ice gauntlet, hatchet).",
@@ -1504,11 +1504,11 @@
             },
             {
               "check": "Authoritative movement and locomotion sync fixes from live traces (2026-12-05, tests and offline replay): sheathed and drawn Sprint_180 turns (slayer turn_180 + 11-tick root-motion curve, including across brief <=6 tick Nav_Stop gaps and sheathed 3-tick Nav_Stop + 1-tick Strafe CanTransition floor), 2D velocity turning (42/84/25 m/s^2) and reversal angle threshold (`dot < -0.85`), mid-dodge steering (0.10/tick from 0.167 s), post-dodge reversal braking (25 m/s^2), sheathed post-dodge camera-yaw 20 m/s^2 2D velocity blend and post-dodge/post-landing Sprint yaw snap, fast-dodge 0.500 s end with zero-speed no-key stop and back-dodge-to-forward sprint velocity reset, actionlist jump press/hold bits ((6,7)/(6,27)), mid-dodge jump block, JumpDelayTimer (0.20 s / 6 ticks), mid-air steering (100 deg/s yaw + liftoff/key blend), 30-deg Land_Sprint angle guard, post-step airborne/lifted read for zero-lag landing, dodge clearing active weapon-unsheathe layer 1, 6-record JUMP_LIFT_RECORDS, Exhausted slayer tag (1360/1296), weapon-swap Sprint timer preservation, Prone-to-Stand 23-record settle and prone yaw turning (0.20/tick), BackNav dodge.none entries across all stances, and Ice Storm tick-0 Aim idle / Incinerate 633 ms loop 3707 / Flame Thrower-to-Incinerate L1 clear & Nav_Stop stand fixes.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A game pad with its strafe camera option on strafes with a drawn weapon as the keyboard does, so a side sprint reversed after a short stop plays the sprint 180 turn (2026-12-08, tests). Bug: before, the pad's body always turned to face where the stick pointed, so the turn's direction test failed and the server kept the stop. With the option off, as in an unchanged client, the stick still runs the body where it points.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Live check of the game pad strafe fix with a pad and the strafe camera option on.",
@@ -1516,67 +1516,67 @@
             },
             {
               "check": "Live replay rollback fixes for drawn fire staff movement (2026-12-05, tests and offline replay): a short same-direction restart chooses Sprint or Sprint_Start from server body speed, a side-sprint reversal across a short stop brakes from the reduced speed before the 180-turn push-off, and a diagonal jump plays the game's diagonal JumpV2 sequence. Open: the Nav_Stop run or sprint variant, a one-tick dodge press during jump wind-up, the sprint landing transition, and heavy-aim movement. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Bow aimed shot after a release (2026-12-05, tests and offline replay): when the attack key is not held, the reload now returns the upper body to the bow aim hold instead of the draw, as the game's action list does. The live replay measurement no longer counts normal own-state echoes as new animation starts. The newest replay still scores worse than the live sim: open aim-layer, hatchet, musket, stairs, ability, and bind-warning defects remain. Not yet played live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Rollback fixes from the 2026-12-06 playtest (tests and offline replay only): while an ability's sprint delay is on, the moves stay in the strafe as the game's sprint list says; a back move let go with no weapon plays the run or walk stop by body speed before it stands, as retail does; a jump landed with no move key plays the stance's own still landing from the game's script; Ice Storm casts on its second press again. Open: live check of these fixes, the void gauntlet's attack-action strafe (the client's rule is not known yet), its upper-body attack sequences, a one-record offset on some starts, and the sprint delay of basic attacks.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The runner walks the lists a second time in a record in which an action started, so a crouch answers in the record of its key, as in retail captures (2026-12-06, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An animation's time counts the record that started it, in the client's exact frame times: a musket's shot, reload and ready windows end in the same records as in retail captures (2026-12-06, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An action counts as an ability use only when it moves, costs mana, needs or starts a cooldown, or uses an ability the character holds; basic attacks do not (2026-12-06, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A cooldown that an action starts counts for the rest of its record, and a new ability use has no placed spell for the rest of its record: Shooter's Stance starts once, and a second Sacred Ground aims and casts at its click again (2026-12-06, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A hit counts for one record only, as the game program does at the end of each animation update: one light hit plays one upper-body shake, which ends 16 records later as in a retail capture (2026-12-06, tests). Before, a hit that landed during a shake started a second one after it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The sheathe key shows the idle with the weapon away in its own record, as in 87 of 89 retail presses (2026-12-06, tests). Before, it came 13 records late. No recorded live play has a sheathe press, so the offline replay cannot check it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An action whose stop condition holds ends in that record and does not start again until the next record, as in the client's action update (2026-12-07, tests and offline replays). Before, the void gauntlet's tired idle stopped and started again in the same record, so it went on after the bar was full.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Stamina, mana, grit and health tests compare as the client does, within its smallest float step (2026-12-07, tests): the tired idle starts only at an empty bar and ends in the record in which the bar is full, as in the client. Before, it ended one record early and started at a bar below 0.5 %.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The action lists hold every cost and cooldown row that any of their conditions tests (2026-12-07, tests and offline replays): a held fire staff attack goes on to its heavy cast, as in retail. Before, the heavy never came, because no list held its cost row.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "242 more animation sequences of the game program are linked to their action, so every sequence that retail clients played with no link before has one now (2026-12-07, tests and offline replays).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A playing animation keeps its row when its tags select no row of it, as the client: a walk stop plays its own row to its end (2026-12-07, tests). Before, it took the first row of the name and ended at 333 ms.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Only a loop on an animation's first layer makes it loop (2026-12-07, tests, offline replays and 1,221 retail captures): walk stops, dodge rolls, turns in place and some landings whose hand or pose layer loops now end at their length, as their retail plays do. Before, a void gauntlet walk stop held until another state cut it. Not checked: 8 dodge posture changes (no retail play).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A walk stop, a turn in place, a pose change and a sheathe go to the next state 200 ms before their length, as in retail (2026-12-08, tests with keyboard and controller). The game's own test of an animation's end is done 0.2 s early when the action list names no other time; the server read that as 0 and waited 6 records too long, so the hatchet and great sword sheathes stayed until a move key. The sheathe part was the earlier player code; its test went with it in 1371572a. Test: `a_run_let_go_goes_to_the_idle_two_tenths_before_the_end_of_the_stop`.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A weapon key from a sheathed hand plays the weapon's own stand and draw in the record of the key, as the client does (2026-12-08, tests with keyboard and controller). Before, the server played the empty-hand stand and draw in that record and the weapon's in the next, so a draw with a quick turn or dodge corrected the player. Test: `a_weapon_key_draws_with_the_weapons_own_moves_in_its_record_with_keyboard_and_controller`. Earlier player code: its code and test were removed when players moved to the client's script (1371572a).",
@@ -1596,7 +1596,7 @@
             },
             {
               "check": "The offline replay compares only the client's own animation states (2026-12-07, tests): a record that holds a state the client took from the live server shows that server's choice, and so does a play with no new input after it (the client runs a taken animation on that server's time), so neither is compared. Before, about three quarters of the compared records of two recorded plays set a replayed server against the old live server, not against the client.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The action-list runner reads the game's virtual inputs as the client does (2026-12-07, tests and an offline replay of a live play, keyboard and controller): an attack key counts for an action list only when the list's own condition for that input can hold, so a hatchet throw aim no longer starts a light attack, and an attack key that is only held after its release no longer fills the next-attack buffer. When the client names its next action in its input record and the game's action lists allow that step from the server's state, the server takes the client's step. Tests: `the_attack_key_s_virtual_input_is_off_in_a_throw_aim_with_keyboard_and_controller`, `a_proposed_step_near_its_clip_is_taken_and_one_the_rules_rule_out_is_not`, `a_proposed_action_starts_only_where_the_grid_lets_it`, `the_virtual_input_lists_give_their_named_conditions`. Earlier player code: its code and test were removed when players moved to the client's script (0dc94df3).",
@@ -1620,7 +1620,7 @@
             },
             {
               "check": "An animation variant needs the tags of the animation it is built on and its own tags (2026-12-07, tests and an offline replay: fewer missed void gauntlet starts). Test: `a_sequence_built_on_another_needs_that_ones_tags_and_its_own`.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the void gauntlet blade heavy moves the client about 3 m forward; the server body stays still, so each blade heavy pulls the player back. Cause: the server has no motion for the blade attacks (they are ability animations, not in the attack table). Next: mine the motion of every action-list animation that moves the body.",
@@ -1636,11 +1636,11 @@
             },
             {
               "check": "With the base layer's `Idle` and no movement key the body stands at once, as the client's own records show (2026-12-08, tests with keyboard and controller). Before, an aim that cut a stop slide to `Idle` slid on 0.16 m and the client pulled it back.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A climb onto a town wall starts from the ground as on the client (2026-12-08, tests only). Bug, live 2026-12-08: one point of the server's check for room on the wall's top fell in a thin crack of the level collision, so the server jumped first and climbed one step late from the jump: the hands reached too high. That wrong jump also left a forward-move mark on the body, so after the landing at sprint speed the server could start no sprint and held the player in the run start until W was released. Fix: the room check looks along the wall's face into the wall, as the client's code does. Open: a live check.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-08): a dodge at the end of a life staff cast twitches. The client rolled back (`Dodge_Roll_Fast_BackNav`) with the forward key, the server rolled plain, and the server also kept the cast on the upper body during the roll. Why the client chose the back roll is not known yet.",
@@ -1648,23 +1648,23 @@
             },
             {
               "check": "A recorded retail play is sent to our server byte for byte, and our answers are set against retail's field by field, with no server code in the judge (2026-12-08, tests: five retail recordings rebuild byte for byte). Open: the first live run could not be judged, because the slayer layers differ at the start.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An animation mark inside a record (such as the dodge roll's `CanTransition` at 500 ms) moves the next action on one record later, as the client's frame order does: its action update reads the clips of the controller update before (2026-12-08, tests with keyboard and controller). Live 2026-12-08, client trace: the client ended 40 of 41 dodge rolls one record after the server, into a sprint or a strafe; the sprint landing to the strafe 5 of 5.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The upper-body slot is empty while the body plays death, swimming, mounting up or a station, and in a stun loop, and its rest comes back after (2026-12-08, tests). Live 2026-12-08, client trace: the client had the slot empty in 169 of 169 records at a crafting station, and the server's rest there pulled it back; a census of retail own states shows the same states.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The upper-body slot's rest starts again when the body starts an attack, a dodge, an ability, an emote or a gather, and keeps its start through runs, sprints, stops and idle, as retail (2026-12-16, retail bot; a retail count of every own state, 97 to 99.9 % for each of these). Hatchet window: missing 39-42 to 22-23; sword: 55-57 to 31-36.",
-              "proof": "bots"
+              "proof": "none"
             },
             {
               "check": "A mantle climbs in the time of the clip that the action lists play (`Mantle_Low` or `Mantle_High`), not by the body's own height rule (2026-12-08, tests with keyboard and controller). Live 2026-12-08: the client and the action lists climbed a 2.37 m town wall with the low clip, the body in the high clip's time.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A mantle moves the body as retail climbs did (2026-12-09, tests with keyboard and controller). Retail own climbs (60 low, 40 high) rose the same share of the wall in each record and went on by the clip's own root motion; the speed of the press went on for the first three records only. The server now reads the clip's root (`unarmed_mantle_low`, `unarmed_mantle_high`) and that rise, and the climb ends where the action lists end the mantle, with the body on the top. Before, the server rose evenly over half a second (live 2026-12-09: 0.14 m a record where the client rose 0.4 m), so the client was pulled back at the start, and the server ended 0.5 to 1.1 m past the client and fell off the top. Tests: `a_low_mantle_rises_and_goes_on_as_retail_climbs_did`, `a_mantle_ends_where_the_runner_ends_its_action_on_the_top`. Earlier player code: its code and test were removed when players moved to the client's script (7a1b56b4).",
@@ -1684,15 +1684,15 @@
             },
             {
               "check": "A step that a transition clip starts, whose fragment retail never started, plays in the layer state of the action that started it (the musket stance aim; 2026-12-08, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The unstuck kneel holds the body still while the move keys are held, as retail did (2026-12-08, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A body in the air lands only on a top near its feet, not on a stone top more than a step above them (2026-12-08, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-08, client trace): after a bow hip shot the server walks with the hip aim walk and the client goes back to the plain walk in the same frame. Cause not known yet.",
@@ -1732,11 +1732,11 @@
             },
             {
               "check": "Reading a note or talking keeps a sheathed weapon away; the inventory and prone draw it again (2026-12-09, tests), as retail.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A jump shows its jump through an early fall and goes to the fall about 1.5 s after it starts, as retail (2026-12-09, tests). Retail own jumps went to the fall 1,516 to 1,551 ms after the start (230 of 230); the server sent the fall at about 0.5 s and took the client over to it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Walking off an edge: ours starts the fall up to 7 records before the client; not done. Live 2026-12-09: the client body dropped from the edge at once, but its fall animation came up to 7 records later. The client's ground test sits in the closed physics library: Unknown.",
@@ -1752,39 +1752,39 @@
             },
             {
               "check": "A fall that stops a sprint, a sprint start or a forward strafe plays the forward fall in its first record, as the client did in 8 of 8 live falls (2026-12-11, tests with keyboard and controller). The new action picks its animation before the stopped action's exit takes its tags off.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player with a shield plays the shield's own draw, strafe, sprint and charge animations (2026-12-11, tests with a sword and a flail, keyboard and controller). Live 2026-12-10: the server never had the shield tag and the client snapped back to the plain animations; now the server's animation numbers match the client's.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "One source moves the body in each record: an attack, a dodge, a jump or a sprint landing holds it, and the animation's own motion moves it only when nothing else does (2026-12-11, tests). The great sword's burst no longer slides with the back key.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player whose inventory just closed moves with its client at once (2026-12-11, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The sprint turn of 180 degrees slides by its own animation's motion from the game data, not by a typed curve (2026-12-11, tests with keyboard and controller; same fit to the live records).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A game pad's stick pulled back at a sprint plays the 180-degree sprint turn, as the keys do (2026-12-14, tests only). The game's stick test measures the stick against the body's own way. The server measured it against the way other players see, which a pad turns to the stick at once, so in a test server play the turn never played for a pad (none of 2,415 records with a tilted stick). A pad's record now reads the server body's own way. The keys are not changed.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A game pad's stick turns the run at the keys' turn rates (2026-12-14, tests only). Before, a stick turn changed the server's velocity in one record (136 degrees in a test server play).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A sprint is stopped only when the stick drops under 0.84 and no move key is held, with keys and with a game pad (2026-12-14, tests and a replay of two retail pad runs). Before, the sprint input mode branch of the sprint-to-move rule let a stop in on most sprint records; retail never took it. Why retail does not take it is unknown.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The 180-degree sprint turn runs the new way once its animation has turned the body round (2026-12-14, tests). Before, the body followed the animation to its end and stood still. Open: retail gains speed about twice as fast in the turn.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A game pad's charged heavy attack sends retail's state and sequence (the rapier, 2026-12-14, a test server play against 10 retail keyboard heavies after a charge). Open: the server's lunge runs about one record behind retail's (about 0.3 m during the lunge), with keys and with a pad.",
@@ -1792,7 +1792,7 @@
             },
             {
               "check": "The player's own state goes twice each tick, as retail (49 to 60 a second in 10 retail ledgers), and the input throttle bit goes when it changes (2026-12-11, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-10): about 56 pull-backs in sprints, charged attacks and sprint turns wait on one client fact: where the client adds its kept speed to the body's move. The client stores and slows that speed each frame (found), but the code that reads it has no C text in the sweep.",
@@ -1808,19 +1808,19 @@
             },
             {
               "check": "A sheathed side sprint reversed after a short stop slides from the record after the new side key, as the client does, whatever the number of stop records; a game pad stick held to the side slides as a side key (2026-12-11, tests with keyboard and controller).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A step-up of a walk with no jump key (`StepUp_Automatic`) climbs the body along its way onto the top as the jump's step-up does, and a landing (`Land_Normal`, `Land_Soft`, `Land_Hard`) brakes the body to a stand while the keys are held, as the client does (live 2026-12-11 trace; tests, keyboard and controller).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The body stands where the round bottom of the player's capsule rests on the floor, as the client's does: higher on a slope, a roof and a stair's nose than the floor under its centre, never on a rim that lifts it more than a plain step over that floor or stands over its bottom sphere's centre, nor on a terrain slope steeper than 70 degrees (recheck 2026-12-11: 71,811 retail places of 60 ledgers stand within 0.01 to 0.04 m of it in every slope bin; the live stairs, rock and roof places within 0.02 m; tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A mob's body stops the player only where its capsule meets the heights of the player's capsule: mobs inside a house no longer hold a player on its roof (live 2026-12-11 roof pull-backs of 0.4 to 0.95 m; tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "In a sanctuary (a town, an outpost, a spirit shrine) no mob's body stops or pushes the player, as on the client (2026-12-26, tests only): the client skips each touch of a body whose sanctuary flag is set, and the server sends that flag.",
@@ -1828,15 +1828,15 @@
             },
             {
               "check": "The body of a four-legged creature lies along it, as the client's: 150 of 925 creature capsules lie along the body (`m_axis`, `m_height`), and the player's stop, the mob's own step stop, the swing reach and the hit tests now meet it along its whole middle line, not only a circle at its centre. Live 2026-12-12: the client stopped a mount 1.91 m from a standing earth wolf that faced it (head on 1.97 m with the lying capsule) and the server, which met only the circle (1.47 m), pulled the client back up to 1.5 m (tests; needs the creature table rebuilt).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The level's rocks, roofs and ledges stop the player's capsule in the live sim as in the tests: the ground among the mob bodies lost the level's solids, so the head room and capsule tests found none, and the body walked in under a rock's top and then snapped up onto it (live 2026-12-11 and 2026-12-12: mountain climb rollbacks and a 2 s slide loop, a cliff snap of 1.26 m, a house plot entered 1.1 m deep, the body walking freely in rocks after an unstuck). A body set down in a rock walks out of it but goes no deeper (tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A walk at a solid that meets the player's capsule under the wall test's height (a table's or a rail's edge or a sloped plank, open under it) walks up to the solid and slides along it, and the standing shape fits all the way: before, ours walked on until the standing shape no longer fitted and the inventory screen closed at once (live 2026-12-12; tests, one on the real level). A face too steep to stand on also may not cross the capsule's round bottom under the plain step, unless it is a step's face: at a 71° face the stop came 0.06 m past the client's and is now 0.015 m past it (tests, one on the real level).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-12): at a face 71° steep the client's round bottom middle stays 0.417 m off the face where ours reaches the radius 0.41 m, while retail bodies stand 0.409 m from upright walls; with our feet 0.011 m over the client's there, the stop is 0.015 m past the client's.",
@@ -1848,19 +1848,19 @@
             },
             {
               "check": "After a short sprint stop, a side U-turn waits for the stop: the sprint 180 starts in the record after the stop's `PreventNav` time (100 to 133 ms) has passed with a move key held, and the body slides from that record (2026-12-16, tests and the retail bot). This is our rule, measured on a retail run: it fits 100 of 101 retail side turns; the client's own code for it is Unknown. On the retail bot's movement block the missing starts fell from 42 to 45 to 37 to 38, and the extra starts from 23 to 24 to 17. Not played live yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A sprint stop with a move key held brakes at the client's ground deceleration (20 m/s²), with every weapon, as retail's stops do (18 to 20 m/s²) (2026-12-16, tests). Before, it braked at the key entry's 40 (12 for melee), so the body stopped near zero and the U-turn could not start. Not played live yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A sheathe of a one-handed weapon with a shield plays the shield sheathe animation that the client plays (2026-12-12, tests with keyboard and controller, standing and moving). Before, the server played the plain sheathe over the client's, so the player saw no sheathe (live 2026-12-11 and 2026-12-12).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A sheathe moves the weapon model out of the hand on the player's own screen (2026-12-13, tests; live 2026-12-13: a player sheathed and drew a one-handed sword and shield, and the weapon went away and came back). The sheathe's upper-body state now ends in the record the sheathe action ends, as in retail's put-aways (12 records for the sword, 24 for the great sword). Before, the server kept it 6 records longer, the client took its own state back in each of those records and replayed the sheathe past the point where the weapon moves, so the weapon stayed in the hand. Live check open.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "A sheathe of a flail with a shield ends at the time of the animation the client builds it on (2026-12-14, tests with keyboard and controller, standing and moving). The client builds the flail and shield's sheathe on the plain one-handed sheathe (600 ms), not on the flail's own (800 ms). The server timed it by the flail's own, kept the sheathe for 18 records where the client kept it 12 to 14, and the client replayed the sheathe in each of those records, so the flail stayed in the hand (live 2026-12-14). Test: `a_flail_with_a_shield_sheathes_in_the_time_of_the_row_it_builds_on`. Not played yet. Earlier player code: its code and test were removed when players moved to the client's script (1371572a).",
@@ -1868,23 +1868,23 @@
             },
             {
               "check": "The auto traversal option (2026-12-12, tests with keyboard and controller): with the option on, a walk into a fence or a step vaults or steps up with no jump key, as the retail client does. Before, the server ignored the option and each auto vault pulled the player back.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The inventory puts the weapon away and gives it back only through the game's own inventory actions, so a block after the inventory keeps the shield animation (2026-12-12, tests with keyboard and controller). Before, the server's own draw at the close removed the weapon's stance, and every block after it played the plain one-handed block (live 2026-12-12).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The body crouches and goes prone only when the game's own crouch and prone actions allow it (2026-12-12, tests with keyboard and controller). Before, a crouch key pressed with the inventory open crouched only the server's body, and the player ran at the crouch speed, 2.5 m/s, for minutes (live 2026-12-12).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open world jump pads: a player who stands on a pad (its detection sphere, 1.4 m or 2.25 m) holds the pad's effect, and a jump pressed there goes higher or farther, as the client's own jump script scales it by the effect the server holds, with keyboard and controller; a player beside the pad jumps as before. Capture the flag pads use the same rule.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A running jump on a high, super or long pad flies as retail's: each of its first 33 records lies within 0.05 m of the retail server's height (two retail captures). A client that only says it is on a pad jumps as usual.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Jump pad flight compared with a shared retail capture of a pad jump.",
@@ -1892,51 +1892,51 @@
             },
             {
               "check": "A run off a ledge no longer plays the land sound in each record of the fall: the server's own states now clear the floor bit while the body is in the air and set it again at the landing, as retail does (live 2026-12-12: the client took the server's fall over in each record and started a landing each time).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A short run let go in its sprint start now stops with the stop clip, and the body slides on in it as the client's does; before, the server went to the idle at once and held the body still (live 2026-12-11: about 0.3 m of slide per stop).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An open inventory (or another screen that plays an upper-body clip) keeps a running body at its pace, on foot and mounted, with keyboard and controller: an action list entry that reads another layer's clip gives the body no step (live 2026-12-12: the body stood and the client was pulled back after the close).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Closing the inventory while running does not stop the run (2026-12-13, tests). The client sends the close again for about 1.8 s; each repeat held the camera again, so the server read a wrong body turn and stopped the run for about 8 records at a time. Now only the first close starts the 700 ms camera hold. Live check open.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The sim's debug log names each change of the capsule sizes that fit where a player stands, with its place (2026-12-17, test). The inventory and storage (`Inventory_UI`, `ResizeType` `Default`) and a gather (`Gather`, `Crouch`) start only where their capsule fits. A Discord report (16 Dec, a self-hosted server on d762cdde): the inventory and storage closed at once and no gather started, on flat ground too, while moving worked; the same build works on the test machine. The cause on that server needs its debug log.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A move the server refuses while the body is in the air keeps the fall going from the kept place at its speed, with keyboard and controller (before, the body stood and the client took the fall and the landing over in each record).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An upper body action that ends at its exit marker (the inventory close) leaves no tail on the server, and an attack keeps its own motion fragment in a root-only action (2026-12-13, tests only). Live check of the rollbacks: not done.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A step that meets a rock, a ridge or a post slides along it: the body stops at the solid, then slides along the side its capsule touches, also where the face a ray finds turns another way, and a stop for head room slides too (2026-12-13, tests only). Before, a body walking 20° into a stone ridge in the Amrine expedition, into a door post or out of a rubble nook stood for good. A step straight into a face does not slide, as the client did at a table edge.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A run into a railing no longer stalls the sim (2026-12-14, tests; live 2026-12-14): each blocked move asked the level collision some 25,000 questions, so one player at a stair railing held a sim 6 s behind and the director moved the player to another sim (a disconnect). The slide tries now ask only whether a try is free: about 4,500 questions, the same moves. Live 2026-12-14: a player ran along a railing; no sim tick ran more than 52 ms late.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "The body glides along railings as the client does (2026-12-14, tests and a replay of 12 retail captures; live 2026-12-14): the player capsule now slides along the faces it touches, and a slide keeps the keys' speed. Before, the rays stood the body for up to 26 records at a town railing with the keys held. In 2825 retail walking windows the stops retail does not have fell from 4.29 % to 3.02 % and the 90th percentile error from 1.66 m to 1.55 m; the share past 0.5 m stayed at 41.8 % (41.5 % before). The same replay runs 8 times faster. Live 2026-12-14: a player ran along a railing and did not stick.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "The same capsule slide along fences, posts and crates (2026-12-14, tests and the replay of 12 retail captures). Not yet checked live.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A turn of the move keys brings the run to the new way in 0.085 s, as on retail: the turn's rate is the velocity change it needs over that time, set when the keys change and kept to the turn's end (2026-12-15, tests). Before: 42 m/s² under a right angle and 84 past it, chosen again each record, so a sharp turn fell to the slow rate halfway. In 8,871 retail key turns of 30 to 99 degrees the new rule fits 8.7 degrees root mean square (the old one 9.9); on the test's 11 retail turns 10.3 against 16.6. Camera and stick turns keep 42 and 84 m/s².",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: after a diagonal sprint (forward and a side key) and a stop, a press of the other side key plays the side U-turn on retail; ours plays the sprint start (retail run `rapid-movement-and-weapons`, 2026-12-16).",
@@ -1944,7 +1944,7 @@
             },
             {
               "check": "A moving jump whose wind-up runs over an edge (a porch, a step) stays the jump to its landing, as on retail (0 of 39 retail jumps turned into a fall).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A jump up onto a porch: the server flies on where the client's body stops at the porch side, and the client snaps back at the landing; the side test in the air is not fixed yet.",
@@ -1956,23 +1956,23 @@
             },
             {
               "check": "A roll with the aim held (bow, musket) hands over to the aim walk when the roll's attack-cancel mark is reached, as on retail (2026-12-17, tests): retail rolled 6 or 7 records (22 of 22), the body stood still in the first aim record and then sped up (16 of 16). Bug: ours rolled 9 records and slid on from 7 m/s, so the client was pulled ahead, sprinted out of its aim and was taken over each record.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The aim walk of a ranged weapon speeds up at 12 m/s², slows from a sprint at 35 m/s² and stops at once, as on retail (2026-12-17, tests; retail traces: 58 of 58 starts, 7 of 7 aims from a sprint, 39 of 41 stops). Bug: ours sped up and slowed at 25 m/s² and took two records to stop.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The aimed walk keeps its clip when its start hands over to the walk on (bow, musket), as on retail (2026-12-17, tests): in a capture of the same moves on both servers, the retail server sent no new start of the aimed walk clip; ours sent one about every 0.7 s (14 in 110 s), and each one restarted the client's clip and its sound.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A forward jump while the bow or the musket aims lands with the strafe landing (`Land_Strafe`), held 3 or 4 records, then walks aimed, as on retail (2026-12-17, tests): retail played it after 73 of 73 such jumps and the sprint landing after none; ours sent the sprint landing and the client was taken over at each aimed landing.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A jump in the reload after an aimed shot (bow, musket), with the aim still held, plays the strafe jump, as on retail (2026-12-17, tests; retail 6 of 6). A hip aim jump stays the plain jump (retail 2 of 2).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: after an aimed landing, retail starts the aim walk from a stand (0 m/s, then it speeds up); ours walks on at the aim speed. The gap is small (under 0.3 m in the measured landings) and is not fixed yet.",
@@ -1980,15 +1980,15 @@
             },
             {
               "check": "A bow hip shot while moving walks at the hip shot speed of the game data (2.25 m/s), as on retail (2026-12-17, tests; retail median 2.24 m/s in 618 records). Bug: ours ran on at 5.5 m/s, so the client was pulled back after each hip shot and the shot looked doubled.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An aimed walk of the bow or the musket stops straight into the aimed idle, as on retail (2026-12-17, tests; retail 44 of 44 stops, no stop clip). Bug: ours played the aimed stop clip for some records, and the client was taken over at each aimed stop.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An aim press with the musket put away in a sprint start draws it and plays the two-hand ranged sprint start under the gun's raise, as the client does (live trace 2026-12-17, tests). Bug: ours kept the plain sprint start, and the client lost its aim and raised the gun again in each record.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the musket hip aim pose starts 2 records after the hip shot on retail (15 of 15) and 1 record after it on ours; the bow is 1 record on both. The cause is **Unknown**; no fix is made without proof.",
@@ -2000,11 +2000,11 @@
             },
             {
               "check": "A bow hip shot in the first records of a sprint start keeps the run stop clip when the move key is let go, as on retail (2026-12-17, tests with keyboard and controller; retail 279 stops, no stop changed its clip). Bug: the sprint tag that the sprint start had cleared came back when the run tag cleared, the stop changed to the sprint stop clip, and the client was taken over in each record of the hip shot (the spam fire look).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A musket stop right after a dodge in the reload plays the sprint stop clip to its end, as on retail (2026-12-17, tests with keyboard and controller; retail guard: the musket window went from 76 to 38 records unlike retail). Bug: the server read the reload's short sprint delay as a ban on the sprint, so the stop played the run clip and then stood still while the client still stopped. The sprint is now banned only while the aim pose plays or while an attack, shot or cast is before its free mark (retail: 12,434 sprint records, none beside these but their first record).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: a bow hip shot given way to a sprint with the forward key held ends 1 record later than on retail (retail trace 2026-12-16 d, record 2841). The cause is **Unknown**.",
@@ -2024,15 +2024,15 @@
             },
             {
               "check": "A moving jump falls from its top at the pull of a fall from an edge (9.8 m/s²), not at the rise's pull, with keyboard and controller (2026-12-17, tests). Retail moving jumps fell from their top at a median 9.71 m/s² (170 jumps of the retail own ledgers). Bug, live 2026-12-18 UTC: after a running jump off a ledge the server body landed a record before the client and pulled it into the landing roll in the air.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A delayed tag change of an action counts its delay from the start of the record the action came on in, as the client does (2026-12-17, tests). Bug, live 2026-12-18 UTC: the musket's Sticky Bomb throw changed its aim tag a record after the client and the client was pulled out of its throw.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A dodge roll with no move key or stick held ends at its `CanTransition` mark (500 ms on standing rolls) and the body stands, with keyboard and controller (2026-12-18, tests). Retail: 16,655 of 21,552 rolls of 1,252 retail ledgers ended at 15 records. Bug, live 2026-12-18 UTC: the server played the full roll clip and the client was pulled back into the roll. With a move held the roll still goes straight to `Sprint` or `Nav`, as retail. Why the client ends a roll there is Unknown.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A bow's aimed shot keeps its shot clip when it takes the `Bow_Charge` case, which has no clip in this client build: the aim layer plays on and the reload starts at the shot's own 467 ms, as in 15 of 16 retail aimed shots (2026-12-18, tests). Before, the server ended the shot a record later and restarted the aim, and the client was taken over about 12 times per aimed shot. Earlier player code: its code and test were removed when players moved to the client's script (75bcde5f).",
@@ -2040,15 +2040,15 @@
             },
             {
               "check": "A bow hip shot press counts for the next hip shot only from the record that starts at or after the 400 ms buffer start: in 535 retail hip shots a last press at 12 records never gave a new shot (2026-12-18, tests, keyboard and game pad). Before, the server fired an extra hip shot from that press.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Autorun moves the player as on retail. The input reader takes the forward navigation bit without the forward key as forward (test only). No test runs the player script with it, and nobody has played it since the players moved to the script.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The own state's rotation is the body's facing, sent when it turns, and lookDir the camera's: with freeform movement on, a run back keeps facing back after the stop and after the inventory closes (retail arvaysa_running_back_freedom_movement)",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player on foot steps onto an object only where the client finds a step-up (2026-12-23, tests). Before, a runner who touched a wall with a low rim was put 0.48 m up on it, while the client slid along it.",
@@ -2107,7 +2107,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open items of this list that are dated before 2026-12-22 were found in the earlier player code of the server. Players now run the client's own script; these items have not been checked again.",
+              "check": "Checks of this list dated before 2026-12-21 describe the earlier player code of the server. Players now run the client's own script; the old runner, its tables and most of its tests were removed, so these checks are set to none until they are checked again on the client's script.",
               "proof": "none"
             },
             {
@@ -2122,7 +2122,7 @@
           "checks": [
             {
               "check": "Look, gear, health, facing, attacks.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "Full live test with many players: not done.",
@@ -2130,35 +2130,35 @@
             },
             {
               "check": "Crouch and prone show to other players (tests only, 2026-11-12): each change of posture and each crouching or prone start, stop and stand sends retail's slayer sequence (four retail captures, 15 presses of the two toggles); a change to prone holds a move's start for 20 input records as on retail.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player that talks to an NPC or reads a town board keeps its place for other players (tests only, 2026-11-12): the talk or board camera moved the server's body up to 4.8 m away and 1.7 m into the air. In a replay of six retail captures the places more than 0.3 m too high went from 4.0 % to 1.7 %. Places where the level's collision lacks a floor can still be up to about 0.8 m too high.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A controller player's attacks show to other players (tests only, 2026-11-17): the server's own attack starts, combo steps and charges for other players read the trigger's first held record as its press, as the hits do. Live before the fix, the trigger's attacks hit but other players saw none of the server's starts for them. Still open live: other players see each other's moves, jumps, dodges and attacks wrong; the server now logs each input record (keys, stick, actions and the server's body) to find where they part.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A block's or aim's release ends its upper-body pose for other players (tests only, 2026-11-17): the second slot ends in state 45 with its sequence cleared, as in about nine of ten second-slot ends of 1,196 retail ledgers. Live before the fix, other players saw a rapier player's block pose for the rest of the session, over her attacks and dodges (only the weapon tip effects showed).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The player sequence table is mined again for this build (tests only, 2026-11-17): 391 retail ledgers whose weapon items were checked against the attacks only one weapon sends. The old table took its weapon from item numbers of other builds in many ledgers (the spear had the great sword's values, the rapier's block was the ice gauntlet's). The new one adds jumps, falls, landings, draw and sheathe ends and the block's second-slot state. Not settled: the dagger and the sickle (no checked data), side and back jumps, a second dodge set per equip load.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Other players see jumps land, falls end and draws end (tests only, 2026-11-17): a landing (state 12) per stance after a jump or a fall, then the move or stand four records later; a fall per stance; a draw or sheathe ends in the second slot after the stance's time; a sheathed weapon dodges and jumps as no weapon. Live before: a jump floated and then fell for ever, and the draw pose hid attacks.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Each upper-body slot start carries its sequence time (tests only, 2026-11-17; ALC children 4, 6 and 8, names from a second capture archive): retail sent it with 99.9 % of 74,666 second-slot starts and every third- and fourth-slot start. Ours never sent it after a player's first state.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A held heavy attack keeps the body on its floor, and a weapon draw keeps the first press start (tests only, 2026-11-17). Live before: the body went a body length up for up to 7 s, and the first light attack of a sheathed spear did not show.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Not checked against retail: the full place (child 27) goes in 0.5 % of our states to other players, against about 10 % in retail; Unknown whether that matters.",
@@ -2166,67 +2166,67 @@
             },
             {
               "check": "A controller player's block shows to other players with no attack in it (tests only, 2026-11-17): the block button of a pad sets the attack press bit in the block's first record (6 of 6 block starts live; 113 of 103,876 retail presses), and that bit is no press there. Before, the server started a charged heavy attack in the block and the block jerked.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The end of a stop no longer replaces a running attack for other players (tests only, 2026-11-17): a player who stopped walking and held the heavy attack showed the stand two records after the charge, and the others saw no heavy attack.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A controller player's run faces where its stick points for the other players (tests only, 2026-11-17): a tilted stick with no block or aim is a forward run toward the stick, turned by the camera, and the facing the others get follows it. Before, a stick pulled back was read as a back key: the others saw a walk backwards facing the camera, and the server's body moved at the backpedal speed.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A block walk stops into the block's stand at once (tests only, 2026-11-17): in 398 retail ledgers 2,127 of 2,759 stops of a block walk started the block's stand within 100 ms. Ours held the walk for 39 records, and the others saw the legs walk in place.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A jump press in the air starts no new jump (tests only, 2026-11-17): a controller player's quick jump presses each started a new jump in the air, five in 0.8 s, and the others saw the jump twitch.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A dodge plays the player's gear load (tests only, 2026-11-17): the light roll, the medium hop or the heavy step, mined per load from the own player's load effects in the retail ledgers. Few medium and heavy dodges were captured per weapon: a missing one plays no weapon's dodge of the same load (Inferred), and a load with no data at all still plays the light roll (rapier, sword, flail, magic: Unknown).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The gear load counts the armor and the shield, not the main-hand weapons (tests only, 2026-11-17): the Musketeer kit's light armor weighs 100.6 and its rapier and musket 95, the Ranger kit's medium armor 178.4 and its spear and bow 120. With the weapons the server played the medium dodge for a light-armor player and the heavy one for a medium-armor player; both clients dodged as their armor.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A bow's or a gun's aim sends no block (tests only, 2026-11-17): in 398 retail ledgers other players' aim starts came with the block flag in 380 of 20,372 cases, their block starts in 14,914 of 21,959. The aim itself already went out as retail's (the bow's 2225, 46/421, marker 40), but with the block flag the other player saw no aim.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Another player's anchor and the high bytes of its number and time go again in the 4 states after a change (tests only, 2026-11-18): retail repeats them in 3 to 6 states; ours sent them once on the unreliable channel, and one lost state left the viewer's clock 256 ms off.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A held heavy charge does not lift the body (tests only, 2026-11-18): a press or hold of the attack key now acts for the camera; before, the charge's camera rise stood the body 1.8 m up for the other players.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A still body climbs onto no floor the level lacks (tests only, 2026-11-18): a controller player stopped with its camera 2.1 m and 2.7 m above flat ground and the body went up there; a body climbs onto such a floor only while its keys move it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A block press with the weapon sheathed draws it and blocks (tests only, 2026-11-18): in 400 retail ledgers 487 of 1,052 such presses started the weapon's block or aim within 0.8 s (median 36 ms); ours started nothing and the other player saw no block. Keyboard and controller tested.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A dodge, a jump or an attack ends a held block in the same state (tests only, 2026-11-18): retail did so in 986 of 986 dodges, 7 of 7 jumps and 119 of 123 attacks; ours kept the block pose over a back roll and the roll did not show. A block still held starts again with the next move.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Other players' states go on a steady beat (tests only, 2026-11-18): at each tick and half a tick later, about 16.7 ms apart, as retail's 12 to 16 ms. The viewer's client sets its delay for another player from the gaps between arrivals; sending at each input put a third of the gaps under 8 ms.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Only the tick makes another player's new state, and half a tick later each viewer gets a copy of every player state it got at that tick, whether or not that player sent new input (2026-12-08, tests). Retail repeated 63 % of other players' states about 16 ms later; ours made a new state at the half tick when new input came and sent nothing for a player that stood still. The copy keeps its tick's place and sequence time, and changes such as gear or health go once, with the tick.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A block and an aim play their upper body as retail (tests only, 2026-11-18): a start then a hold, and for most melee blocks one pair walking and another standing (spear 3044 then 4380 walking, 4998 then 5016 standing; rifle aim 3544 then 4249), mined from 1,195 retail ledgers. Ours sent the walking block's start for every block and the rifle's raise alone. The rapier's block stand is 31/1249, not the ice gauntlet's 31/3987.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Melee swings that miss a mob the player stands close to on its own screen (open): in the live misses of 2026-11-18 only the range failed (the server body 4.5 m from the boar, retail hits land about 2.0 m away; facing, hit timing and the boar's place were right). Fixed on 2026-11-19 too: an attack's lunge with no key or stick now moves the body at once (replay of 11 retail ledgers: standing swings 0.76 to 0.64 m off, 90th percentile). Needs one live session of swings at a boar.",
@@ -2234,11 +2234,11 @@
             },
             {
               "check": "Bow, musket and blunderbuss shots show to the other players (tests only, 2026-11-19): the bow's aimed shot at the release (244 of 244 retail), its full draw mark (157 of 157) and the drawn pose `18=928` about 133 ms after it with its walk and stand forms, the hip shots of all three with their steps and end, a bow press during its hip shot fires again, a blunderbuss press from 733 ms after its hip shot fires again (20 of 20), the blunderbuss reloads on a timer after its second shot, the aim's third slot has its walk and stand forms, the next aimed bow shot waits 1,066 ms, and the musket's steps after an aimed shot (reload, aim again). The musket never fires again from the hip, as retail (0 of 94).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A crouch, a prone and a stand-up show to the other players with the change (tests only, 2026-11-19): the posture goes in ALC child 43 with the change sequence, as retail sent it in 10,563 of 10,969 changes; ours sent the sequence only, and the crouch showed about 1 s late. Live 2026-11-20: with the keys, each player saw the other crouch and lie prone.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "Other players' states go unreliable on channel 1 as retail's (on the test server since 2026-11-19, not checked live yet; the test setup scripts still set `NW_RELIABLE_BUNDLES=1`): before, the test server stack scripts started the sims with NW_RELIABLE_BUNDLES=1, so a lost datagram held every later state about 230 ms until its resend (34 holds in a 2.5 min client trace).",
@@ -2246,19 +2246,19 @@
             },
             {
               "check": "Another player leaves the floor in a jump or fall and lands on the viewer's screen (tests only, 2026-11-19): bit 4 of ALC child 41 says \"on a floor\"; retail clears it 167 to 333 ms into a jump and at a fall's start and sets it at the landing; ours sent it set in every state, so the client held the other player on the floor (likely cause of the floating). Tests with keys and a controller.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Another player's upper-body animation plays through (tests only, 2026-11-19): retail sends the second slot's sequence time (child 4) in 151,132 of 151,536 remote states while it plays; ours sent it only after a start (538 of 3,949), so hip fire, reloads, blocks and casts stayed at their first frame. Each upper slot now keeps its own clock in every remote state.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A run after a stop or a turn starts with the move-start state as retail's (tests only, 2026-11-19): retail never follows a move state by a move state (0 of 802), ours did in 159 of 227 starts.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A jump keeps its floor bit about 165 ms as retail's and no key movement cuts it (tests only, 2026-11-19): ours cleared it at once, and 3 of 12 jumps ended in a stand.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open after the retail comparison (2026-11-20): child 36 (aim accuracy), interaction state 29, and two contents in one stamp (the half-tick send).",
@@ -2266,31 +2266,31 @@
             },
             {
               "check": "Another player's legs run (tests only, 2026-11-20): retail sends the stance's run sequence alone 1,366 ms after the move start (median of 12,776); ours kept the start clip and the legs froze. Short stops, restarts, the run after a dodge and after a landing follow retail too.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Another player's roll and attack presses carry retail's flags (tests only, 2026-11-20): child 41 bit 0x02 clear for 400 ms from a dodge, the dodge's marker, the chain bit of child 48 on attack presses; stamina (child 44) and movement accuracy (child 37) go to other players.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Riders and interactions show to other players (tests only, 2026-11-20): mount-up, ride, walk, dash, jump and dismount states per mount type mined from 1,196 ledgers; talk, trading post, town board, crafting stations by name and gathers by kind.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Town stations' floors stand in the body's ground (tests only, 2026-11-20).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A gun's presses during its reload show no new shot (tests only, 2026-11-20): in 1,195 retail ledgers, 16 of 17 presses before the reload's `18=1716` step fired nothing, and a later press waited and shot 1,734 ms after the shot before (86 shots, 267 ms after the aim came back); a fresh aim shoots 267 ms after its start (71 aims), the blunderbuss's 133 ms; with the right-click held during a hip shot, the gun's aim comes up 2,249 ms after it (16 cases), the bow's and the blunderbuss's at the hip shot's end, and the hip shot's reload still plays. Live 2026-11-20 (second test): presses through the reload showed one shot per reload, aimed and from the hip, with its smoke and flash; the reload steps went out 279, 879 and 1,479 ms after each shot, as retail's.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "A back key shows a back move, never a forward run (tests only, 2026-11-20): a back key during a stop sent the forward start and 1.37 s later its run, so the legs ran forward while the body backed up (live, 148 of 322 back-key records). Retail sends the back move's sequence in the stop's state (of 892 starts and 179 runs while other players moved back, 25 and 3). Keys path; a controller's stick pulled back runs toward the stick, and its block walk was right already.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Keys let go during an attack send no stop, and the stand follows the attack (tests only, 2026-11-20): a stop 64 ms after a press start replaced it, and the others saw the body slide 1.2 m with no legs (6 of 28 live stops within 1.1 s of an attack; retail 2 of 191, and none after 536 other players' attack starts). A stand the client names while the body moves goes on in the move in the next record (live: a stand played 848 ms while a controller player moved).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open (2026-11-20): another player sometimes jumps up to 0.7 m in one step. A player's input records that reach the server together (one late message) go out as one state with the newest place and a skipped number, as retail does: retail skips 0.88 % of numbers (worst player 9.6 %), ours 2.9 % for a player on a slow link and 0.75 % for the other. Whether the viewer's client places the player by the state time or by the arrival is Unknown, and so is how much of the jerk comes from the late messages. A body that moved about 1 m with no key after a heavy attack (cause Unknown).",
@@ -2298,15 +2298,15 @@
             },
             {
               "check": "A controller player's crouch and prone show to other players (tests only, 2026-11-20): a pad's crouch (the left shoulder with a left stick click) sets its own input `crouch_toggle_pad` and its prone (the left stick held) `prone_toggle_pad`, not the keys' inputs, so the server never changed its posture. Each press of any device also sets `crouch_toggle_virtual` or `prone_toggle_virtual` (14 of 14 live presses, keys and pad, and both retail posture records); the server now reads those.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A dodge press during a dodge starts no second roll (tests only, 2026-11-20): the body went on in its first dodge, but the others saw the roll start again 164 to 200 ms in (5 of a controller player's 25 dodges); of 510 retail dodges seen by others, 13 started again, 12 of them 400 to 486 ms in. A dodge now shows only when the body starts one.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A rapier's heavy attack shows 19 input records into the hold (tests only, 2026-11-20): in 1,195 retail ledgers its heavy attack started 19 records after the press start in 6 of 6 own holds and 90 of 107 holds of other players (the other 17 at 13 records), and 19 records after the second step in 4 of 4; the client's own data charges it at 667 ms. The table said 27 and 22 records, so the others saw the heavy attack late. A release during the light attack starts it again, as retail (33 of 33).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Not checked (2026-11-20): whether a dodge press during a roll takes stamina.",
@@ -2314,7 +2314,7 @@
             },
             {
               "check": "Each state number carries the place of its own input record to the players who see it, with keys and with a pad (bots, 2026-11-21): a bot that walks with key records, then with pad records, as the game client does, was seen by a second bot, and no state number went out with two places, also when the next record came before the tick. Before, the tick sent the same number with the body of the next record, and the other player ran in a saw-tooth.",
-              "proof": "bots"
+              "proof": "none"
             },
             {
               "check": "Open (live test 2026-11-21): one of eight controller dodges ended after 130 ms on the other screen. The server's ground had a step there that the client's did not (the body rose 0.55 m onto it, then fell), so the server played a fall; which solid it is, is Unknown. A controller player's input records also reached the server unevenly (gaps of 0 to 60 ms, 8 over 200 ms; cause Unknown).",
@@ -2326,7 +2326,7 @@
             },
             {
               "check": "A drawn musket's or void gauntlet's jump shows its jump start to the other players (2026-11-21, tests): the sequence table had no jump for them, so the others saw the body rise with straight legs (live 2026-11-22 01:47:53 to 01:48:22 UTC); retail others jump with 14/2022 (musket, 213 of 247 jumps) and 14/1208 (void gauntlet, 279 jumps). Dodges that the other player sometimes does not see: the server read, started and sent all 6 of a controller player's dodges in that log (cause Unknown; needs a viewer trace).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player's new state takes the server time at which its input came, at most 100 ms before it goes out, as retail does (2026-12-27, tests; played 2026-12-28 in a short live run: client take-overs fell to 62 in 12.9 minutes, from 227 in 38.7 minutes before). In retail open-world and war recordings 5 % of the new player states came 15 to 18 ms apart, though the client's frame times are never under 33 ms; the old rule that retail stamps by the client's frame times (2026-11-18) was wrong, and ours then had 1 %. The 100 ms limit keeps states fresh when inputs come in bursts (live 2026-11-18: stamps up to 1,132 ms old without it). Mob states stay on 33 ms steps in retail; how ours space now needs a fresh recording.",
@@ -2396,27 +2396,27 @@
           "checks": [
             {
               "check": "The emote the client asks for (chat command or emote wheel, keys or pad) plays through the game's own `Emote` action: the input record names the emote (retail: 127 of 127 emote starts with records), and the server plays its fragment in retail's emote state, which goes to the player and to players near it (tests only, 2026-12-12).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A free emote plays for every player; an emote of an entitlement plays only for an account that holds it (tests only).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A one-shot emote ends at its end and does not start again from records still in flight; a looping emote loops until a move with keys or a pad, another action, or the end of the request (tests only).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A moving emote moves the body along its clip's root on the server, slowed to 0.3 when encumbered and 0.72 when the player cannot sprint, so the client is not pulled back (tests only).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A moving emote off a ledge ends in a fall (tests only).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "No emote plays while an action blocks emotes (the Azoth staff barrier) (tests only).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The player's compiled script plays the emotes (2026-12-21, tests): it starts an emote and plays it until it ends it, bars emotes where the script says so, and names the emote's animation; the server lets an emote run when it is free or held.",
@@ -2443,7 +2443,7 @@
           "checks": [
             {
               "check": "Homing, lag help, retail damage messages.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "Boar hits miss sometimes (not seen in the 3 live logs of 2026-10-30: every swing with a mob within 2 m hit). Cause: Unknown.",
@@ -2451,15 +2451,15 @@
             },
             {
               "check": "A melee hit from behind a mob is a crit (retail: 510 of 560 such hits), unless its row says `NoBackstab`.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Flail hits land (tests only, 2026-11-11): the flail's attack rows name `1h_Flail_*`, the damage table `1H_Flail_*`; a damage row now matches in any case, and two rows of one table that differ only in case are refused at load. Before, every flail hit was refused. The flail was the only weapon with this mismatch.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Weapon damage follows the retail formula (tests only, 2026-11-11): base damage x gear score steps (1.12 % per whole 5 gear score above 100) x the attack's coefficient x a scaling of `1 + 2.5 % per level past the first + each attribute's weapon scaling x its ModifierValueSum`, times `1 + the sum of the modifiers`. A crit adds its `CritDamageMultiplier - 1` into that sum; it does not multiply. The equip load is in the sum (light +15 %, heavy -15 %), and so are the passives a hit fires. Retail: 1,276 hits of characters up to level 30 fit to 5 digits.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: hits of characters past level 36 are 5 to 50 % above the formula (more modifiers of perks and passives: Unknown), blunderbuss pellets need a further x1.2 (Unknown), and attribute points of worn gear are not read.",
@@ -2467,27 +2467,27 @@
             },
             {
               "check": "Light and heavy attacks start by the attack that runs, not by the stance (tests only, 2026-11-11): a press with no attack running starts the stance's press start in the press record, a release starts what follows the running attack, a hold starts what follows it after its records, and a chain ends with its marker cleared. Mined from 103 retail captures of the pinned build for the hatchet, flail, rapier, sword, great axe, great sword, spear and war hammer.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A stance effect a player holds (the great sword's and the sword's offense and defense stances) gives the stance's own attacks and charge times (tests only, 2026-11-11).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A weapon ability's own hit sweeps and deals its damage row: flail Trip, Blast, Burst and Defensive Strike, and the melee abilities of the sword, spear, hatchet, great axe, war hammer, rapier and great sword",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Other players see light and heavy attacks (tests only, 2026-11-12): a start that plays in a new slayer state carries that state for the viewers (retail: 3,042 of 3,921 remote starts in one capture named a new state, none of the attacks the client names in row 1 did in our copy before), and the press start carries the second slot's start as retail's.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Retail tutorial taps start light attacks (tests only, 2026-11-12): the retail tutorial's sword and great sword key messages give retail's attacks one for one (22 and 20, same kinds, each within 200 ms). A buffered combo step starts one input record after its link's instant clip, and at the key's release when a new press holds the key then.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player's own hit reaction after a mob's hit (tests only, 2026-11-12): the rules of the client's reaction action list (power level 1 to 3 a stagger, 4 and up a knockdown, a guard break `r_B0_Break`, a held block, level 0 and grit only an upper body shake), the fragment of the reaction table by side, the reaction state `13=4` with its slot clears and the end `16=2d` as retail, the stun of the attack row's `HitStun` (retail: the end in frames follows it), the keys, abilities, dodge, block and quick slots held until the end record, the movement held and the root motion, the buffered combo step dropped, the sprint delay. The great sword's tutorial presses with the six retail reactions replayed give retail's attacks one for one.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A weak hit of a mob 10 or more levels above staggers a player below level 70, counted from the level the game shows, and leaves a level 70 player as is (2026-12-26, tests). Retail: 63 of 63 such hits on level 70 players changed nothing; no capture shows one below 70, so that part follows the client's own rule. The same rule decides whether a level 70 player goes to death's door against a level 80 mob (retail: 21 of 21 did).",
@@ -2495,35 +2495,35 @@
             },
             {
               "check": "Animation clips that start after the clip before (`ExitTime -1`) get their start from that clip's length (tests only, 2026-11-12): the knockdowns are 2,467 ms long, no longer 67 ms; no attack length changed, and the retail tutorial's attacks still match.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "One clip timing for mobs and players (tests only, 2026-11-13): the mob AI data reads its fragment lengths with the shared animation reader; an empty clip with `ExitTime -1` now ends the clip before at that clip's own end (before: at 0, in 1,728 game clips), and a layer that ends with an empty clip ends there. Mob AI data rebuilt: 89 mob fragments longer by their first blend time, 47 fragments of unknown length now known.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Creature animation table and player attack and ability data rebuilt with the shared clip reader (tests only, 2026-11-13). Changed: the dagger's light attack (0 to 1,867 ms) and third charged heavy (0 to 1,233 ms), the blunderbuss Mortar Shot aim (0 to 1,611 ms), the Claw Shot hit confirm (333 ms) and Sandworm rune cast (1,167 ms) ability fragments, and the tick lengths of some mob fragments. In the retail mob states of all captures the new lengths match where a mob played the fragment to its end (the bloodbeast's overhead slash 161 ticks, a damned great axeman's patrol fidget 235, a spider's fidget 101, and more), and the old shorter ones were passed. No retail capture holds a player dagger attack or a Mortar Shot aim. The sim reads only the death fragments from the mob table, and none of them changed.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Mob animation lengths no longer end one tick early or late (tests only, 2026-11-13): a fragment's last tick is the last whole tick before its end, and clip lengths add up in the game's own float precision. In the retail mob states of all captures, 29,687 plays of the 18,354 changed lengths stopped exactly at the new tick and 17 at the old one (for example a damned soldier's patrol fidget at 200 and 149, a corruption grunt's fidget at 120, an elk's grazing at 332). Not seen with the game client.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Every hit reaction plays a sequence (tests only, 2026-11-12): 49 entries have a retail sequence; every other one takes the nearest entry's (same kind, same weapon, nearest level and side). That pick is our own rule.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The upper body shake after a held block or a level 0 hit, in the fourth slot as retail (tests only, 2026-11-12).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player's hit on a player: the target's block and dodge take it, and it shakes the target by the attack's power level (tests only, 2026-11-12). Not captured on retail.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The dodge out of a stun lock once the hits' breakout count reaches 2, and no stamina regen during a reaction that started while blocking (tests only, 2026-11-12). How the client counts is our own reading of the action data.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Not seen with a real client: the hit reactions, the shake, the PvP reactions and the dodge out of a stun lock.",
@@ -2531,19 +2531,19 @@
             },
             {
               "check": "A melee swing reaches as far as its lunge (tests only, 2026-11-17): each tick tests the swing on the server's body and on the place the attack's own motion carried the body to from the swing's start, stopped at the homing target's body, and a mob whose body overlaps the player's is hit whatever the facing. Retail sword light hits landed a median 1.14 m from the mob after a lunge from up to 4.6 m; live, light swings missed mobs 2.2 to 3.7 m straight ahead.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A controller's attack (the right trigger of any pad) starts an attack (tests only, 2026-11-17): the trigger shows the attack key held but no press, so the first held record since the key's release is the press. Live before the fix, a controller player's attacks started nothing (94 releases, 5 presses); the mouse of the same laptop hit. Live after that update, a controller player's swings still hit no mob: the server's body of a pad player did not walk (see Own movement). Live after the stick fix, a controller player killed a boar with light attacks; one charged heavy attack missed a boar 3.1 to 3.4 m straight ahead (Unknown: whether retail's reaches). Whether the other pad keys (heavy attack, dodge, block, abilities) arrive is not checked.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A dryad soldier's heavy attack hits with its own damage row (2026-11-28, tests only). Bug: the attack names `Damned_1H_Melee_Heavy_Slash` (it plays the Damned animations), but the dryad soldier's table holds only `Damned_1H_Melee_Heavy`, so the hit landed with no row: coefficient 1 in place of 1.63, and no damage type. Now a mob's strike of a `_Slash` row that its table lacks takes the table's own base row. That this is the retail row is Inferred from the table's values.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Mob attacks that name a damage row their own table lacks (2026-11-28, tests and one bot check). Ten such attacks hit with coefficient 1 and no damage type. Two causes. A stand-in behaviour tree took every attack of the mob's action grid, and a grid holds the attacks of its whole family: the Upyr thrall and mind thief played the consort's beam, the cultist the swordsman's and summoner's attacks. Now a stand-in tree leaves out a strike whose row the mob's own table lacks. And a creature's spell looked only in the creature's table: now it takes the spell's own damage table when the creature's table lacks the row (the boss wipe `Victory_Wipe`, the priest's ground spell). The rows are Inferred from the game data; no retail hit was read. The stand-in mob check passed for all 10 kinds after the AI data rebuild, with no missing row line.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Not done: the cultist's `Damned_Priest_Fireball_Spell` shot still has no damage row (if a shot reads the creature's table or its projectile's table is Unknown). About 90 strikes of stand-in trees are now left out; some may be a mob's own attack (werebear `Slam`, wereraven `Mist_Winds`, the palatine shadow guard). A retail hit record (state 1927 carries the table and row) can decide these.",
@@ -2551,19 +2551,19 @@
             },
             {
               "check": "A heavy attack charges by the time the key is held, not by the number of input records: a client at 20 records a second reached no charge before (2026-11-29, tests only; retail: 1,848 holds at 30 Hz and 38 at 20 Hz started at 633 to 650 ms). The server sends the input throttle clear again until the client answers.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A mob's base hit drops its fractions as its max health does: the level's base damage, then its `DamageMod`, then its creature type's `CategoryDamageMod` (2026-11-30, tests only). Every retail hit of one capture fits it: Valoth 178 (the plain product 180.09), his swarmer 27 (27.71), the grenadier 115 (115.44), each times the row of the hit. Before, every mob hit 0.4 to 2.6 % too hard.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An attack hits a target once for each damage mark of its animation (2026-12-01, tests): the dagger's first two light attacks and the rapier's second light attack hit twice, as retail (the rapier's two equal hits 210 to 230 ms apart in 108 of 171 retail starts); Flurry hits 5 times, Perforate 3, the great sword's combo 3. Attacks whose marks share one name, or have none, still hit once. Not verified against retail: Great Axe Whirlwind's count and Flail Charge. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The great axe's Reap pulls the mob it hits toward the player (2026-12-03, tests): the pull row's impact distance (2 m, 4 m and 6 m with the upgrades) moves the mob over the floor and stops it at the player's body. Play test 2026-12-03: the mob did not move. Pushes are not done. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the great axe's Executioner hit nothing in the play test of 2026-12-03; the mob strafed beside the player, out of the swing. No server fault is proven yet.",
@@ -2571,15 +2571,15 @@
             },
             {
               "check": "A basic melee hit's window counts from the start of the record in which the swing started, in the client's frame times (2026-12-07, tests): in retail captures 923 of 1,393 hits came in that record's count, and a rapier's third hit 33 of 38 times. Before, the window counted from the key's own time inside the record.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A held heavy steps on to the next charge in retail's records (2026-12-09, tests only; keyboard and pad). A step whose clip has a buffer window and that the held key takes now starts 2 records after the plain step's record, at the buffered clip's end. Great sword, retail own records: heavy to the second charge 22 records (2,031 of 2,120), second heavy to the third charge 16 (1,323 of 1,443); ours went 2 records early and the client took the server's state (the rollbacks in held great sword heavies). A press kept from the window still steps at once.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A charge whose own animation moves the body moves the server's body the same way (2026-12-10, tests only; keyboard and pad). The attack table now holds each weapon's charge motion from the game's data: the hatchet's combo charges go up to 0.82 m, the great sword's third 0.89 m, the war hammer's 0.80 m and the rapier's 1.50 m. Before, the server body stood still in every charge.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-10, client trace): with the great sword the server starts the charged attack's lunge while the client still plays the second and third charge (14 records early); the client lunges later, and the next correction pulls it back up to 1.8 m. Not fixed yet.",
@@ -2587,11 +2587,11 @@
             },
             {
               "check": "A light swing after a walk up to a mob's side hits it (2026-12-10, tests only). Before, the server's body had walked through the side of the mob and the swing missed: the mob could not be hit but went on fighting.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A melee light, heavy or charged attack and its lunge start in the input record in which the game's own action lists start it, as on the client (2026-12-11, tests). Live play 2026-12-11: the sword's held charged heavy lunged 2.3 m on the client while the server's key timer started it 2 to 6 records later, so the client snapped back. The runner now also takes the client's sequence proposals while a step plays, and a heavy from a charge starts in its release record, as in 164 of 165 retail cases.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: one light of the retail sword tutorial starts 316 ms early on the server: retail took 494 of 507 such early presses at once, and no recorded fact splits the ones it did not.",
@@ -2603,7 +2603,7 @@
             },
             {
               "check": "Mob hits name the hit volume they meet (2071), from the creature slice's volumes placed on its bind pose (needs `content-tool creature-animations`).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A creature's hit volumes come from the character its slice names (2026-12-24, tests).",
@@ -2622,7 +2622,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open items of this list that are dated before 2026-12-22 were found in the earlier player code of the server. Players now run the client's own script; these items have not been checked again.",
+              "check": "Checks of this list dated before 2026-12-21 describe the earlier player code of the server. Players now run the client's own script; the old runner, its tables and most of its tests were removed, so these checks are set to none until they are checked again on the client's script.",
               "proof": "none"
             },
             {
@@ -2645,11 +2645,11 @@
         },
         {
           "name": "Target lock",
-          "proof": "tests",
+          "proof": "none",
           "checks": [
             {
               "check": "The lock works with the server-led body and retail state numbers: the project owner locked and released four times in a play of 2026-12-02 (server log), with the weapon sheathed and drawn.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "Open: in an earlier play of 2026-12-02, 26 lock key presses in front of a mob named no target. The cause is not found (retail's own states carry no lock target, and the state numbers are ruled out).",
@@ -2657,7 +2657,7 @@
             },
             {
               "check": "Lock, release and wheel cycling work live (110ccc0).",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "Retail check of the nearest-in-circle pick; lock after a reconnect.",
@@ -2671,11 +2671,11 @@
           "checks": [
             {
               "check": "Match retail (review 2026-10-01).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A dodge in an attack waits for its CanDodgeCancel window while the key is held (all 9 retail dodges fit).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Live check.",
@@ -2687,11 +2687,11 @@
             },
             {
               "check": "No dodge from the spend that empties the stamina until the stamina is full again, as the game's `Exhausted` action rules (2026-12-03, tests). The exhausted status effects have no stamina rate of their own, so the bar grows at the plain rate (content rows `ExhaustedState*`, 2026-12-07).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The server's stamina after a dodge is the retail server's (2026-12-07, tests and a check of 24,501 own dodge presses in 150 retail captures): a dodge with less than 45 left empties the bar, the bar grows again 1.5 s later at 33.3 a second, and retail refused 1,026 dodge presses before the bar was full again.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the client's tired idle after an empty bar. Retail is mixed (169 cases: 46 tired, 87 plain, 36 both); which client rule picks it is Unknown. The server plays the tired idle until the bar is full.",
@@ -2709,15 +2709,15 @@
           "checks": [
             {
               "check": "Guard break, no regen while held, 2218 only in the tutorial, cross-sim hits.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The block stays down in an attack's BlockDisabled window (data).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "From the data (2026-11-01): the 150 unblockable attacks (`Unblockable`, `CanBeBlocked`: boss wipes, howls, spells) pass a block and take no stamina; mob empower buffs raise what a block takes (`StaminaDamageModifier`); a stun keeps the block down and the dodge back, a root only the dodge.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Live check.",
@@ -2733,39 +2733,39 @@
             },
             {
               "check": "Perk triggers on a block (`OnBlockedHitTaken`, `OnBlockBreak`) run since 2026-11-09 (tests only).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The mob stamina rule (tests only, 2026-11-13): a blocked hit takes 0.75 of the weapon's block stamina damage x the row's block stamina mod (fitted to the guard bar of five retail guards: 0.746 to 0.749), the guard regains its tick rate per tick delay (2 per second for most mobs, as the retail bar), and its max and start stamina are times its category's stamina mod (a dungeon guard of 50 holds 200, as retail); the six retail break sequences in the tests break where retail broke.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A guarded mob's card carries its block stamina as retail sends it (the vitals send no later stamina, as on retail)",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The mob's guard bar goes down with each blocked hit, shows empty at the guard break and fills again after it (tests only, 2026-11-13): the mob's states carry its guard stamina in whole segments of 5 points (ALC child 44, as retail: 0 at 586 of 680 retail guard breaks, one segment back every 2.5 s of regen); not yet seen with the game client.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The guard regen speed (tests only, 2026-11-13): 2 per second, and 1 + the stamina rate of the mob's held status effects times that (the Evil Knight rally and the Inquisitor Warden stagger buff: 12 per second, one bar segment every 0.4 s, as retail); the mob's own attacks spend no guard stamina (retail: the falls of the bar with no hit of the own player came with block reactions to other players' hits).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Guards whose row has a block stamina cost of 0 (the Evil Knight heavies, the Outpost Rush brute, the Sandworm raid's juggernaut) lose the same share of a blocked hit (tests only, 2026-11-13). Our own rule: in the retail captures only the juggernaut raised a block, and none of its hits can be fitted.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The guard bar of a guard above 1,270 stamina (tests only, 2026-11-13): the bar holds at most 254 segments, so a larger guard is cut into 254 equal segments and falls from the first hit, as retail (a named Evil Knight heavy of 1,500 and the Sandworm raid's juggernaut of 20,000; the regen steps of guards of 1,500 and 2,000 fit this). The mob's card now sends its row's stamina without the category mod, as retail.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The bar of heavy mobs falls under hits they do not block (tests only, 2026-11-13): mobs whose game data gives them the stagger (bears, brutes, heavies, dragons, the Seraphim) lose stamina to each hit while their grit is on: 0.85 of the weapon's stagger damage x the attack's stagger mod (fitted to great sword and spear heavies and to light attacks in the retail captures; checked again for the light, heavy and ability attacks of every weapon kind in the captures). Mobs without the stagger lose none, as retail. Not seen with the game client.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A heavy mob whose stamina reaches 0 under a hit staggers (tests only, 2026-11-13): it plays its stagger, its bar stays empty, and the bar is full again at the end of the stagger (retail: 5.8 s on the dynasty and corruption heavies, 5.1 s on the Motherwell stag). For 10 s after a stagger the mob takes half the stamina loss and its stamina comes back faster. Not seen with the game client.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Some mobs take only three quarters of that stamina loss (tests ran 2026-12-27, not played): about 72 instead of 95 for a great sword heavy. In the retail captures it goes by the mob, not the player: humanoid heavies and the Seraphim take the full loss, beasts and big bodies (bears, dragons, ogres, brutes, the stag, mammoths, the werewolf lords) three quarters. No game value sets it; the rule that fits the captures best is used: a mob whose character file holds the large status effect visuals list, or whose game data calls it a beast. One undead pirate brute and one Inquisitor warden in the captures do not fit it. Not seen with the game client.",
@@ -2773,11 +2773,11 @@
             },
             {
               "check": "A staggered mob plays the stagger of the side it was hit from (tests only, 2026-11-13): `r_Stagger_F` for a hit from ahead and `r_Stagger_B` from behind, as the game's stagger action list says, with that animation's length; the stagger now shows on the mob's animation state (retail: Blind Seraph cards played `r_Stagger_F`). Not seen with the game client.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A player's hit on a mob of another server lowers that mob's stamina bar too (tests only, 2026-11-13): the hit carries its stagger to the mob's server. Ability areas already did so.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The grit that attack animations turn on for mobs whose grit is not their stamina (the stagger resist of the attack's damage row): in the retail captures it never moved the stamina bar (0 of 3,072 hits), and its own value is not in the captures. Not built.",
@@ -2789,27 +2789,27 @@
             },
             {
               "check": "The block rise is not delayed by 1 s: 3,472 retail block presses rise at a median of 44 ms (2026-11-29, from captures; the server already raises it in the record that holds the key).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A block pressed again while the block still ends starts a new block in the same record, as in 41 retail presses (2026-12-07, tests). Before, the server let the old block run to its end and missed the new press. The bow's and musket's block under this rule is not checked against retail yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A swap from a weapon with no off hand (a staff) straight to a sword or flail with a shield draws and blocks with the shield rows (2026-12-11, tests with keyboard and controller, standing and moving). Before, the server kept the staff's no-off-hand tag, played the plain block and took the client's block over.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "a worn shield rates with the armor",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A block key bound apart from aim blocks (2026-12-15, tests only). The client sends block (`block_depressed`, input 466) and aim (`aim_draw`, input 126) as two inputs, on one key by default. The server read input 126 as the block, so a player who rebound block and not aim could not block. Now the block reads input 466, a bow's or gun's aim reads input 126, and the block or aim walk pace reads the key of the weapon in hand. No retail capture has the two keys apart (none of 16 million input records of 1,225 ledgers), so the rule rests on the client's key binds. Controller not tested.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "With block bound apart from aim, only the weapon's own key draws a sheathed weapon (2026-12-16, tests with keyboard and controller). A live test found that the aim key alone drew a sheathed sword and shield in an odd pose, and the next block played the wrong animation. The server drew the weapon with no block action, so the hand had no weapon stance. Now a melee weapon draws only by the block key, and a bow or gun only by the aim key. Not played live again yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A block of a mob's ranged attack takes the ranged numbers of the blocking weapon (2026-12-26, tests, not played): a great sword pays 0.7 of the stamina, as 4 of 5 retail blocks show. That a share of the health passes is Inferred from the game data.",
@@ -2827,11 +2827,11 @@
           "checks": [
             {
               "check": "Staffs, gauntlets, bows, muskets cast along the aim.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Weapon abilities (keys 1 to 3) run the game's ability lists: cooldowns as retail, mana spend and regen, flying spells, lasting areas, second spells, upgrades (unit tests and one test on the real table).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "No live check of abilities yet.",
@@ -2839,7 +2839,7 @@
             },
             {
               "check": "Every weapon ability a key starts, but 3, starts in a test on the real lists (all 15 weapons); fixed: a sim crash with two-list weapons, the tag-in-slot and client-setting tests, the mana compare, the transition clips, and (2026-11-04) each key press test's own `BackTicks` and the real start and end of tag activities (Shooter's Stance and Stopping Power start now).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: Meteor Shower (its shot action was reached by no parsed fragment transition in the earlier player code; not checked since players run the client's script). The bow's Penetrating Shot hits only the first mob (retail pierces; the data field that turns piercing on is Unknown), and Splinter Shot's splinters are not built (source Unknown).",
@@ -2847,19 +2847,19 @@
             },
             {
               "check": "The bow's ability shots start and fire (tests only, 2026-11-19): Penetrating Shot, Splinter Shot, Rain of Arrows and Poison Shot. Each bow fragment has one entry per tag state (`Bow+PenetratingAim`, `Bow+HeavyAim`, `Bow+SmokeAim`), and the server kept only the plain `Bow` entry, so every ready step went to the plain aim; in a live test Penetrating Shot and Rain of Arrows started nothing and Splinter Shot fired no shot.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A bow staggered 0.27 s into Splinter Shot shoots its hip shot at the next click after the stagger, with keyboard and controller (2026-12-19, tests). A Discord report from a build of 2026-11-30: after that stagger the bow's basic shots stopped for the session while its abilities still fired. That build's shot path is gone since 2026-12-07; the shots now come from the game's action lists.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A click in an ability's aim counts when two input messages come before one server tick (tests only, 2026-11-20). The client sends a message about every 30 ms and the server ticks every 33 ms, so often two messages come before one tick. Before, the second message took the first one's inputs away, and with them the click (`attack_shoot` is on only in the frame of the press, for the left mouse button and for a pad's right trigger alike): in the live test of the same night, two of three clicks in Rain of Arrows' aim placed nothing.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Rain of Arrows and Penetrating Shot show their shot to their own player as in the retail captures (tests only, 2026-11-20). Rain of Arrows: the aim's loop 352 ms after the start, then at the click a full-body shot (`13=08 15=5037`), and its end 535 ms later. Penetrating Shot: the shot (`18=36`) at the click, the bow's lowering steps, and its end 834 ms later. Before, Rain of Arrows' shot sent Splinter Shot's animation, and the own client stayed in the aim; Penetrating Shot's shot ended the ability and showed no shot.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Not working in game (live test 2026-11-21): the own player still stays in Rain of Arrows' aim after the shot, though the server now sends retail's aim, shot and end states and a spell object of retail's form. The client leaves the aim when its own aim ray reports `RaycastPassed` (`ActionConditionSpellSpawnLocationState`, `playeractions_ability_bow.actionlist`); what keeps that state from passing is Unknown and needs a trace of the client.",
@@ -2867,7 +2867,7 @@
             },
             {
               "check": "Rain of Arrows lands where the camera's look meets the level's real ground: its terrain or a solid of its structures (tests only, 2026-11-21). The retail client sends no aim point for it; a retail rain opened 0.23 m from our place on the real ground of the open world (2.06 m on the terrain alone, under the structure its caster stood on). Before, the server used a flat floor at the caster's height.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Not built: Splinter Shot's later marker steps (`48=42`, `48=10`), and Penetrating Shot's end when the right mouse button stays held (retail goes back to the plain aim then).",
@@ -2875,7 +2875,7 @@
             },
             {
               "check": "An arrow flies to the point under the crosshair (tests only, 2026-11-19): it flew along the camera's angles from the body, 1.6 to 1.8 m under the camera, and passed under a boar 30 m away. In 1,195 retail ledgers arrows that hit a mob flew 0.42 degrees (median) from the line to the crosshair point.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A head shot is decided when the shot lands, by the part of the mob's posed body that the shot touches first: crit damage and the `Headshot` flag, never `Crit` (2026-12-27, tests, not played).",
@@ -2883,43 +2883,43 @@
             },
             {
               "check": "Spell entities use the component numbers of their own slice (tests only, 2026-11-11): each slice numbers its states its own way (the upgraded Flail Slam: position 2, spell state 4). The server sent the spell state on component 1 for every slice, so 194 of 1,109 spells sent it to the wrong component, and the Flail Slam crashed the client. The table now keeps the spell, ownership and position components per slice, and a slice with a state the captures give no bytes for (54 spells: vitals or animation) spawns no entity.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A weapon ability chains from another ability's window and starts its cooldown (tests only, 2026-11-11): the action lists name some conditions `name`, not `Name` (the flail's and great sword's `CanAttack_*`, the void gauntlet's, `CanBlock`), and the server did not find 24 of them, so the flail's ability-to-ability links never held. The client played the next ability, but the server never started it: no cooldown on the bar. A press during a link's `CAGE-TransitionBuffered` clip is now kept and taken when its instant clip starts.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A hit clip that names its own damage row hits with that row (tests only, 2026-11-12): the flail's Arcane Smite strikes its standard sphere, and with a kite shield and its second upgrade its stagger sphere and row.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A weapon ability plays its animation (tests only, 2026-11-11): the client sends no animation state for an ability; retail's server starts it in the own state after the key press (the flail's Trip: `13=08 15=2344 17=<press> 48=01`; the life staff's upper-body slots). The server sent none, so the ability's effects showed with no animation. A table of 95 abilities is mined from 17,488 retail presses; the server now sends each start, an aimed ability's cast, and the end (stand still, or clear the upper slots).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A full-body weapon ability keeps its animation while the player starts or stops moving (tests only, 2026-11-13): the walk's start, stop and stand now wait for the ability's own end. Retail `general-other-01`: the flail's Burst kept its state to its end 617 to 634 ms later with the move keys held. Before, the stop of a move cut a Trip after 235 ms and a Slam after 435 ms, and the client played none of the moves of that round (live 2026-11-14).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A full-body ability that the client starts itself (a press queued in another ability) starts at the client's record (tests only, 2026-11-13), as retail's Burst `13=08 14=0e49 15=2c 17=0e49` after the client named it in frame 0x0e49. Before, the server sent a second start with the older press record, and that Blast did not play (live 2026-11-14).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A weapon ability's cooldown takes only the lasting cooldown cuts of what the player holds (tests only, 2026-11-13): a `CooldownTimer` with `CDRImmediatelyOptions` (131 rows of build 25810808, for example the Slam's first upgrade and Focus 350) cuts only at its event, as before in the passives; Focus 25's 3 % still holds. Before, the server added them all to every cooldown, took presses that the client still had on cooldown, and the client played no animation for them (live 2026-11-14).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A weapon swap ends the running abilities of the weapon that left the hand (tests only, 2026-11-13): their tags (the life staff's `Aim`) and their animation end, as at an ability's own end. Before, a swap to the flail during Sacred Ground's aim kept the aim running: the body kept the staff's aim pose and slow walk, and no flail ability started until a swap back (live 2026-11-14).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A first own state sends each ability key's whole cooldown map (tests only, 2026-11-13): the 98 abilities of `CooldownData` at `(1, 1)`, a running cooldown at its own times, as retail's login and level cards (`general-other-01` 0.501, 169.824 and 458.665 s). Before, the server sent no whole map, and after a life staff cast and a swap the client showed cooldowns on the flail's keys that the server never started (live 2026-11-14).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Staffs and gauntlets play their light and heavy attacks in the second slayer slot, as retail (tests only, 2026-11-11): the cast at the press (`16=33 17 18 48=3`), the light at the release, the heavy after the hold, and the end `16=45 18=0 48=0` when no press follows. Life staff, fire staff, ice gauntlet and void gauntlet have mined values.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the dagger, the bow, the musket and the blunderbuss have no mined attack starts on the pinned build (too few or no retail presses), and the void gauntlet while moving and the sword with a shield are Unknown.",
@@ -2927,7 +2927,7 @@
             },
             {
               "check": "A shot spawns a projectile entity that every player near sees (tests only, 2026-11-11): a card of the projectile's slice and its projectile state (spawn point, velocity, shooter, ranged attack, damage row), the time anchor two ticks later, the hit on the state, and the entity gone its stuck lifetime and one second after the hit. Mined from 160,636 retail player shots; a blunderbuss shot (a hit scan) goes to the players near as retail's 2570.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: a shot that misses sends no world hit (the sim has no impact point), the weapon effect of a gem is not sent (the default goes out), and damage rows that no capture shows have no entity.",
@@ -2935,15 +2935,15 @@
             },
             {
               "check": "The upgraded flail Slam opens its second area, which holds its damage over time",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Placed ability instances (tests only, 2026-11-12): a player's Sacred Ground, Beacon, Ice Storm, Ice Shower, Ice Pylon, Oblivion, Meteor Storm, Sandworm or trap takes a slot of its type in the own state 2267 while its spell entity is in the world (the time, the entity's raw id and id, as retail), the slot empties when the entity goes, a full row of the type's limit puts out the oldest, and the own spawn group repeats the changed slots.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Ability fragments that end in a loop (aim and loop fragments: bow, musket and throw aims, staff aims and loops, Flame Thrower, Entombed, Void Gauntlet Harvest, rapier aerial lunge, heart rune falls) play until their action's other end or a transition moves them on; before, they were 0 ms long and their action stopped at once (tests only, 2026-11-13). The heart rune's beast form takes its clips from the player's animation list (1.667 s and 1.778 s), and the musket's dry fire plays the entry of the tags its aim sets (0.8 s). A clip without an end lasts while its fragment plays. Retail plays of these loops: Flame Thrower 1.4 to 3.8 s, Entombed 2.2 to 10.5 s.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the player ability and attack tables must be rebuilt with the new builder, and the loops checked in a live game.",
@@ -2951,11 +2951,11 @@
             },
             {
               "check": "A player's shot stops at a wall of the level before a body behind it (2026-11-13, tests only): the shot names the wall's level entity and no hit volume.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An aimed bow shot draws on the press and shoots on the release, never on a hold (live 2026-11-17: all 7 bow shots after the update hit the boar; retail: 4,885 bow shots of 42 ledgers). Live before the fix, the hold shot 0.23 s after the press and the next presses were dropped for 1.8 s.",
-              "proof": "live"
+              "proof": "none"
             },
             {
               "check": "The drawn bow shot of a long hold (retail: 125 m/s after about 700 ms, its own damage row) is not built: our data gives the aim's charged shot the plain shot's row.",
@@ -2963,47 +2963,47 @@
             },
             {
               "check": "The server fires the bow and gun shots the other players see, by one rule (tests only, 2026-11-20): the animation side decides each shot from retail's timing, and the server fires the same shot with its damage and projectile. Live 2026-11-20 before the fix: a gun's aimed shot fired every 530 ms of fast presses (22 in 11 s) while the client showed one shot and its reload, and a bow's hip shots fired no arrow (a hold of 167 ms swung `Bow_Gunbutt`, and that swing held off the next hip shots). Retail: 29 bow hip presses held 167 to 1,000 ms each fired the hip shot and no swing; aimed bow shots came no sooner than 1,049 ms apart (p5 of 3,308 shots), not 530 ms as the old rule had it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A mob's shot is an entity the clients see, and a shot with an impact explodes where it lands (2026-11-26, tests only). Before, the sim sent no entity for any mob shot, and a grenadier's bomb did 0 damage: its own damage row has a coefficient of 0, and the damage is its explosion's (radius 2 m). Now 193 projectile slices have their entity; the bomb's projectile state equals the retail bytes; the bomb lobs by the arc values of its ranged attack (flight about 1 s, as retail); a miss still explodes. Retail, 4 captures: one hit for each throw, with the explosion. Not seen live. Not known: the lob to a target above the thrower, and one value of the explosion.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A heal that scales with its healer takes the healer's level, Focus and heal bonuses (2026-11-26, tests only). Before, a Sacred Ground tick was the plain weapon base: 33.5 a second for a level 22 player; now 51. Retail capture (level 65, Focus 250): 356.69 a second; the rule gives 354.0, 0.75 % low, the rest is not known. 37 heal effects use the rule; potions and food do not change.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Abilities whose spell an animation clip casts, whose mana a clip pays, or that channel a spell (2026-12-01, tests). Play test 2026-12-01: the fire staff abilities started their cooldown but cast nothing and cost no mana, and the ice gauntlet's Ice Storm came at the aim with no cooldown. The server now reads the cast clips, the mana clips and the channelled spell of an ability, an aim spawns no spell, and marker names compare in any letter case. Not done: Flame Thrower and Wind Chill deal no damage (the source of their damage is not found). Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A staff's or the ice gauntlet's attack key pressed while a cast plays is kept (2026-12-01, tests): the next cast starts when the first is over, 26 records after a heavy cast and 28 after a light one for the two staffs, 25 and 27 for the ice gauntlet, as the own animation states of 1,214 retail ledgers show; a key that is up again by then gives a light cast, a key still down charges the next heavy cast. Before, the server dropped that press, and a hold that began soon after a cast started nothing. Not played yet. The void gauntlet has no such press in the ledgers and is not changed.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The fire staff and the life staff charge their heavy cast for 667 ms and chain their casts (2026-12-01, tests): the attack table now reads the staffs' own light and heavy conditions and their upper-body charge animation from the client data. Before, the table gave both staffs a charge of 167 ms (the crouched animation's) and no combo links, so the charged damage came too early and a press inside a cast did nothing. Open: the hit starts 2 records later than retail's animation restart; the cause is not known. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A staff press that comes inside a cast, with the key up again when the cast is over, starts the press step and the light cast in one input record, as retail and the client do (2026-12-02, tests). Before, the server sent the light cast one record later; with retail state numbers the client then played the cast a second time (live 2026-12-02, a life staff). Played 2026-12-02: the cast still showed many times. Cause found and fixed in tests: the press again, the heavy and the light went out with no start record, so the client replayed the first press's keys under a held key; retail sends the start record with each of them (570 of 570 and 1,206 of 1,206 in 100 recordings). A sheathe inside a cast no longer gets the cast's end in its slot (it broke the sheathe animation). Not played yet with these two fixes. Open: Light's Embrace casts nothing when the click comes about 0.43 s after its key; the end of a life staff ability comes about 2 records late; moves under a cast and the aim's layers still differ from the client's.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Flame Thrower and Wind Chill deal their damage (2026-12-01, tests on the real tables): one hit for each damage mark of the animation, Flame Thrower every 0.5 s from 0.667 s and Wind Chill eleven hits 0.2 s apart, as two retail captures show, and no hit after the channel ends, the key is let go, the mana runs out, or a dodge or a stagger takes the body. The Burn Out loop and the rapier's aerial lunge loop get hits by the same change; the lunge's hit count has no retail capture. Open: which damage row a Wind Chill target takes when both of its capsules touch it in one step; what else of the ability a dodge or a stagger stops. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A stagger frees the player's keys when it is over, whenever the player logged in (2026-12-01, tests): the server wrote the end of a hit reaction's key block on its own clock and read it on the player's state clock, which starts at the login, so the block lasted as long as the player had come after the server's start. Seen live: after one stagger, a bow and a musket shot nothing and a life staff charged no heavy cast for the rest of the session, while melee still played. The same clock fault is fixed for the upper-body hit reaction, the pull and the inventory pose. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Ice Storm plays its cast out of its aim (2026-12-01, tests): at the cast the server sends the cast animation and clears the aim, as retail did in 21 of 24 uses of one capture. Before, the table held the ice gauntlet's draw animation as the cast, and the client stayed in the aim pose. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The fire staff's block plays the staff block and ends at the release (2026-12-01, tests): the mined row had a block start as the release. The new row is taken from 7 retail block starts and 5 ends seen after fire staff casts; they are the life staff's block. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the void gauntlet has no block animation: no retail capture holds one. Flame Thrower was checked against the client data: it is a toggle (the key again, the block key or empty mana ends it), and the server does that.",
@@ -3011,19 +3011,19 @@
             },
             {
               "check": "The musket's Shooter's Stance kneels and holds (2026-12-02, tests): the server sends the kneeling stand in the first slot and the stance's hold 267 ms after its start, as the client's own script plays them in a trace. Before, it held the standing stand and the entry, and the client stood up and knelt again at each state. Open: one key press starts the cooldowns of Powder Burn and Power Shot together; the musket's trap and the ice pylon are not built as placed objects. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A light attack starts in the first input record that does not hold the attack key as the game's own scripts read it, not only at the key's release (2026-12-02, tests). In a live play the client sent the key's hold input in only some records of a hold; the client then played the light cast at once, the server waited for the release, and the client showed the life staff's cast again and again. This follows the game's own light test of each weapon; a heavy attack still waits for the release.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An attack key press with the weapon away draws it in the same input record, as the client does (2026-12-02, tests). A staff casts at once with no draw animation in its cast's slot; a flail with a shield plays its own shield attack. Before, the server sent the attack of no weapon, or the draw over the cast, and the client pulled back to it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A dodge drops an attack press that was waiting for a staff cast to end (2026-12-02, tests). Before, the next cast started inside the dodge.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the life staff's heavy attack does not come in live play. With the staff, the client's own attack-held input goes off for single moments after a press, and the game's light test then picks the light (the flail keeps the input in every record). The mana part of that test can never pass (the heavy costs 0 mana in the game's own table). Which game step clears the input is not known yet; the next live try logs every input clear.",
@@ -3031,11 +3031,11 @@
             },
             {
               "check": "An ability's upper-body layer takes the client's version for a still or a moving body (2026-12-03, tests on the real tables): the game's own idle action sets the `Idle` tag, and the server now adds the tags that the game's stand, move, sprint and posture actions always set to the tag state of the upper slots. When the body stops or starts moving while an ability's aim plays, the server sends the slot's new version alone, as retail does. Live: the life staff's Sacred Ground aim over a still body.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Two animation versions that the game's data cannot tell apart keep the one the server's table names (2026-12-03, tests): the life staff's Sacred Ground cast went out as another version with the same tags.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the second-slot aim of the life staff's Sacred Ground has a still and a moving version that the game's data gives no name or tags, so the server cannot pick the still one yet.",
@@ -3043,15 +3043,15 @@
             },
             {
               "check": "A sheathe whose animation the server picks from the game's own tags still ends (2026-12-03, tests on the real tables): after the last update the sheathe slot never ended, and the sheathe key and the inventory needed many presses.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The stand picks the game's version for the tags that the other animation layers prove (2026-12-03, tests on the real tables): a heavy aim, an ability aim and an aim give their stand; `Stand` is in the tag state while standing; a still body's stand changes when its weapon goes away (the inventory) or its tags change.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Each staff cast ends at its own retail time (2026-12-03, tests): the fire staff's heavy 32 input records after its start, its light 35; the life staff's heavy 37, its light 35. A fire staff heavy held on started a new charge under the held key before the server's end (\"rapid fire\").",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: casting the life staff's Sacred Ground while moving pulls the player back (the client walks with its strafe under the aim; the server sent the sprint start).",
@@ -3067,7 +3067,7 @@
             },
             {
               "check": "The ice gauntlet's Ice Storm hurts a mob each 0.33 s while it stands in the storm (2026-12-03, tests). Play test 2026-12-03: only its first hit hurt; its effect `IceMagic_IceStorm_Damage` (17 % of the damage each tick) took nothing because a mob's spell effects held no hit. A tick now takes the share of the caster's weapon damage with its attribute scaling. Not played yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the ice gauntlet's Wind Chill misses a mob that stands under the crosshair (play test 2026-12-03): its column runs from the body along the camera's turn, and the camera sits about half a metre right of the body. The column must turn to the crosshair while the action aims. Its push is not done: the unit of its push value is unknown.",
@@ -3079,71 +3079,71 @@
             },
             {
               "check": "The bow's aim with the right button alone holds the aim, not the draw (2026-12-03, tests): the game's own script draws only while the attack key is held. In a live play the server sent the draw and the client took it back 180 times in two minutes.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Moving during Flame Thrower is the staff's strafe with no sprint, as its animation asks (2026-12-03, tests). Its end: it stops when mana is down to 5, at a second key press, an aim or a block, or after 25 s, as the game's own script says.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The fire staff's and the ice gauntlet's heavy attacks end when the client's own animation ends (2026-12-03, tests). In a live play the server ended the fire staff heavy one record early and the ice gauntlet heavy half a second late; each time the client took it back, the next attack came out as a light, and a held key made the arm jerk.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The fire staff's Burnout dash moves the server's body with the dash's own animation, 16 m in under a second (2026-12-03, tests). Before, the server's body stood still while the client dashed, and pulled the client back.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The ice gauntlet's block no longer starts a hit shake that never ends (2026-12-03, tests). In a live play it stayed on after one block, and the client took the server's state back ten times a second with every weapon after it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Magic casts with a ForceWalk clip marker walk the body at stand-walk speed (1.65 m/s) and stop with the walk stop animation (2026-12-04, tests and offline live replay): fire staff, life staff, ice gauntlet, void gauntlet and musket hipfire now read `ForceWalk` from the game's animation databases. Before, the server ran at 3.25 m/s during fire staff and ice gauntlet casts and sent run stops.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Magic cast, block, sprint turn, Burnout and Flame Thrower animation fixes from the live replay (2026-12-04, tests and offline live replay): blocking during a cast drops the old cast end so ice gauntlet block holds; a held attack button charges again after a one-record hold-input blink and records its press so an early release casts a light; Flame Thrower keeps its layer-2 aim sequence and switches it between moving and idle; Burnout timed steps advance on the input record clock so the dash starts on the client's record; pure side sprint reversals play the 180-degree sprint turn and resume sprint start or sprint; ice gauntlet heavy links after 24 records; void gauntlet has its own block raise, hold and moves.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Ability hits and gun shots count their hit windows from their animation's start, at the time of their input record (2026-12-06, tests): Wind Chill hits 11 times, as its animation data says (10 before).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A blunderbuss shot's answer names the spread of the shot the client fired: the aim, the target lock and the Nine effect pick one of eight shots, as the client's own shot conditions do (2026-12-06, tests). Before, every shot got the hip spread.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An Azoth Shrapnel Blast's answer names the blast shot of the upgrades the player holds, with the blast's own damage and reach, and a blast right after a normal shot is not refused as too fast (2026-12-07, tests). Before, a blast got the hip spread, the normal shot's damage and reach, and was refused in 291 of 700 retail cases.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A blast, and the follow-up shot of a Splitting Grenade or a Net Shot, hit only with their pellets (2026-12-07, tests): in retail captures 346 follow-up shots gave no hit of their own. Before, the ability's own strike also landed one hit.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A bow, gun or blast shot answers and reaches as the shot of the game's own clip that fired, read from the content tables (2026-12-07, tests). The server holds no shot numbers or ranges of its own any more, so a change of the game data changes the answer with no server change.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An attack press with a sheathed bow, musket or blunderbuss draws it straight into its hip shot, as in 10 of 10 retail presses (2026-12-07, tests with keyboard and controller).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A drawn blunderbuss aims at the right button: the camera goes to the aim place and no block starts, as in 1,046 of 1,118 retail aim presses (2026-12-07, tests with keyboard and controller). Before, the blunderbuss had no aimed shot.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A bow or musket shot plays the animation that fired it: the hip shot without the right button, the aimed shot with it, found by the shot's own animation in the content tables (2026-12-07, tests with keyboard and controller). Before, the server picked the aimed shot by its damage row, which the blunderbuss's hip and aimed shots share, so a hip shot could play as an aimed one.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The test blunderbuss fires its spread shots by the client's own request, as retail blunderbusses do, and every test weapon holds the loads of a retail item of its class (2026-12-07, tests). Before, the test kit fired the blunderbuss from the attack key, reloaded the musket 1 s after its shot and gave the hatchet no load.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A musket press with the aim fully up fires the aimed shot, as 322 of 322 retail presses do, and only Stopping Power's own shot starts its cooldown, as in retail (14 of 16 aims started none) (2026-12-07, tests with keyboard and controller). Before, such a press fired nothing and every aim started Stopping Power's cooldown.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the musket's next aimed shot after a reload comes one record (33 ms) before retail's (1,700 ms against 1,733 ms). A rule that reads every animation mark one frame later fixed the musket but made other weapons worse, so that rule is wrong; the client's real rule is Unknown. Next: a short live client trace.",
@@ -3155,23 +3155,23 @@
             },
             {
               "check": "An Azoth Shrapnel Blast reaches 12 m, or 16 m with its upgrade, from the game's own clip data (2026-12-07, tests). Before, the server held its own range numbers.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A fire or life staff cast lands one hit, as in retail (fire staff light 157 of 158 targets, life staff light 1,925 of 1,927) (2026-12-07, tests with keyboard and controller). Before, one cast sent two flights. Not checked: the 0-damage splash hit of a fire staff heavy cast, and the life staff heavy (no retail count).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A blunderbuss shot right after an ability is not refused as too fast, and the shot gap counts the client's own frame time (2026-12-07, tests). Retail answered 20 shots that came sooner than the old gap after a Splitting Grenade, and 3 at slow client frames; in a replay of 27 retail captures the new rule refuses none of the answered shots. Not checked: the client's frame time against the server's clock (a separate anti-cheat item).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A flying spell (the life staff's light orb and the other projectile spells) flies to the point under the crosshair, as arrows and bullets do (2026-12-08, tests with the live numbers). Before, it flew along the camera's angles from the body's middle and hit the floor 8 m out, short of a mob 14.7 m away. A shot that touches a body before the floor now stops at the body.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A held staff or gauntlet heavy casts no light between heavies (2026-12-09, tests on the real tables, keyboard and controller). Live 2026-12-09: with the key held, the server ended the life staff's heavy cast one record before the client and started the next charge in the cast's last record, where the client rests its upper body one record first; the client took over, lost the held key for one record and cast a light. Now an action's own end reads its time at the start of the record, and an upper-body action that ends stops after the record's queue.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open: the ice gauntlet's heavy started one record later on the client than on the server in one live hold (2026-12-09); the cause is not known yet.",
@@ -3187,19 +3187,19 @@
             },
             {
               "check": "The musket shot after Powder Burn hits with the Powder Burn damage (2026-12-09, tests on the real tables). Live 2026-12-09: the load armed the shot, the server picked the armed shot, but then sent the plain hip shot's damage, so the ability did nothing.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The ice and void gauntlets' light, charge and heavy play the plain strafe on the body (2026-12-09, tests): retail never plays the attack strafe there (2,928 of 2,928 retail records); ours did, the client took it over and a held heavy cast a light after it.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A fragment step in one state keeps its layer start (2026-12-09, tests): musket and bow reload, ready and aimed shot, as retail does in 1,283 of 1,283 steps.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A tag set during a record starts the action that waits on it in that record (2026-12-09, tests): the musket hip aim starts two records after the shot, as retail (27 of 27).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The bow hip aim starts one record after the shot on retail (247 of 247); ours starts it a record later: not done (the client rule is Unknown).",
@@ -3211,15 +3211,15 @@
             },
             {
               "check": "The musket's range is the data's 125 m (2026-12-09, code): retail shots hit up to 94 m; the live shots flew about 61 m.",
-              "proof": "code"
+              "proof": "none"
             },
             {
               "check": "A bow hip shot no longer fires again and again (2026-12-09, tests only; keyboard and pad). The aim pose now starts 1 record after the hip shot, as on retail (247 of 247 retail hip shots); ours came 2 records after, the client took the server's state and played the shot again. The runner's activities now read the clips of their own record.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A bow hip shot that plays itself again through its own transition (a click in the shot's buffer window) starts the upper layer anew, as the client does (2026-12-10, tests only; keyboard and pad). Live 2026-12-10 with the client trace: the server kept the first shot's start, so the client took the server's state and replayed the old shot: the rapid twitch and the repeated sound. A step to another fragment in one state still keeps its start (musket and bow reload).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Open (live 2026-12-10, client trace): at each bow click during a hip shot the client's own upper layer goes to state 44 with no animation for three records; the cause is Unknown. The next client trace (v8) logs it.",
@@ -3227,59 +3227,59 @@
             },
             {
               "check": "A bow click inside a bow hip shot no longer starts the shot again, and the hip aim on the upper body plays on (2026-12-16, retail bot). An action tests its own animation when it asks to start again, as the client does; the bow hip shot only starts when its own animation is not playing. Retail bot on the owner's own bow hip spam: extra animation starts 135 to 19; movement, bow aim, sword and musket windows as before.",
-              "proof": "bots"
+              "proof": "none"
             },
             {
               "check": "The void gauntlet's and the ice gauntlet's basic attacks cast their own shots from the game data, a tap casts its light once and a held key casts the heavy that plays (2026-12-11, tests).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A musket's buffered next step starts in the first record of its clip, as retail (2026-12-11, tests on the real tables, keyboard and controller). Open: 128 other buffered steps to a new animation (dodge chains, bow, dagger, staff) now start a record earlier too; no retail proof for them yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "An ice gauntlet heavy plays out to its end; a held key after it charges no light cast, only a new press charges before its end (2026-12-11, tests). Test server 2026-12-11: a light cast came after each held heavy.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The keys move the body through a great axe Whirlwind, as on the client (2026-12-11, tests). Test server 2026-12-11: the client moved about 3 m through the spin, the server not, and pulled the player back.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "a heal shot stops at a wall before the friend",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Blunderbuss: the server's hand follows only the client's own weapon keys; a late shot request no longer makes the server take the back-bar weapon (live 2026-12-12).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Great axe Gravity Well: the vortex pulls mobs within 4 m to its centre when it opens, roots the mobs within 0.5 m for its first second and bursts at 3 s, from the damage volumes of the client's spell slice (2026-12-13, tests only). Before, the area ended after 1 s and hurt and pulled nothing.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Musket and blunderbuss: each cooldown of an action list starts with its own branch and at its own enter or exit time, and an endless cooldown runs until a later start takes its place (2026-12-13, tests only). Before, one Power Shot load started three cooldowns at once, Powder Burn among them. The Mortar Shot now loads and spends its shots.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A cooldown entry with a `Conditional` case runs only while its named condition holds, and the `Default` beside it only while none holds (2026-12-13, tests only): the Mortar Shot starts its cooldown as its mode ends only after a fired mortar, as the action list says. A cooldown that waits for a clip marker starts in the record that reaches the marker, with the cast under the same branch: Rain of Arrows starts its cooldown with its rain cast, not at the start of the shot.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The retail bot (`bins/retail-bot`) is the one retail judge (2026-12-15, tests): it plays a retail window's own client messages to a running server and judges each own state against retail's state of the same number. It now also reports the layer starts that one side makes and the other does not (two numbers of slack), the start stamps of ours that do not name the state that sends them, and the differences of each field. A test judge inside the sim was removed. Since 2026-12-16 it also judges a recording that began after the login (it sends its own time sync request, and a layer or map the recording never holds is a note), and a long recording gives each clean part between refused messages. The bow and musket snap-back stays open.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "The retail bot replays the weapon tree picks of a recording (assign a point, apply, map an ability, reset a tree), and with no mastery state in the recording it gives every weapon the top rank so the picks have points. It also takes off every gear slot the recording never sent (2026-12-16, retail bot): the hatchet now aims and throws, and rolls fast, as retail.",
-              "proof": "bots"
+              "proof": "none"
             },
             {
               "check": "Each light attack of the void blade hits the mob in front, on keys and on a game pad (2026-12-17, tests). The heavy attack hits the mob too, on keys and on a game pad (2026-12-17, test). Before, only the first light attack hit: the server dropped the melee hits of action-list fragments that are not ability steps, and the void gauntlet has no melee row. Retail never swings a bow's or a gun's butt: `Bow_Gunbutt` needs `Not True`, `Firearm_Gunbutt` only plays with no ammo while `javelin.enable-ammoless-weapons` is on, and 0 of 1,252 retail ledgers started its sequences (2502, 3522, 4984). Not played live yet.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Bow hip shots: the server times the upper and aim layers from their own start record, as the client does, so a take-over in a shot no longer makes the next shot replay its sound and clip (the hip spam, live 2026-12-17).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Bow aim from a run or a sprint plays the bow aim and the aimed strafe at once: an `Aim` tag case with a delay under 100 ms goes on in its record (`Bow_ReadyWeapon`, 70 ms). Earlier player code: removed when players moved to the client's script (75bcde5f).",
@@ -3287,15 +3287,15 @@
             },
             {
               "check": "Musket and bow aim layer: a running aim keeps its tagged sequence and never falls back to the plain `Aim` (the musket hip shot's second shot look, live 2026-12-17).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Bow aim let go with forward held: the sprint starts again within 3 records, as on retail (the sprint waits only while the aim still aims down the sights).",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "A jump while the bow or the musket aims plays the strafe jump (`Jump_Strafe`), as the client does; a jump with no aim plays `JumpV2`.",
-              "proof": "tests"
+              "proof": "none"
             },
             {
               "check": "Bow Rain of Arrows (R) and Poison Shot (F): the ability's aim tag holds to the fragment end on ours and ends near 533 to 567 ms on the client and retail, and the rain shot starts 1 record after the click on ours and about 4 to 5 records on retail; the client rule is not known yet.",
@@ -3342,7 +3342,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open items of this list that are dated before 2026-12-22 were found in the earlier player code of the server. Players now run the client's own script; these items have not been checked again.",
+              "check": "Checks of this list dated before 2026-12-21 describe the earlier player code of the server. Players now run the client's own script; the old runner, its tables and most of its tests were removed, so these checks are set to none until they are checked again on the client's script.",
               "proof": "none"
             },
             {
@@ -5708,8 +5708,8 @@
               "proof": "bots"
             },
             {
-              "check": "A gather with a tool holds the tool in the gather hand until it ends (2026-11-26, tests only; the skinning knife as a retail capture shows, the other tools Inferred). Not seen live: the mining animation.",
-              "proof": "tests"
+              "check": "A gather with a tool holds the tool in the gather hand until it ends (2026-11-26, tests only; the skinning knife as a retail capture shows, the other tools Inferred). Played live on a tester's server on 2026-11-27: mining plays the right animation.",
+              "proof": "live"
             },
             {
               "check": "A gather or a station window that puts the drawn weapon away keeps its own animation, with no sheathe or stand sent over it (2026-12-03, tests only): before, a loot crate cancelled its gather again and again and a campfire opened its window three times.",
@@ -6076,8 +6076,8 @@
               "proof": "tests"
             },
             {
-              "check": "No live test with the game client.",
-              "proof": "none"
+              "check": "Played live with the game client on a tester's server (2026-11-27): the trading post worked for orders and purchases. Another tester's server refused orders with `InvalidOutpost` (2026-12-17; see the reach check below).",
+              "proof": "live"
             },
             {
               "check": "Posting fees (no formula fits the 9 retail fees).",
@@ -6287,8 +6287,8 @@
               "proof": "tests"
             },
             {
-              "check": "A bought store mount is chosen and ridden once the character has unlocked riding (the first mount quest), whatever its mount type: a bought lion needs no lion quest (2026-11-26, tests only). Before, the server also asked for the unlock of the mount's own type and a bought lion did not equip. A quest mount still needs the unlock of its type. A refused mount choice is written to the server log with its reason. No retail capture shows a bought mount of a type the character did not unlock; the rule is from the project owner's account of retail.",
-              "proof": "tests"
+              "check": "A bought store mount is chosen and ridden once the character has unlocked riding (the first mount quest), whatever its mount type: a bought lion needs no lion quest (2026-11-26, tests only). Before, the server also asked for the unlock of the mount's own type and a bought lion did not equip. A quest mount still needs the unlock of its type. A refused mount choice is written to the server log with its reason. No retail capture shows a bought mount of a type the character did not unlock; the rule is from the project owner's account of retail. Played live on a tester's server on 2026-11-27: a bought lion and other store mounts equip and ride.",
+              "proof": "live"
             },
             {
               "check": "A second and a third summon at rest play the mount-up and then the mount's idle, as the first (2026-12-11, tests on the real tables with keyboard and controller). Live 2026-12-10: after the first ride the rider stayed in the foot idle.",
