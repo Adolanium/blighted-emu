@@ -10211,8 +10211,8 @@ pub(crate) mod tests {
             .max();
         assert_eq!(
             lives(&mut world, respawn_at + 33),
-            vec![(Some(attack::amount_of(max)), 0)],
-            "alive again at full health"
+            vec![(Some(-1.0), u8::MAX), (Some(attack::amount_of(max)), 0)],
+            "the respawn cooldown goes back and the player is alive again at full health"
         );
     }
 

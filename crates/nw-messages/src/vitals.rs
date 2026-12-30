@@ -139,6 +139,11 @@ impl VitalsData {
         self.head == DEATHS_DOOR_HEAD
     }
 
+    /// It is the block of a living body.
+    pub const fn is_alive(&self) -> bool {
+        self.head == ALIVE_HEAD
+    }
+
     /// The block of a player who lives again at server time `server_ms` (retail 483 to 488 ms
     /// after the respawn request 1938).
     pub const fn player_alive(server_ms: u64) -> Self {

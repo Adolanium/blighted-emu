@@ -115,6 +115,11 @@ const CHILD_IS_CHANGING_MOUNT: u32 = 1 << 16;
 /// The `onDeathRespawnCooldown` of an open-world death (retail: 0.0 in all three captured
 /// deaths; the meaning of other values is Unknown).
 const OPEN_WORLD_RESPAWN_COOLDOWN: f32 = 0.0;
+/// The `onDeathRespawnCooldown` of a player who lives again after a death. Observed (retail
+/// `Playthrough_Part_12`, two give ups in one session): -1.0 with the alive vitals block of each
+/// respawn, and the client opened its death screen at both deaths. A revive at death's door sends
+/// no such child (`Playthrough_Part_18`, 14.2 s at the door).
+const NO_RESPAWN_COOLDOWN: f32 = -1.0;
 /// The bytes of `platformAccountId`.
 const PLATFORM_ACCOUNT_ID_LEN: usize = 8;
 /// The component of the player's 3935 state.
@@ -665,10 +670,21 @@ impl PlayerComponentState {
     /// The change at the player's death that opens its death screen (retail
     /// `09 9f3d 02 80 20 00000000`, 7 to 55 ms after the 4299).
     pub const fn died() -> Self {
+        Self::respawn_cooldown(OPEN_WORLD_RESPAWN_COOLDOWN)
+    }
+
+    /// The change at the player's respawn after a death ([`NO_RESPAWN_COOLDOWN`]): the next
+    /// death changes the child again.
+    pub const fn respawned() -> Self {
+        Self::respawn_cooldown(NO_RESPAWN_COOLDOWN)
+    }
+
+    /// A change of `onDeathRespawnCooldown` alone.
+    const fn respawn_cooldown(cooldown: f32) -> Self {
         Self {
             account_in_probation: None,
             session_start: None,
-            on_death_respawn_cooldown: Some(OPEN_WORLD_RESPAWN_COOLDOWN),
+            on_death_respawn_cooldown: Some(cooldown),
             is_changing_mount: None,
             character_id: None,
             character_name: None,
@@ -1442,11 +1458,19 @@ pub fn change_members(states: PlayerStates<'_>) -> Vec<BundleMember> {
         .collect();
     if let Some(change) = states.health_change {
         // A death opens the client's death screen through the 3935 respawn cooldown, which goes
-        // with the dead vitals (death note).
-        if change.life.is_some_and(|life| life.is_dead()) {
+        // with the dead vitals (death note); a respawn after it sets the cooldown back, a revive
+        // at death's door (which ends the incapacitated state) does not.
+        let respawn_cooldown = match change.life {
+            Some(life) if life.is_dead() => Some(PlayerComponentState::died()),
+            Some(life) if life.is_alive() && change.incapacitated.is_none() => {
+                Some(PlayerComponentState::respawned())
+            }
+            _ => None,
+        };
+        if let Some(state) = respawn_cooldown {
             members.push(BundleMember {
                 component: PLAYER_COMPONENT_COMPONENT,
-                state: MemberState::PlayerComponent(PlayerComponentState::died()),
+                state: MemberState::PlayerComponent(state),
             });
         }
         members.push(BundleMember {
@@ -2329,6 +2353,20 @@ mod tests {
         assert_eq!(writer.finish(), RETAIL_BODY);
     }
 
+    #[test]
+    fn the_respawn_cooldown_goes_back_to_minus_one_at_a_respawn() {
+        // Slot 1, the mask group of child 12, then the f32 -1.0 (big-endian, as the 0.0 of a
+        // death): the value of retail `Playthrough_Part_12` at both respawns.
+        const BODY: [u8; 7] = [0x02, 0x80, 0x20, 0xbf, 0x80, 0x00, 0x00];
+        let state = PlayerComponentState::respawned();
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("write");
+        assert_eq!(writer.finish(), BODY);
+        let read = PlayerComponentState::read(&mut Reader::new(&BODY)).expect("read");
+        assert_eq!(read.on_death_respawn_cooldown, Some(NO_RESPAWN_COOLDOWN));
+        assert_ne!(read, PlayerComponentState::died());
+    }
+
     // the max of a player at death's door goes without a life block: the dead block of a creature
     // at 0 health showed it dead and alive again (retail sends no block there, `NH-MSQ-5.1`)
     #[test]
@@ -2395,10 +2433,34 @@ mod tests {
             }),
             ..death
         };
+        // Retail `Playthrough_Part_12`: -1.0 with the alive block of each respawn.
+        let respawned = change_members(alive);
         assert_eq!(
-            change_members(alive).len(),
-            1,
-            "a respawn sends the vitals only"
+            respawned.len(),
+            2,
+            "a respawn sets the respawn cooldown back"
+        );
+        assert_eq!(respawned[0].component, PLAYER_COMPONENT_COMPONENT);
+        assert_eq!(
+            respawned[0].state,
+            MemberState::PlayerComponent(PlayerComponentState::respawned())
+        );
+        // Retail `Playthrough_Part_18`: a revive at death's door sends no respawn cooldown.
+        let revived = PlayerStates {
+            health_change: Some(HealthChange {
+                health: HEALTH.1,
+                first_damage: false,
+                life: Some(VitalsData::player_alive(SPAWNED_MS)),
+                max: None,
+                incapacitated: Some(false),
+            }),
+            ..death
+        };
+        assert!(
+            change_members(revived)
+                .iter()
+                .all(|member| member.component != PLAYER_COMPONENT_COMPONENT),
+            "a revive at the door"
         );
         // Retail `12a_msq_20_collectcrown`: `40 9e0a 01 01 01` with the death's door block.
         let door = PlayerStates {
