@@ -92,8 +92,16 @@
               "proof": "tests"
             },
             {
-              "check": "A player confirmed settlement well collision in the game after the rebuild (2026-12-30, live). The old Windsward placement used the default chest geometry. Tests of all 14 open world wells now hit the Settlement_Water collider both before and after drawing water.",
+              "check": "A settlement well is solid in the open world collision (2026-12-29, live): a tester confirmed it in the game after the collision rebuild. The Windsward well had taken the default chest shapes of its master slice; the collision builder now follows the slice that the well's variation row names for each spawner.",
               "proof": "live"
+            },
+            {
+              "check": "All 14 open world wells hit their Settlement_Water collider before and after a player draws water (2026-12-29, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not done: at the Prydwen well the server found a step-up onto a small box beside it and played the step-up over and over, so the client's well pull stopped (live 2026-12-08). Not checked again after the well collision fix.",
+              "proof": "none"
             },
             {
               "check": "Placed card slices stand where the client shows them (2026-12-09, tests): house plots, crafting station buildings, the settlement station tiers and lights had no solid at their card place; the sim now moves and turns each card's slice to it, as for the trading post.",
