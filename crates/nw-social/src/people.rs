@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::effects::StoreOp;
 use crate::privacy::Audience;
-use crate::voice::{TokenAction, VoiceService, channel_layer};
+use crate::voice::{TOKEN_LIFETIME_S, TokenAction, VoiceService, channel_layer};
 use crate::world::{METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld};
 
 /// The 6675 of a player in no phase (retail `Hive 3v3 group`: every field 0).
@@ -42,6 +42,35 @@ const OPEN_WORLD_PHASE: u64 = 0;
 const MS_PER_SECOND: u64 = 1000;
 /// Metric: voice calls with no voice service.
 const NO_VOICE: &str = "no_voice";
+/// How long a positional channel listed to a player (405) stays one it may join, milliseconds:
+/// one token lifetime, as long as a join token issued at the list would stay good. The client
+/// joins the channels of a list one at a time and waits for each token up to
+/// `javelin.voice-chat-action-timeout-ms` (60,000 ms, client config table) before it shows its
+/// voice failure and asks the next one. Live 2026-12-30 01:23:37: a list came at one place, a
+/// teleport came before its fourth join, and every join of the lists before it then waited out
+/// that timeout, one a minute. Our choice: retail's rule is Unknown.
+const LISTED_CHANNEL_JOINABLE_MS: u64 = TOKEN_LIFETIME_S * MS_PER_SECOND;
+
+/// A positional voice channel the service listed to a player (405).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedVoiceChannel {
+    /// The layer of the player at the list ([`channel_layer`]).
+    layer: String,
+    /// When it was listed, Unix milliseconds.
+    listed_ms: u64,
+}
+
+/// Why a voice token is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceRefusal {
+    /// The service holds no online place of the player.
+    Offline,
+    /// The player's voice privacy setting lets no one hear it.
+    Private,
+    /// The channel is not its group's or raid's, not at or next to its place and not listed to
+    /// it within [`LISTED_CHANNEL_JOINABLE_MS`].
+    NotItsChannel,
+}
 
 impl SocialWorld {
     pub(crate) fn player_call(
@@ -372,8 +401,7 @@ impl SocialWorld {
                 } else {
                     service.group_uri(&channel)
                 };
-                if !self.may_hear(&service, character, &target) {
-                    metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+                if !self.may_hear(&service, character, &target, now_ms) {
                     return;
                 }
                 VoicePush::Token {
@@ -392,8 +420,7 @@ impl SocialWorld {
                 request,
                 channel_uri,
             } => {
-                if !self.may_hear(&service, character, &channel_uri) {
-                    metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+                if !self.may_hear(&service, character, &channel_uri, now_ms) {
                     return;
                 }
                 VoicePush::Token {
@@ -409,24 +436,34 @@ impl SocialWorld {
                 }
             }
             VoiceCall::WorldChannels => {
-                let Some(online) = self
-                    .people
-                    .get(&character)
-                    .and_then(|person| person.online.as_ref())
-                else {
+                let Some(person) = self.people.get_mut(&character) else {
+                    return;
+                };
+                let Some(online) = person.online.as_ref() else {
                     return;
                 };
                 let layer = channel_layer(online);
-                VoicePush::WorldChannels {
-                    channels: service
-                        .positional_channels(online.position, &layer)
-                        .into_iter()
-                        .map(|channel| {
-                            let uri = service.positional_uri(&channel);
-                            (channel, uri)
-                        })
-                        .collect(),
+                let channels: Vec<(String, String)> = service
+                    .positional_channels(online.position, &layer)
+                    .into_iter()
+                    .map(|channel| {
+                        let uri = service.positional_uri(&channel);
+                        (channel, uri)
+                    })
+                    .collect();
+                person.listed_voice_channels.retain(|_, listed| {
+                    now_ms.saturating_sub(listed.listed_ms) < LISTED_CHANNEL_JOINABLE_MS
+                });
+                for (_, uri) in &channels {
+                    person.listed_voice_channels.insert(
+                        uri.clone(),
+                        ListedVoiceChannel {
+                            layer: layer.clone(),
+                            listed_ms: now_ms,
+                        },
+                    );
                 }
+                VoicePush::WorldChannels { channels }
             }
             VoiceCall::GroupChannel => {
                 let Some(channel) = self.own_voice_channel(character) else {
@@ -457,29 +494,69 @@ impl SocialWorld {
             .map(|group| group.voice_channel.clone())
     }
 
-    /// Whether `character` may get a token for the channel at address `uri`: its raid's or
-    /// group's channel ([`Self::own_voice_channel`]), or a positional channel at or next to its place, as its voice privacy setting allows
-    /// ([`crate::privacy`]). Any other channel is refused with no
-    /// answer (Inferred: retail's refusal of a token is Unknown; no token is the safe answer).
-    fn may_hear(&self, service: &VoiceService, character: Uuid, uri: &str) -> bool {
+    /// Whether `character` may get a token for the channel at address `uri` at Unix
+    /// milliseconds `now_ms` ([`Self::voice_refusal`]). A refusal sends no answer (Inferred:
+    /// retail's refusal of a token is Unknown; no token is the safe answer), counts in the
+    /// metric and writes a log line.
+    fn may_hear(&self, service: &VoiceService, character: Uuid, uri: &str, now_ms: u64) -> bool {
+        let Some(refusal) = self.voice_refusal(service, character, uri, now_ms) else {
+            return true;
+        };
+        metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+        let held = self
+            .people
+            .get(&character)
+            .and_then(|person| person.online.as_ref())
+            .map(|online| online.position);
+        tracing::info!(%character, uri, ?refusal, ?held, "voice token refused");
+        false
+    }
+
+    /// Why `character` may not get a token for the channel at address `uri` at Unix
+    /// milliseconds `now_ms`, or `None` when it may: its raid's or group's channel
+    /// ([`Self::own_voice_channel`]), or, as its voice privacy setting allows
+    /// ([`crate::privacy`]), a positional channel of its layer at or next to its place or listed
+    /// to it within [`LISTED_CHANNEL_JOINABLE_MS`].
+    fn voice_refusal(
+        &self,
+        service: &VoiceService,
+        character: Uuid,
+        uri: &str,
+        now_ms: u64,
+    ) -> Option<VoiceRefusal> {
         let Some(person) = self.people.get(&character) else {
-            return false;
+            return Some(VoiceRefusal::Offline);
         };
         let voice = self.privacy_of(character).voice;
         if voice == Audience::NoOne {
-            return false;
+            return Some(VoiceRefusal::Private);
         }
         let in_group = self
             .own_voice_channel(character)
             .is_some_and(|channel| service.group_uri(&channel) == uri);
-        let near = voice == Audience::Everyone
-            && person.online.as_ref().is_some_and(|online| {
-                service
-                    .positional_channels_near(online.position, &channel_layer(online))
-                    .iter()
-                    .any(|channel| service.positional_uri(channel) == uri)
-            });
-        in_group || near
+        if in_group {
+            return None;
+        }
+        if voice != Audience::Everyone {
+            return Some(VoiceRefusal::NotItsChannel);
+        }
+        let Some(online) = person.online.as_ref() else {
+            return Some(VoiceRefusal::Offline);
+        };
+        let layer = channel_layer(online);
+        let near = service
+            .positional_channels_near(online.position, &layer)
+            .iter()
+            .any(|channel| service.positional_uri(channel) == uri);
+        let listed = person.listed_voice_channels.get(uri).is_some_and(|listed| {
+            listed.layer == layer
+                && now_ms.saturating_sub(listed.listed_ms) < LISTED_CHANNEL_JOINABLE_MS
+        });
+        if near || listed {
+            None
+        } else {
+            Some(VoiceRefusal::NotItsChannel)
+        }
     }
 }
 
@@ -497,10 +574,12 @@ mod tests {
         WORLD_CHANNELS_TYPE_INDEX,
     };
 
+    use nw_bus::SocialInput;
+
     use super::*;
     use crate::Effect;
     use crate::voice::VoiceService;
-    use crate::world::tests::{NOW_MS, call, character, join, pushes, sim, text, world};
+    use crate::world::tests::{NOW_MS, call, character, join, player, pushes, sim, text, world};
 
     const REQUEST: [u8; 16] = [9; 16];
 
@@ -780,14 +859,7 @@ mod tests {
         let mut world = world();
         join(&mut world, 1, "Ann", "sim-a");
         assert!(call(&mut world, 1, "sim-a", REGISTER_TYPE_INDEX, &[], NOW_MS).is_empty());
-        world.rules.voice = Some(VoiceService {
-            api_url: "https://voice.example/api2/".to_owned(),
-            issuer: "issuer".to_owned(),
-            domain: "voice.example".to_owned(),
-            key: b"key".to_vec(),
-            channel_suffix: "S".to_owned(),
-            cell_size_m: 512.0,
-        });
+        world.rules.voice = Some(voice_service());
         let effects = call(&mut world, 1, "sim-a", REGISTER_TYPE_INDEX, &[], NOW_MS);
         assert_eq!(pushes(&effects, REGISTERED_TYPE_INDEX).len(), 1);
         let effects = call(
@@ -870,5 +942,79 @@ mod tests {
         };
         assert_eq!(transcribe(&mut world, &service.group_uri("own-group")), 1);
         assert_eq!(transcribe(&mut world, &service.group_uri("other")), 0);
+    }
+
+    /// A test voice service with places of 512 m.
+    fn voice_service() -> VoiceService {
+        VoiceService {
+            api_url: "https://voice.example/api2/".to_owned(),
+            issuer: "issuer".to_owned(),
+            domain: "voice.example".to_owned(),
+            key: b"key".to_vec(),
+            channel_suffix: "S".to_owned(),
+            cell_size_m: 512.0,
+        }
+    }
+
+    /// The tokens a join of positional channel `channel` by Ann gets at `now_ms`.
+    fn positional_tokens(world: &mut SocialWorld, channel: &str, now_ms: u64) -> usize {
+        let mut args = 5_u16.to_be_bytes().to_vec();
+        args.extend(text(channel));
+        args.extend(CHANNEL_POSITIONAL.to_be_bytes());
+        let effects = call(world, 1, "sim-a", JOIN_TOKEN_TYPE_INDEX, &args, now_ms);
+        pushes(&effects, TOKEN_TYPE_INDEX).len()
+    }
+
+    /// Live 2026-12-30 (VM `social.log` 01:23:37 to 01:27:53, `sim-1.log` 01:23:38.717): the 405
+    /// listed the places around 3514 6414, a server teleport to 2879 5937 came before the join
+    /// of `006013_0`, and that join and each later one of the lists before waited out the
+    /// client's 60 s voice action timeout. A channel listed before a move stays joinable.
+    #[test]
+    fn a_channel_listed_before_a_teleport_stays_joinable() {
+        let mut world = world();
+        world.rules.voice = Some(voice_service());
+        let mut ann = player(1, "Ann", "sim-a");
+        ann.position = [3514.1, 6414.0];
+        world.input(&sim("sim-a"), SocialInput::Joined(ann.clone()), NOW_MS);
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            WORLD_CHANNELS_TYPE_INDEX,
+            &[],
+            NOW_MS,
+        );
+        let [(_, SocialPush::Voice(VoicePush::WorldChannels { channels }))]: [_; 1] =
+            pushes(&effects, WORLD_CHANNEL_URIS_TYPE_INDEX)
+                .try_into()
+                .expect("one answer")
+        else {
+            panic!("channels");
+        };
+        assert!(channels.iter().any(|(channel, _)| channel == "006013_0"));
+        ann.position = [2879.1, 5937.5];
+        world.input(&sim("sim-a"), SocialInput::Updated(ann.clone()), NOW_MS);
+        assert_eq!(
+            positional_tokens(&mut world, "006013_0", NOW_MS),
+            1,
+            "listed before the teleport"
+        );
+        assert_eq!(
+            positional_tokens(&mut world, "009009_0", NOW_MS),
+            0,
+            "never listed and far away"
+        );
+        assert_eq!(
+            positional_tokens(&mut world, "006013_0", NOW_MS + LISTED_CHANNEL_JOINABLE_MS),
+            0,
+            "listed too long ago"
+        );
+        ann.instanced = true;
+        world.input(&sim("sim-a"), SocialInput::Updated(ann), NOW_MS);
+        assert_eq!(
+            positional_tokens(&mut world, "006013_0", NOW_MS),
+            0,
+            "listed in the open world, asked in an instance"
+        );
     }
 }

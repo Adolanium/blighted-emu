@@ -24,6 +24,7 @@ use crate::abandon_votes::AbandonVote;
 use crate::companies::CompanyRules;
 use crate::effects::{Effect, StoreOp};
 use crate::kick_votes::KickVote;
+use crate::people::ListedVoiceChannel;
 use crate::player_raids::{RAID_LEADER_AFK_MOVE_M, RaidVote, stored_player_raids};
 use crate::privacy::PrivacyByAccount;
 use crate::profanity::ProfanityFilter;
@@ -118,6 +119,9 @@ pub(crate) struct Person {
     /// Its account's Steam id, from its sim ([`SocialPlayer::steam_id`]); kept for the service's
     /// run, so its chat mutes and invites show it while it is offline.
     pub(crate) steam_id: Option<u64>,
+    /// The positional voice channels the service listed to it (405), by channel address, with
+    /// their layer and the time of the list ([`crate::people`]); kept for the service's run.
+    pub(crate) listed_voice_channels: HashMap<String, ListedVoiceChannel>,
 }
 
 impl Person {
@@ -148,6 +152,7 @@ impl Person {
             moved_ms: 0,
             moved_at: [0.0; 2],
             steam_id: None,
+            listed_voice_channels: HashMap::new(),
         }
     }
 }
